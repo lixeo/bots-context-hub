@@ -132,15 +132,11 @@ const skillsActionError = atom<string | null>(null)
 const skillsActionNotice = atom<string | null>(null)
 const selectedArchiveIds = atom<string[]>([])
 const pendingArchivePreview = atom<SkillArchivePreview | null>(null)
-const pendingRestorePreview = atom<{ skillIds: string[] | 'all'; preview: SkillRestorePreview } | null>(null)
-const selectedProjectionBot = atom<string>('')
+const pendingRestorePreview = atom<SkillRestorePreview | null>(null)
+const selectedProjectionBotId = atom<string>('')
 const selectedProjectionProfile = atom<string>('builder')
-const pendingProjectionPreview = atom<{
-  botDirName: string
-  profileName: string
-  preview: SkillProjectionPreview
-} | null>(null)
-const pendingClearPreview = atom<{ botDirName: string; preview: SkillClearProjectionPreview } | null>(null)
+const pendingProjectionPreview = atom<SkillProjectionPreview | null>(null)
+const pendingClearPreview = atom<SkillClearProjectionPreview | null>(null)
 
 const overviewAtom = atom<HubOverview | null>(null)
 const detailAtom = atom<HubEntryDetail | null>(null)
@@ -326,8 +322,18 @@ async function loadComplianceAudit(): Promise<void> {
   }
 }
 
+function invalidatePendingSkillPreviews(): void {
+  skillsActionSeq += 1
+  set(skillsActionBusy, false)
+  set(pendingArchivePreview, null)
+  set(pendingRestorePreview, null)
+  set(pendingProjectionPreview, null)
+  set(pendingClearPreview, null)
+}
+
 async function loadSkillInventory(): Promise<void> {
   const seq = ++skillsSeq
+  invalidatePendingSkillPreviews()
   set(skillsLoading, true)
   set(skillsError, null)
   try {
@@ -340,13 +346,13 @@ async function loadSkillInventory(): Promise<void> {
     set(selectedArchiveIds, filteredSelected)
 
     const activeBots = inv.activeBotCheckAvailable ? inv.bots.filter((b) => b.activeInOrca) : []
-    const curBot = read(selectedProjectionBot)
+    const curBotId = read(selectedProjectionBotId)
     if (activeBots.length > 0) {
-      if (!curBot || !activeBots.some((b) => b.dirName === curBot)) {
-        set(selectedProjectionBot, activeBots[0].dirName)
+      if (!curBotId || !activeBots.some((b) => b.botId === curBotId)) {
+        set(selectedProjectionBotId, activeBots[0].botId)
       }
     } else {
-      set(selectedProjectionBot, '')
+      set(selectedProjectionBotId, '')
     }
 
     const profileKeys = Object.keys(inv.profiles)
@@ -356,6 +362,7 @@ async function loadSkillInventory(): Promise<void> {
     }
   } catch (err) {
     if (seq !== skillsSeq) return
+    invalidatePendingSkillPreviews()
     set(skillsError, toErrorMessage(err))
   } finally {
     if (seq === skillsSeq) {
@@ -364,23 +371,16 @@ async function loadSkillInventory(): Promise<void> {
   }
 }
 
-function clearPendingSkillPreviews(): void {
-  set(pendingArchivePreview, null)
-  set(pendingRestorePreview, null)
-  set(pendingProjectionPreview, null)
-  set(pendingClearPreview, null)
-}
-
 function toggleArchiveSkill(skillId: string): void {
+  invalidatePendingSkillPreviews()
   const cur = read(selectedArchiveIds)
   const next = cur.includes(skillId) ? cur.filter((id) => id !== skillId) : [...cur, skillId]
   set(selectedArchiveIds, next)
-  set(pendingArchivePreview, null)
   set(skillsActionError, null)
 }
 
 function applyArchiveQuickFilter(inv: SkillGovernanceInventory, mode: 'principles' | 'low-freq-orca' | 'excess' | 'clear'): void {
-  set(pendingArchivePreview, null)
+  invalidatePendingSkillPreviews()
   set(skillsActionError, null)
   if (mode === 'clear') {
     set(selectedArchiveIds, [])
@@ -429,11 +429,11 @@ function applyArchiveQuickFilter(inv: SkillGovernanceInventory, mode: 'principle
 async function requestArchivePreview(): Promise<void> {
   const ids = read(selectedArchiveIds)
   if (ids.length === 0) return
+  invalidatePendingSkillPreviews()
   const seq = ++skillsActionSeq
   set(skillsActionBusy, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
-  clearPendingSkillPreviews()
   try {
     const preview = await plugin.request('skills.previewArchive', { skillIds: ids })
     if (seq !== skillsActionSeq) return
@@ -449,40 +449,41 @@ async function requestArchivePreview(): Promise<void> {
 async function confirmArchive(): Promise<void> {
   const preview = read(pendingArchivePreview)
   if (!preview || preview.toArchive.length === 0) return
-  const skillIds = preview.toArchive.map((item) => item.skillId)
+  const previewToken = preview.previewToken
   const seq = ++skillsActionSeq
+  set(pendingArchivePreview, null)
   set(skillsActionBusy, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
   try {
-    const result = await plugin.request('skills.archive', { skillIds })
+    const result = await plugin.request('skills.archive', { previewToken })
     if (seq !== skillsActionSeq) return
-    set(pendingArchivePreview, null)
     set(selectedArchiveIds, [])
     set(
       skillsActionNotice,
-      `已归档 ${result.archived.length} 项到 Vault（移除 ${result.removedAliasLinks.length} 个别名链接，冲突 ${result.conflicts.length} 项）。`
+      `已归档 ${result.archived.length} 项到 Vault（移除 ${result.removedAliasLabels.length} 个别名链接，冲突 ${result.conflicts.length} 项）。`
     )
     void loadSkillInventory()
     void loadUsageMetrics()
   } catch (err) {
     if (seq !== skillsActionSeq) return
     set(skillsActionError, `执行归档失败: ${toErrorMessage(err)}`)
+    void loadSkillInventory()
   } finally {
     if (seq === skillsActionSeq) set(skillsActionBusy, false)
   }
 }
 
 async function requestRestorePreview(skillIds: string[] | 'all'): Promise<void> {
+  invalidatePendingSkillPreviews()
   const seq = ++skillsActionSeq
   set(skillsActionBusy, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
-  clearPendingSkillPreviews()
   try {
     const preview = await plugin.request('skills.previewRestore', { skillIds })
     if (seq !== skillsActionSeq) return
-    set(pendingRestorePreview, { skillIds, preview })
+    set(pendingRestorePreview, preview)
   } catch (err) {
     if (seq !== skillsActionSeq) return
     set(skillsActionError, `预览还原失败: ${toErrorMessage(err)}`)
@@ -492,41 +493,43 @@ async function requestRestorePreview(skillIds: string[] | 'all'): Promise<void> 
 }
 
 async function confirmRestore(): Promise<void> {
-  const pending = read(pendingRestorePreview)
-  if (!pending || pending.preview.toRestore.length === 0) return
+  const preview = read(pendingRestorePreview)
+  if (!preview || preview.toRestore.length === 0) return
+  const previewToken = preview.previewToken
   const seq = ++skillsActionSeq
+  set(pendingRestorePreview, null)
   set(skillsActionBusy, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
   try {
-    const result = await plugin.request('skills.restore', { skillIds: pending.skillIds })
+    const result = await plugin.request('skills.restore', { previewToken })
     if (seq !== skillsActionSeq) return
-    set(pendingRestorePreview, null)
     set(
       skillsActionNotice,
-      `已还原 ${result.restored.length} 项到全局目录（重建 ${result.restoredAliasLinks.length} 个别名链接，冲突 ${result.conflicts.length} 项）。`
+      `已还原 ${result.restored.length} 项到全局目录（重建 ${result.restoredAliasLabels.length} 个别名链接，冲突 ${result.conflicts.length} 项）。`
     )
     void loadSkillInventory()
     void loadUsageMetrics()
   } catch (err) {
     if (seq !== skillsActionSeq) return
     set(skillsActionError, `执行还原失败: ${toErrorMessage(err)}`)
+    void loadSkillInventory()
   } finally {
     if (seq === skillsActionSeq) set(skillsActionBusy, false)
   }
 }
 
-async function requestProjectionPreview(botDirName: string, profileName: string): Promise<void> {
-  if (!botDirName || !profileName) return
+async function requestProjectionPreview(botId: string, profileName: string): Promise<void> {
+  if (!botId || !profileName) return
+  invalidatePendingSkillPreviews()
   const seq = ++skillsActionSeq
   set(skillsActionBusy, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
-  clearPendingSkillPreviews()
   try {
-    const preview = await plugin.request('skills.previewProjection', { botDirName, profileName })
+    const preview = await plugin.request('skills.previewProjection', { botId, profileName })
     if (seq !== skillsActionSeq) return
-    set(pendingProjectionPreview, { botDirName, profileName, preview })
+    set(pendingProjectionPreview, preview)
   } catch (err) {
     if (seq !== skillsActionSeq) return
     set(skillsActionError, `预览角色投影失败: ${toErrorMessage(err)}`)
@@ -536,44 +539,43 @@ async function requestProjectionPreview(botDirName: string, profileName: string)
 }
 
 async function confirmProjection(): Promise<void> {
-  const pending = read(pendingProjectionPreview)
-  if (!pending) return
+  const preview = read(pendingProjectionPreview)
+  if (!preview) return
+  const previewToken = preview.previewToken
   const seq = ++skillsActionSeq
+  set(pendingProjectionPreview, null)
   set(skillsActionBusy, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
   try {
-    const result = await plugin.request('skills.applyProjection', {
-      botDirName: pending.botDirName,
-      profileName: pending.profileName
-    })
+    const result = await plugin.request('skills.applyProjection', { previewToken })
     if (seq !== skillsActionSeq) return
-    set(pendingProjectionPreview, null)
     set(
       skillsActionNotice,
-      `已应用 ${pending.profileName} 投影至 ${pending.botDirName}（新增 ${result.added.length} / 更新 ${result.updated.length} / 移除 ${result.removed.length} / 手工冲突 ${result.manualConflicts.length}）。`
+      `已应用 ${result.profileName ?? '自定义'} 投影至 ${result.botName}（新增 ${result.added.length} / 更新 ${result.updated.length} / 移除 ${result.removed.length} / 手工冲突 ${result.manualConflicts.length}）。`
     )
     void loadSkillInventory()
     void loadComplianceAudit()
   } catch (err) {
     if (seq !== skillsActionSeq) return
     set(skillsActionError, `执行投影失败: ${toErrorMessage(err)}`)
+    void loadSkillInventory()
   } finally {
     if (seq === skillsActionSeq) set(skillsActionBusy, false)
   }
 }
 
-async function requestClearProjectionPreview(botDirName: string): Promise<void> {
-  if (!botDirName) return
+async function requestClearProjectionPreview(botId: string): Promise<void> {
+  if (!botId) return
+  invalidatePendingSkillPreviews()
   const seq = ++skillsActionSeq
   set(skillsActionBusy, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
-  clearPendingSkillPreviews()
   try {
-    const preview = await plugin.request('skills.previewClearProjection', { botDirName })
+    const preview = await plugin.request('skills.previewClearProjection', { botId })
     if (seq !== skillsActionSeq) return
-    set(pendingClearPreview, { botDirName, preview })
+    set(pendingClearPreview, preview)
   } catch (err) {
     if (seq !== skillsActionSeq) return
     set(skillsActionError, `预览清理投影失败: ${toErrorMessage(err)}`)
@@ -583,25 +585,27 @@ async function requestClearProjectionPreview(botDirName: string): Promise<void> 
 }
 
 async function confirmClearProjection(): Promise<void> {
-  const pending = read(pendingClearPreview)
-  if (!pending) return
+  const preview = read(pendingClearPreview)
+  if (!preview) return
+  const previewToken = preview.previewToken
   const seq = ++skillsActionSeq
+  set(pendingClearPreview, null)
   set(skillsActionBusy, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
   try {
-    const result = await plugin.request('skills.clearProjection', { botDirName: pending.botDirName })
+    const result = await plugin.request('skills.clearProjection', { previewToken })
     if (seq !== skillsActionSeq) return
-    set(pendingClearPreview, null)
     set(
       skillsActionNotice,
-      `已清理 ${pending.botDirName} 的 ${result.removed.length} 项受管投影（保留 ${result.preservedManualSkills.length} 项手工技能）。`
+      `已清理 ${result.botName} 的 ${result.removed.length} 项受管投影（保留 ${result.preservedManualSkills.length} 项手工技能）。`
     )
     void loadSkillInventory()
     void loadComplianceAudit()
   } catch (err) {
     if (seq !== skillsActionSeq) return
     set(skillsActionError, `清理投影失败: ${toErrorMessage(err)}`)
+    void loadSkillInventory()
   } finally {
     if (seq === skillsActionSeq) set(skillsActionBusy, false)
   }
@@ -1306,17 +1310,17 @@ function renderSkillGovernanceTab() {
   const actionNotice = read(skillsActionNotice)
   const selectedIds = read(selectedArchiveIds)
   const archivePreview = read(pendingArchivePreview)
-  const restorePreviewState = read(pendingRestorePreview)
-  const projBotDir = read(selectedProjectionBot)
+  const restorePreview = read(pendingRestorePreview)
+  const projBotId = read(selectedProjectionBotId)
   const projProfile = read(selectedProjectionProfile)
-  const projPreviewState = read(pendingProjectionPreview)
-  const clearPreviewState = read(pendingClearPreview)
+  const projPreview = read(pendingProjectionPreview)
+  const clearPreview = read(pendingClearPreview)
 
   const activeBots =
     inv && inv.activeBotCheckAvailable ? inv.bots.filter((b) => b.activeInOrca) : []
   const selectedBotObj =
-    activeBots.find((b) => b.dirName === projBotDir) ?? activeBots[0] ?? null
-  const effectiveBotDir = selectedBotObj?.dirName ?? ''
+    activeBots.find((b) => b.botId === projBotId) ?? activeBots[0] ?? null
+  const effectiveBotId = selectedBotObj?.botId ?? ''
   const profileKeys = inv ? Object.keys(inv.profiles) : []
   const effectiveProfile = profileKeys.includes(projProfile) ? projProfile : profileKeys[0] ?? ''
 
@@ -1437,7 +1441,7 @@ function renderSkillGovernanceTab() {
               </Row>
 
               {inv.globalSkills.length === 0 ? (
-                <EmptyState icon="file-text" title="全局技能目录为空" description={inv.paths.globalSkillsDir} />
+                <EmptyState icon="file-text" title="全局技能目录为空" description={inv.paths.globalSkillsLabel} />
               ) : (
                 <List label="全局技能列表">
                   {inv.globalSkills.map((skill) => {
@@ -1447,7 +1451,7 @@ function renderSkillGovernanceTab() {
                         key={skill.skillId}
                         icon="file-text"
                         title={skill.skillId}
-                        description={`${CATEGORY_LABELS[skill.category]} · ~${skill.estimatedMetadataTokens} tok · ${skill.sectionCount} 节${skill.aliasLinks.length > 0 ? ` · ${skill.aliasLinks.length} 个别名链接` : ''}`}
+                        description={`${CATEGORY_LABELS[skill.category]} · ~${skill.estimatedMetadataTokens} tok · ${skill.sectionCount} 节${skill.aliasCount > 0 ? ` · ${skill.aliasCount} 个别名链接` : ''}`}
                         current={isSelected}
                         onPress={() => toggleArchiveSkill(skill.skillId)}
                       >
@@ -1499,7 +1503,7 @@ function renderSkillGovernanceTab() {
                       >
                         确认归档到 Vault
                       </Button>
-                      <Button size="xs" variant="ghost" disabled={busy} onPress={() => set(pendingArchivePreview, null)}>
+                      <Button size="xs" variant="ghost" disabled={busy} onPress={invalidatePendingSkillPreviews}>
                         取消
                       </Button>
                     </Row>
@@ -1534,7 +1538,7 @@ function renderSkillGovernanceTab() {
                       key={skill.skillId}
                       icon="file-text"
                       title={skill.skillId}
-                      description={`${CATEGORY_LABELS[skill.category]} · ~${skill.estimatedMetadataTokens} tok · 记录 ${skill.recordedAliasLinks.length} 个别名链接`}
+                      description={`${CATEGORY_LABELS[skill.category]} · ~${skill.estimatedMetadataTokens} tok · 记录 ${skill.recordedAliasCount} 个别名链接`}
                     >
                       <Button
                         size="xs"
@@ -1549,32 +1553,32 @@ function renderSkillGovernanceTab() {
                 </List>
               )}
 
-              {restorePreviewState ? (
-                <Callout tone="warning" title={`Dry-Run 还原预览（${restorePreviewState.preview.toRestore.length} 项）`}>
+              {restorePreview ? (
+                <Callout tone="warning" title={`Dry-Run 还原预览（${restorePreview.toRestore.length} 项）`}>
                   <Stack gap="xs">
                     <Text size="xs">
-                      {`将无损还原 ${restorePreviewState.preview.toRestore.length} 项至全局目录，并重建 ${restorePreviewState.preview.aliasLinksToRestore.length} 个别名链接。`}
+                      {`将无损还原 ${restorePreview.toRestore.length} 项至全局目录，并重建 ${restorePreview.aliasLinksToRestore.length} 个别名链接。`}
                     </Text>
-                    {restorePreviewState.preview.toRestore.length > 0 ? (
+                    {restorePreview.toRestore.length > 0 ? (
                       <Text size="xs">
-                        {`还原项：${restorePreviewState.preview.toRestore.map((i) => i.skillId).join(', ')}`}
+                        {`还原项：${restorePreview.toRestore.map((i) => i.skillId).join(', ')}`}
                       </Text>
                     ) : null}
-                    {restorePreviewState.preview.conflicts.length > 0 ? (
+                    {restorePreview.conflicts.length > 0 ? (
                       <Text size="xs">
-                        {`冲突跳过 (${restorePreviewState.preview.conflicts.length})：${restorePreviewState.preview.conflicts.map((c) => `${c.skillId}(${c.reason})`).join(', ')}`}
+                        {`冲突跳过 (${restorePreview.conflicts.length})：${restorePreview.conflicts.map((c) => `${c.skillId}(${c.reason})`).join(', ')}`}
                       </Text>
                     ) : null}
                     <Row gap="xs" wrap>
                       <Button
                         size="xs"
                         variant="outline"
-                        disabled={busy || restorePreviewState.preview.toRestore.length === 0}
+                        disabled={busy || restorePreview.toRestore.length === 0}
                         onPress={() => void confirmRestore()}
                       >
                         确认还原
                       </Button>
-                      <Button size="xs" variant="ghost" disabled={busy} onPress={() => set(pendingRestorePreview, null)}>
+                      <Button size="xs" variant="ghost" disabled={busy} onPress={invalidatePendingSkillPreviews}>
                         取消
                       </Button>
                     </Row>
@@ -1604,15 +1608,14 @@ function renderSkillGovernanceTab() {
                 <Stack gap="sm">
                   <Select
                     label="目标活跃 Bot（实时注册表已校验）"
-                    value={effectiveBotDir}
+                    value={effectiveBotId}
                     options={activeBots.map((b) => ({
-                      value: b.dirName,
-                      label: `${b.botName} (${b.dirName})`
+                      value: b.botId,
+                      label: `${b.botName} (${b.botId})`
                     }))}
                     onChange={(val) => {
-                      set(selectedProjectionBot, val)
-                      set(pendingProjectionPreview, null)
-                      set(pendingClearPreview, null)
+                      set(selectedProjectionBotId, val)
+                      invalidatePendingSkillPreviews()
                     }}
                   />
 
@@ -1625,7 +1628,7 @@ function renderSkillGovernanceTab() {
                     }))}
                     onChange={(val) => {
                       set(selectedProjectionProfile, val)
-                      set(pendingProjectionPreview, null)
+                      invalidatePendingSkillPreviews()
                     }}
                   />
 
@@ -1656,38 +1659,38 @@ function renderSkillGovernanceTab() {
                     <Button
                       size="xs"
                       variant="outline"
-                      disabled={busy || !effectiveBotDir || !effectiveProfile}
-                      onPress={() => void requestProjectionPreview(effectiveBotDir, effectiveProfile)}
+                      disabled={busy || !effectiveBotId || !effectiveProfile}
+                      onPress={() => void requestProjectionPreview(effectiveBotId, effectiveProfile)}
                     >
                       预览投影 Diff
                     </Button>
                     <Button
                       size="xs"
                       variant="ghost"
-                      disabled={busy || !effectiveBotDir || !selectedBotObj || selectedBotObj.managedSkills.length === 0}
-                      onPress={() => void requestClearProjectionPreview(effectiveBotDir)}
+                      disabled={busy || !effectiveBotId || !selectedBotObj || selectedBotObj.managedSkills.length === 0}
+                      onPress={() => void requestClearProjectionPreview(effectiveBotId)}
                     >
                       预览清理受管投影
                     </Button>
                   </Row>
 
-                  {projPreviewState ? (
+                  {projPreview ? (
                     <Callout
-                      tone={projPreviewState.preview.manualConflicts.length > 0 ? 'warning' : 'neutral'}
-                      title={`Dry-Run 投影预览 · ${projPreviewState.botDirName} (${projPreviewState.profileName})`}
+                      tone={projPreview.manualConflicts.length > 0 ? 'warning' : 'neutral'}
+                      title={`Dry-Run 投影预览 · ${projPreview.botName} (${projPreview.profileName ?? '自定义'})`}
                     >
                       <Stack gap="xs">
                         <Text size="xs">
-                          {`新增：${projPreviewState.preview.toAdd.map((i) => i.skillId).join(', ') || '无'} · 更新：${projPreviewState.preview.toUpdate.map((i) => i.skillId).join(', ') || '无'} · 移除：${projPreviewState.preview.toRemove.map((i) => i.skillId).join(', ') || '无'}`}
+                          {`新增：${projPreview.toAdd.map((i) => i.skillId).join(', ') || '无'} · 更新：${projPreview.toUpdate.map((i) => i.skillId).join(', ') || '无'} · 移除：${projPreview.toRemove.map((i) => i.skillId).join(', ') || '无'}`}
                         </Text>
-                        {projPreviewState.preview.missing.length > 0 ? (
+                        {projPreview.missing.length > 0 ? (
                           <Text size="xs">
-                            {`库存缺失（已跳过）：${projPreviewState.preview.missing.join(', ')}`}
+                            {`库存缺失（已跳过）：${projPreview.missing.join(', ')}`}
                           </Text>
                         ) : null}
-                        {projPreviewState.preview.manualConflicts.length > 0 ? (
+                        {projPreview.manualConflicts.length > 0 ? (
                           <Text size="xs">
-                            {`手工技能冲突（拒绝覆盖）：${projPreviewState.preview.manualConflicts.map((c) => c.skillId).join(', ')}`}
+                            {`手工技能冲突（拒绝覆盖）：${projPreview.manualConflicts.map((c) => `${c.skillId}(${c.reason})`).join(', ')}`}
                           </Text>
                         ) : null}
                         <Row gap="xs" wrap>
@@ -1698,7 +1701,7 @@ function renderSkillGovernanceTab() {
                             size="xs"
                             variant="ghost"
                             disabled={busy}
-                            onPress={() => set(pendingProjectionPreview, null)}
+                            onPress={invalidatePendingSkillPreviews}
                           >
                             取消
                           </Button>
@@ -1707,17 +1710,22 @@ function renderSkillGovernanceTab() {
                     </Callout>
                   ) : null}
 
-                  {clearPreviewState ? (
-                    <Callout tone="warning" title={`Dry-Run 清理预览 · ${clearPreviewState.botDirName}`}>
+                  {clearPreview ? (
+                    <Callout tone="warning" title={`Dry-Run 清理预览 · ${clearPreview.botName}`}>
                       <Stack gap="xs">
                         <Text size="xs">
-                          {`将移除受管技能：${clearPreviewState.preview.toRemove.map((i) => i.skillId).join(', ') || '无'}；保留手工技能：${clearPreviewState.preview.preservedManualSkills.join(', ') || '无'}`}
+                          {`将移除受管技能：${clearPreview.toRemove.map((i) => i.skillId).join(', ') || '无'}；保留手工技能：${clearPreview.preservedManualSkills.join(', ') || '无'}`}
                         </Text>
+                        {clearPreview.manualConflicts.length > 0 ? (
+                          <Text size="xs">
+                            {`手工修改冲突（拒绝删除）：${clearPreview.manualConflicts.map((c) => c.skillId).join(', ')}`}
+                          </Text>
+                        ) : null}
                         <Row gap="xs" wrap>
                           <Button
                             size="xs"
                             variant="outline"
-                            disabled={busy || clearPreviewState.preview.toRemove.length === 0}
+                            disabled={busy || clearPreview.toRemove.length === 0}
                             onPress={() => void confirmClearProjection()}
                           >
                             确认清理受管投影
@@ -1726,7 +1734,7 @@ function renderSkillGovernanceTab() {
                             size="xs"
                             variant="ghost"
                             disabled={busy}
-                            onPress={() => set(pendingClearPreview, null)}
+                            onPress={invalidatePendingSkillPreviews}
                           >
                             取消
                           </Button>

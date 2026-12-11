@@ -62,11 +62,12 @@ const usageFixture: UsageMetrics = {
 
 const emptySkillsFixture: SkillGovernanceInventory = {
   paths: {
-    globalSkillsDir: 'C:/tmp/skills',
-    aliasDirs: [],
-    vaultDir: 'C:/tmp/vault',
-    botsDir: 'C:/tmp/bots'
+    globalSkillsLabel: '~/.agents/skills',
+    aliasDirLabels: [],
+    vaultLabel: '~/.orca/skill-vault',
+    botsLabel: '~/.orca/bots'
   },
+  vaultManifestRevision: 0,
   tokenEstimateNote: '元数据库存估算口径：Math.round(nonCjk / 4 + cjk)',
   healthyLimit: 12,
   warnLimit: 30,
@@ -380,9 +381,9 @@ test('Round-4: persisted selectedScope v2 migration (all / scope:long9 / __all__
   assert.deepEqual(view.refusals, [])
 })
 
-test('v0.2.0 Tab 4: dry-run preview before archive confirm, role projection confirm, and multi-tab fault isolation', async () => {
-  const archiveCalls: string[][] = []
-  const projectionCalls: Array<{ botDirName: string; profileName?: string | null }> = []
+test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection confirm, and multi-tab fault isolation', async () => {
+  const archiveTokens: string[] = []
+  const projectionTokens: string[] = []
 
   const skillsInv: SkillGovernanceInventory = {
     ...emptySkillsFixture,
@@ -409,7 +410,8 @@ test('v0.2.0 Tab 4: dry-run preview before archive confirm, role projection conf
         hasReferences: false,
         hasScripts: false,
         estimatedMetadataTokens: 25,
-        aliasLinks: ['C:/tmp/claude/principle-fix-root-causes'],
+        aliasCount: 1,
+        aliasLabels: ['~/.claude/skills/principle-fix-root-causes'],
         upstreamVersion: '1.0.0',
         upstreamCommit: null,
         updatedAt: 1
@@ -418,11 +420,11 @@ test('v0.2.0 Tab 4: dry-run preview before archive confirm, role projection conf
     activeBotCheckAvailable: true,
     bots: [
       {
-        dirName: 'builder',
-        botName: 'Builder-Bot',
         botId: 'bot-builder-1',
+        botName: 'Builder-Bot',
         activeInOrca: true,
         profile: null,
+        manifestRevision: 0,
         managedSkills: [],
         manualSkills: ['typescript-best-practices']
       }
@@ -482,46 +484,55 @@ test('v0.2.0 Tab 4: dry-run preview before archive confirm, role projection conf
       'skills.inventory': () => skillsInv,
       'skills.previewArchive': (input: { skillIds: string[] }) => ({
         dryRun: true as const,
+        previewToken: 'tok-arch-1',
+        expiresAt: Date.now() + 300_000,
+        manifestRevision: 0,
         toArchive: input.skillIds.map((skillId) => ({
           skillId,
           name: skillId,
           category: 'pstack-principle' as const,
-          sourcePath: `C:/tmp/skills/${skillId}`,
-          vaultPath: `C:/tmp/vault/skills/${skillId}`,
           sha256: 'abc',
+          packageSha256: 'pkg-abc',
           estimatedMetadataTokens: 25,
-          aliasLinks: [`C:/tmp/claude/${skillId}`]
+          aliasLabels: [`~/.claude/skills/${skillId}`]
         })),
         aliasLinksToRemove: [
           {
             skillId: 'principle-fix-root-causes',
-            linkPath: 'C:/tmp/claude/principle-fix-root-causes',
-            aliasDir: 'C:/tmp/claude'
+            displayLabel: '~/.claude/skills/principle-fix-root-causes'
           }
         ],
         conflicts: [],
         estimatedSavedTokens: 25
       }),
-      'skills.archive': (input: { skillIds: string[] }) => {
-        archiveCalls.push(input.skillIds)
+      'skills.archive': (input: { previewToken: string }) => {
+        archiveTokens.push(input.previewToken)
         return {
           dryRun: false as const,
-          archived: input.skillIds.map((skillId) => ({
-            skillId,
-            vaultPath: `C:/tmp/vault/skills/${skillId}`,
-            sha256: 'abc',
-            archivedAt: 2
-          })),
-          removedAliasLinks: ['C:/tmp/claude/principle-fix-root-causes'],
+          manifestRevision: 2,
+          archived: [
+            {
+              skillId: 'principle-fix-root-causes',
+              sha256: 'abc',
+              packageSha256: 'pkg-abc',
+              archivedAt: 2
+            }
+          ],
+          removedAliasLabels: ['~/.claude/skills/principle-fix-root-causes'],
+          items: [{ skillId: 'principle-fix-root-causes', status: 'committed' as const }],
           conflicts: [],
           estimatedSavedTokens: 25
         }
       },
-      'skills.previewProjection': (input: { botDirName: string; profileName?: string | null }) => ({
+      'skills.previewProjection': (input: { botId: string; profileName?: string | null }) => ({
         dryRun: true as const,
-        botDirName: input.botDirName,
+        previewToken: 'tok-proj-1',
+        expiresAt: Date.now() + 300_000,
+        botId: input.botId,
+        botName: 'Builder-Bot',
         profileName: input.profileName ?? null,
-        toAdd: [{ skillId: 'tdd', source: 'global' as const, sha256: 'tdd1', destPath: 'C:/tmp/bots/builder/skills/tdd' }],
+        manifestRevision: 0,
+        toAdd: [{ skillId: 'tdd', source: 'global' as const, sha256: 'tdd1', packageSha256: 'pkg-tdd1' }],
         toUpdate: [],
         toKeep: [],
         toRemove: [],
@@ -530,16 +541,18 @@ test('v0.2.0 Tab 4: dry-run preview before archive confirm, role projection conf
           {
             skillId: 'typescript-best-practices',
             reason: 'manual_skill_conflict',
-            path: 'C:/tmp/bots/builder/skills/typescript-best-practices'
+            displayPath: 'skills/typescript-best-practices'
           }
         ]
       }),
-      'skills.applyProjection': (input: { botDirName: string; profileName?: string | null }) => {
-        projectionCalls.push(input)
+      'skills.applyProjection': (input: { previewToken: string }) => {
+        projectionTokens.push(input.previewToken)
         return {
           dryRun: false as const,
-          botDirName: input.botDirName,
-          profileName: input.profileName ?? null,
+          botId: 'bot-builder-1',
+          botName: 'Builder-Bot',
+          profileName: 'builder',
+          manifestRevision: 1,
           added: ['tdd'],
           updated: [],
           removed: [],
@@ -548,7 +561,7 @@ test('v0.2.0 Tab 4: dry-run preview before archive confirm, role projection conf
             {
               skillId: 'typescript-best-practices',
               reason: 'manual_skill_conflict',
-              path: 'C:/tmp/bots/builder/skills/typescript-best-practices'
+              displayPath: 'skills/typescript-best-practices'
             }
           ]
         }
@@ -561,21 +574,20 @@ test('v0.2.0 Tab 4: dry-run preview before archive confirm, role projection conf
   // 1. Quick-select principles + Dry-Run preview: MUST NOT call skills.archive yet!
   await view.press({ text: '全部 principle-*' })
   await view.press({ text: '预览归档 Diff' })
-  assert.equal(archiveCalls.length, 0)
+  assert.equal(archiveTokens.length, 0)
   assert.ok(view.find({ text: /Dry-Run 归档预览/ }))
 
-  // 2. Confirm archive -> calls skills.archive with exact IDs
+  // 2. Confirm archive -> sends bound previewToken
   await view.press({ text: '确认归档到 Vault' })
-  assert.deepEqual(archiveCalls, [['principle-fix-root-causes']])
+  assert.deepEqual(archiveTokens, ['tok-arch-1'])
   assert.ok(view.find({ text: /已归档 1 项到 Vault/ }))
 
-  // 3. Role projection Dry-Run preview -> shows manual conflict -> Confirm applies projection
+  // 3. Role projection Dry-Run preview -> shows manual conflict -> Confirm sends bound previewToken
   await view.press({ text: '预览投影 Diff' })
-  assert.equal(projectionCalls.length, 0)
+  assert.equal(projectionTokens.length, 0)
   assert.ok(view.find({ text: /手工技能冲突（拒绝覆盖）：typescript-best-practices/ }))
   await view.press({ text: '确认应用投影' })
-  assert.equal(projectionCalls.length, 1)
-  assert.equal(projectionCalls[0].botDirName, 'builder')
+  assert.deepEqual(projectionTokens, ['tok-proj-1'])
   await view.unmount()
 
   // 4. Multi-tab fault isolation: skills.inventory failure MUST NOT break Tab 1!

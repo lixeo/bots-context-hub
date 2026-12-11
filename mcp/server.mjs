@@ -363,14 +363,37 @@ function fitToolResultToWireBudget(toolName, id, resultObj, useStructured, frami
       }
     }
     const finalText = safeSliceRange(origText, 0, lo).text
-    const nextOff = working.offset + finalText.length
+    const nextEnd = working.offset + finalText.length
+    const hasMore = nextEnd < working.section_chars
+
+    if (hasMore && finalText.length === 0) {
+      const nextCodePoint = origText.length > 0 ? origText.codePointAt(0) : undefined
+      const minRequired = nextCodePoint !== undefined && nextCodePoint > 0xffff ? 2 : 1
+      const errPayload = {
+        error_code: 'BUDGET_TOO_SMALL',
+        message: `Wire frame budget of ${maxBytes} bytes cannot fit the next Unicode code point at offset ${working.offset}`,
+        offset: working.offset,
+        min_required_chars: minRequired
+      }
+      const errResult = {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify(errPayload) }]
+      }
+      if (useStructured) {
+        errResult.structuredContent = errPayload
+      }
+      return { jsonrpc: '2.0', id, result: errResult }
+    }
+
     const finalObj = {
       ...working,
       text: finalText,
       returned_chars: finalText.length,
-      truncated: true,
-      next_offset: nextOff,
-      truncation_notice: `Truncated to fit wire budget (${finalText.length} of ${working.section_chars} chars shown). Call ${toolName} with offset=${nextOff} to continue.`
+      truncated: hasMore,
+      next_offset: hasMore ? nextEnd : null,
+      truncation_notice: hasMore
+        ? `Truncated to fit wire budget (${finalText.length} of ${working.section_chars} chars shown). Call ${toolName} with offset=${nextEnd} to continue.`
+        : null
     }
     return buildToolSuccessEnvelope(id, finalObj, useStructured)
   }
@@ -647,9 +670,16 @@ export function handleJsonRpcMessage(store, message, session = createSessionStat
               }
             }
           }
+          const isSkillTool = toolName === 'skill_search' || toolName === 'skill_get'
+          const safeErrorCode = typeof code === 'string' ? code : 'TOOL_ERROR'
+          const rawMessage = toolErr instanceof Error ? toolErr.message : String(toolErr)
+          const safeMessage =
+            isSkillTool && !code
+              ? 'Skill storage operation failed'
+              : rawMessage
           const errPayload = {
-            error_code: typeof code === 'string' ? code : 'TOOL_ERROR',
-            message: toolErr instanceof Error ? toolErr.message : String(toolErr),
+            error_code: safeErrorCode,
+            message: safeMessage,
             ...(toolErr?.details && typeof toolErr.details === 'object' ? toolErr.details : {})
           }
           const errResult = {

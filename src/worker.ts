@@ -1,6 +1,7 @@
 // Read-only trusted worker for Bots Context Hub.
 // Reuses mcp/store.mjs directly (no duplicate SQL) and never mutates local Orca/Bot configs.
 import { execFileSync } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -11,10 +12,13 @@ import {
   applyBotProjection,
   archiveSkills,
   clearBotProjection,
+  lstatSafe,
   previewArchiveSkills,
   previewBotProjection,
   previewClearBotProjection,
   previewRestoreSkills,
+  resolveBotDirSafe,
+  resolveSkillPaths,
   restoreSkills,
   scanSkillInventory
 } from '../mcp/skills-store.mjs'
@@ -675,74 +679,426 @@ export function buildComplianceAudit(): ComplianceAudit {
   }
 }
 
-export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
-  const inv = scanSkillInventory()
-  const activeLookup = queryActiveOrcaBots()
+const PREVIEW_TOKEN_TTL_MS = 5 * 60 * 1000
 
-  const bots = inv.bots.map((bot) => {
-    const matchedLive = activeLookup.available
-      ? (bot.botId ? activeLookup.byId.get(bot.botId) : undefined) ?? activeLookup.byName.get(bot.botName)
-      : undefined
-    return {
-      dirName: bot.dirName,
-      botName: matchedLive?.name ?? bot.botName,
-      botId: matchedLive?.id ?? bot.botId,
-      activeInOrca: Boolean(matchedLive),
-      profile: bot.profile,
-      managedSkills: bot.managedSkills,
-      manualSkills: bot.manualSkills
+interface PreviewTokenRecord {
+  action: 'archive' | 'restore' | 'projection' | 'clear_projection'
+  expiresAt: number
+  skillIds: string[]
+  botId: string | null
+  botDirName: string | null
+  profileName: string | null
+  manifestRevision: number
+  packageHashes: Record<string, string>
+}
+
+const previewTokenStore = new Map<string, PreviewTokenRecord>()
+
+function pruneExpiredPreviewTokens(now = Date.now()): void {
+  for (const [token, rec] of previewTokenStore.entries()) {
+    if (rec.expiresAt <= now) {
+      previewTokenStore.delete(token)
     }
-  })
-  bots.sort((a, b) => {
-    if (a.activeInOrca !== b.activeInOrca) return a.activeInOrca ? -1 : 1
-    return a.botName.localeCompare(b.botName)
-  })
-
-  return {
-    ...inv,
-    activeBotCheckAvailable: activeLookup.available,
-    bots
   }
 }
 
-export function previewArchiveAction(input: { skillIds: string[] }): SkillArchivePreview {
-  return previewArchiveSkills(input.skillIds)
+function issuePreviewToken(record: Omit<PreviewTokenRecord, 'expiresAt'>): { token: string; expiresAt: number } {
+  const now = Date.now()
+  pruneExpiredPreviewTokens(now)
+  const token = crypto.randomBytes(24).toString('base64url')
+  const expiresAt = now + PREVIEW_TOKEN_TTL_MS
+  previewTokenStore.set(token, { ...record, expiresAt })
+  return { token, expiresAt }
 }
 
-export function applyArchiveAction(input: { skillIds: string[] }): SkillArchiveApply {
-  return archiveSkills(input.skillIds)
+function consumePreviewToken(
+  token: unknown,
+  expectedAction: PreviewTokenRecord['action']
+): PreviewTokenRecord {
+  const now = Date.now()
+  pruneExpiredPreviewTokens(now)
+  if (typeof token !== 'string' || token.trim().length === 0) {
+    const err = new Error('PREVIEW_STALE: 缺少有效的预览令牌，请先重新预览。') as Error & { code?: string }
+    err.code = 'PREVIEW_STALE'
+    throw err
+  }
+  const rec = previewTokenStore.get(token)
+  // Always delete on lookup so tokens are strictly one-time use.
+  previewTokenStore.delete(token)
+  if (!rec || rec.action !== expectedAction || rec.expiresAt <= now) {
+    const err = new Error('PREVIEW_STALE: 预览令牌已失效或过期，请重新预览。') as Error & { code?: string }
+    err.code = 'PREVIEW_STALE'
+    throw err
+  }
+  return rec
+}
+
+const SANITIZED_SKILL_ERROR_MESSAGES: Record<string, string> = {
+  PREVIEW_STALE: '预览已过期或磁盘状态已变化，请重新预览后再确认。',
+  MANIFEST_CORRUPT: '技能清单文件已损坏或不可读，已拒绝写入以保护数据。',
+  BOT_NOT_ACTIVE: '目标 Bot 未在当前 Orca 实时注册表中处于活跃状态。',
+  BOT_IDENTITY_MISMATCH: '目标 Bot 目录的 bot.json 身份与实时注册表不一致。',
+  MANUAL_MODIFICATION_CONFLICT: '受管技能目录已被手工修改，已拒绝覆盖或删除。',
+  DESTINATION_EXISTS: '目标位置已存在同名条目，已拒绝覆盖。',
+  PATH_ESCAPE: '检测到符号链接越界或非普通目录/文件，已拦截操作。',
+  INVALID_BOT_SKILLS_DIR: 'Bot skills 目录校验失败，必须是普通物理目录。',
+  INVALID_SKILL_PACKAGE: '技能包结构不完整或包含非法条目。',
+  LOCK_TIMEOUT: '技能仓库正被其他进程占用，请稍后重试。',
+  LOCK_ERROR: '无法获取技能仓库排他锁。',
+  INVALID_PARAMS: '请求参数不合法，请检查后重试。',
+  NOT_FOUND: '未找到目标技能或 Bot。',
+  IO_ERROR: '文件系统访问失败，请检查权限后重试。'
+}
+
+function toSanitizedSkillError(err: unknown): Error & { code: string } {
+  const rawCode =
+    err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : 'SKILL_OP_FAILED'
+  const msg = SANITIZED_SKILL_ERROR_MESSAGES[rawCode] ?? '技能治理操作失败，请刷新状态后重试。'
+  const sanitized = new Error(`${rawCode}: ${msg}`) as Error & { code: string }
+  sanitized.code = rawCode
+  return sanitized
+}
+
+function runSanitizedSkillOp<T>(fn: () => T): T {
+  try {
+    return fn()
+  } catch (err) {
+    throw toSanitizedSkillError(err)
+  }
+}
+
+/**
+ * Strictly resolve an active Bot by stable live botId:
+ * 1. Must exist in live `orca bot list --environment local --json` registry.
+ * 2. Disk directory under botsDir must be a regular directory (not symlink) with regular bot.json whose id === botId.
+ */
+function resolveActiveBotDirById(botId: string): { botId: string; botName: string; botDirName: string } {
+  if (typeof botId !== 'string' || !botId.trim()) {
+    const err = new Error('Missing botId') as Error & { code?: string }
+    err.code = 'INVALID_PARAMS'
+    throw err
+  }
+  const activeLookup = queryActiveOrcaBots()
+  if (!activeLookup.available) {
+    const err = new Error('Active bot registry unavailable') as Error & { code?: string }
+    err.code = 'BOT_NOT_ACTIVE'
+    throw err
+  }
+  const liveBot = activeLookup.byId.get(botId.trim())
+  if (!liveBot || !liveBot.id) {
+    const err = new Error('Bot not active in registry') as Error & { code?: string }
+    err.code = 'BOT_NOT_ACTIVE'
+    throw err
+  }
+
+  const paths = resolveSkillPaths()
+  const botsProbe = lstatSafe(paths.botsDir)
+  if (!botsProbe.exists) {
+    const err = new Error('Bots directory missing') as Error & { code?: string }
+    err.code = 'NOT_FOUND'
+    throw err
+  }
+
+  const entries = fs.readdirSync(paths.botsDir)
+  for (const entryName of entries) {
+    if (entryName.startsWith('.')) continue
+    try {
+      const verified = resolveBotDirSafe(entryName, paths, liveBot.id)
+      return {
+        botId: liveBot.id,
+        botName: liveBot.name,
+        botDirName: verified.botDirName
+      }
+    } catch {
+      // Continue scanning until matching regular bot directory is found
+    }
+  }
+
+  const err = new Error('Active bot directory not verified on disk') as Error & { code?: string }
+  err.code = 'BOT_IDENTITY_MISMATCH'
+  throw err
+}
+
+export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
+  return runSanitizedSkillOp(() => {
+    const inv = scanSkillInventory()
+    const activeLookup = queryActiveOrcaBots()
+
+    const bots = inv.bots
+      .map((bot) => {
+        const matchedLive =
+          activeLookup.available && bot.botId ? activeLookup.byId.get(bot.botId) : undefined
+        const resolvedId = matchedLive?.id ?? bot.botId
+        if (!resolvedId) return null
+        return {
+          botId: resolvedId,
+          botName: matchedLive?.name ?? bot.botName,
+          activeInOrca: Boolean(matchedLive),
+          profile: bot.profile,
+          manifestRevision: bot.manifestRevision,
+          managedSkills: bot.managedSkills,
+          manualSkills: bot.manualSkills
+        }
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null)
+
+    bots.sort((a, b) => {
+      if (a.activeInOrca !== b.activeInOrca) return a.activeInOrca ? -1 : 1
+      return a.botName.localeCompare(b.botName)
+    })
+
+    return {
+      paths: inv.paths,
+      vaultManifestRevision: inv.vaultManifestRevision,
+      tokenEstimateNote: inv.tokenEstimateNote,
+      healthyLimit: inv.healthyLimit,
+      warnLimit: inv.warnLimit,
+      healthStatus: inv.healthStatus,
+      globalCount: inv.globalCount,
+      vaultCount: inv.vaultCount,
+      globalEstimatedTokens: inv.globalEstimatedTokens,
+      vaultEstimatedTokens: inv.vaultEstimatedTokens,
+      savedEstimatedTokens: inv.savedEstimatedTokens,
+      categoryCounts: inv.categoryCounts,
+      globalSkills: inv.globalSkills,
+      vaultSkills: inv.vaultSkills,
+      profiles: inv.profiles,
+      activeBotCheckAvailable: activeLookup.available,
+      bots,
+      refreshedAt: inv.refreshedAt
+    }
+  })
+}
+
+export function previewArchiveAction(input: { skillIds: string[] }): SkillArchivePreview {
+  return runSanitizedSkillOp(() => {
+    const prev = previewArchiveSkills(input.skillIds)
+    const { token, expiresAt } = issuePreviewToken({
+      action: 'archive',
+      skillIds: prev.toArchive.map((i) => i.skillId),
+      botId: null,
+      botDirName: null,
+      profileName: null,
+      manifestRevision: prev.manifestRevision,
+      packageHashes: prev.packageHashes
+    })
+    return {
+      dryRun: true,
+      previewToken: token,
+      expiresAt,
+      manifestRevision: prev.manifestRevision,
+      toArchive: prev.toArchive,
+      aliasLinksToRemove: prev.aliasLinksToRemove,
+      conflicts: prev.conflicts,
+      estimatedSavedTokens: prev.estimatedSavedTokens
+    }
+  })
+}
+
+export function applyArchiveAction(input: { previewToken: string }): SkillArchiveApply {
+  return runSanitizedSkillOp(() => {
+    const rec = consumePreviewToken(input?.previewToken, 'archive')
+    if (rec.skillIds.length === 0) {
+      return {
+        dryRun: false,
+        manifestRevision: rec.manifestRevision,
+        archived: [],
+        removedAliasLabels: [],
+        items: [],
+        conflicts: [],
+        estimatedSavedTokens: 0
+      }
+    }
+    return archiveSkills(rec.skillIds, {
+      expectedRevision: rec.manifestRevision,
+      expectedPackageHashes: rec.packageHashes
+    })
+  })
 }
 
 export function previewRestoreAction(input: { skillIds: string[] | 'all' }): SkillRestorePreview {
-  return previewRestoreSkills(input.skillIds)
+  return runSanitizedSkillOp(() => {
+    const prev = previewRestoreSkills(input.skillIds)
+    const { token, expiresAt } = issuePreviewToken({
+      action: 'restore',
+      skillIds: prev.toRestore.map((i) => i.skillId),
+      botId: null,
+      botDirName: null,
+      profileName: null,
+      manifestRevision: prev.manifestRevision,
+      packageHashes: prev.packageHashes
+    })
+    return {
+      dryRun: true,
+      previewToken: token,
+      expiresAt,
+      manifestRevision: prev.manifestRevision,
+      toRestore: prev.toRestore,
+      aliasLinksToRestore: prev.aliasLinksToRestore,
+      conflicts: prev.conflicts
+    }
+  })
 }
 
-export function applyRestoreAction(input: { skillIds: string[] | 'all' }): SkillRestoreApply {
-  return restoreSkills(input.skillIds)
+export function applyRestoreAction(input: { previewToken: string }): SkillRestoreApply {
+  return runSanitizedSkillOp(() => {
+    const rec = consumePreviewToken(input?.previewToken, 'restore')
+    if (rec.skillIds.length === 0) {
+      return {
+        dryRun: false,
+        manifestRevision: rec.manifestRevision,
+        restored: [],
+        restoredAliasLabels: [],
+        items: [],
+        conflicts: []
+      }
+    }
+    return restoreSkills(rec.skillIds, {
+      expectedRevision: rec.manifestRevision,
+      expectedPackageHashes: rec.packageHashes
+    })
+  })
 }
 
 export function previewProjectionAction(input: {
-  botDirName: string
+  botId: string
   profileName?: string | null
   skillIds?: string[] | null
 }): SkillProjectionPreview {
-  return previewBotProjection(input.botDirName, input.skillIds ?? null, input.profileName ?? null)
+  return runSanitizedSkillOp(() => {
+    const targetBot = resolveActiveBotDirById(input.botId)
+    const prev = previewBotProjection(
+      targetBot.botDirName,
+      input.skillIds ?? null,
+      input.profileName ?? null,
+      { expectedBotId: targetBot.botId }
+    )
+    const concreteSkillIds = [
+      ...prev.toAdd.map((i) => i.skillId),
+      ...prev.toUpdate.map((i) => i.skillId),
+      ...prev.toKeep.map((i) => i.skillId),
+      ...prev.manualConflicts.map((c) => c.skillId),
+      ...prev.missing
+    ]
+    const { token, expiresAt } = issuePreviewToken({
+      action: 'projection',
+      skillIds: concreteSkillIds,
+      botId: targetBot.botId,
+      botDirName: targetBot.botDirName,
+      profileName: prev.profileName,
+      manifestRevision: prev.manifestRevision,
+      packageHashes: prev.packageHashes
+    })
+    return {
+      dryRun: true,
+      previewToken: token,
+      expiresAt,
+      botId: targetBot.botId,
+      botName: targetBot.botName,
+      profileName: prev.profileName,
+      manifestRevision: prev.manifestRevision,
+      toAdd: prev.toAdd,
+      toUpdate: prev.toUpdate,
+      toKeep: prev.toKeep,
+      toRemove: prev.toRemove,
+      missing: prev.missing,
+      manualConflicts: prev.manualConflicts
+    }
+  })
 }
 
-export function applyProjectionAction(input: {
-  botDirName: string
-  profileName?: string | null
-  skillIds?: string[] | null
-}): SkillProjectionApply {
-  return applyBotProjection(input.botDirName, input.skillIds ?? null, input.profileName ?? null)
+export function applyProjectionAction(input: { previewToken: string }): SkillProjectionApply {
+  return runSanitizedSkillOp(() => {
+    const rec = consumePreviewToken(input?.previewToken, 'projection')
+    if (!rec.botId) {
+      const err = new Error('Missing botId in preview token') as Error & { code?: string }
+      err.code = 'PREVIEW_STALE'
+      throw err
+    }
+    const targetBot = resolveActiveBotDirById(rec.botId)
+    if (targetBot.botDirName !== rec.botDirName) {
+      const err = new Error('Bot directory changed since preview') as Error & { code?: string }
+      err.code = 'PREVIEW_STALE'
+      throw err
+    }
+    const res = applyBotProjection(targetBot.botDirName, rec.skillIds, rec.profileName, {
+      expectedBotId: targetBot.botId,
+      expectedRevision: rec.manifestRevision,
+      expectedPackageHashes: rec.packageHashes
+    })
+    return {
+      dryRun: false,
+      botId: targetBot.botId,
+      botName: targetBot.botName,
+      profileName: res.profileName,
+      manifestRevision: res.manifestRevision,
+      added: res.added,
+      updated: res.updated,
+      removed: res.removed,
+      missing: res.missing,
+      manualConflicts: res.manualConflicts
+    }
+  })
 }
 
-export function previewClearProjectionAction(input: { botDirName: string }): SkillClearProjectionPreview {
-  return previewClearBotProjection(input.botDirName)
+export function previewClearProjectionAction(input: { botId: string }): SkillClearProjectionPreview {
+  return runSanitizedSkillOp(() => {
+    const targetBot = resolveActiveBotDirById(input.botId)
+    const prev = previewClearBotProjection(targetBot.botDirName, { expectedBotId: targetBot.botId })
+    const { token, expiresAt } = issuePreviewToken({
+      action: 'clear_projection',
+      skillIds: prev.toRemove.map((i) => i.skillId),
+      botId: targetBot.botId,
+      botDirName: targetBot.botDirName,
+      profileName: null,
+      manifestRevision: prev.manifestRevision,
+      packageHashes: prev.packageHashes
+    })
+    return {
+      dryRun: true,
+      previewToken: token,
+      expiresAt,
+      botId: targetBot.botId,
+      botName: targetBot.botName,
+      manifestRevision: prev.manifestRevision,
+      toRemove: prev.toRemove,
+      manualConflicts: prev.manualConflicts,
+      preservedManualSkills: prev.preservedManualSkills
+    }
+  })
 }
 
-export function applyClearProjectionAction(input: { botDirName: string }): SkillClearProjectionApply {
-  return clearBotProjection(input.botDirName)
+export function applyClearProjectionAction(input: { previewToken: string }): SkillClearProjectionApply {
+  return runSanitizedSkillOp(() => {
+    const rec = consumePreviewToken(input?.previewToken, 'clear_projection')
+    if (!rec.botId) {
+      const err = new Error('Missing botId in preview token') as Error & { code?: string }
+      err.code = 'PREVIEW_STALE'
+      throw err
+    }
+    const targetBot = resolveActiveBotDirById(rec.botId)
+    if (targetBot.botDirName !== rec.botDirName) {
+      const err = new Error('Bot directory changed since preview') as Error & { code?: string }
+      err.code = 'PREVIEW_STALE'
+      throw err
+    }
+    const res = clearBotProjection(targetBot.botDirName, {
+      expectedBotId: targetBot.botId,
+      expectedRevision: rec.manifestRevision,
+      expectedPackageHashes: rec.packageHashes
+    })
+    return {
+      dryRun: false,
+      botId: targetBot.botId,
+      botName: targetBot.botName,
+      manifestRevision: res.manifestRevision,
+      removed: res.removed,
+      manualConflicts: res.manualConflicts,
+      preservedManualSkills: res.preservedManualSkills
+    }
+  })
 }
 
 export default function activate(orca: OrcaWorkerApi): void {

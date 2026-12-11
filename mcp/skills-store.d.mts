@@ -6,6 +6,10 @@ export const GLOBAL_SKILLS_WARN_LIMIT: number
 export const MANAGED_MANIFEST_FILENAME: string
 export const VAULT_MANIFEST_FILENAME: string
 export const PROFILES_FILENAME: string
+export const VAULT_LOCK_FILENAME: string
+export const BOT_MANAGED_LOCK_FILENAME: string
+export const MAX_REFERENCE_PATH_CHARS: number
+export const MAX_CATEGORY_CHARS: number
 export const ORCA_BUNDLED_SKILLS: Set<string>
 export const LOW_FREQ_ORCA_SKILLS: Set<string>
 export const DEFAULT_ROLE_PROFILES: Readonly<Record<string, string[]>>
@@ -19,12 +23,16 @@ export type SkillCategory =
   | 'custom'
 
 export type SkillHealthStatus = 'healthy' | 'warning' | 'over_limit'
+export type ItemCommitStatus = 'committed' | 'conflict' | 'recoverable_error' | 'skipped'
 
 export interface SkillStoreOptions {
   globalSkillsDir?: string
   aliasDirs?: string[]
   vaultDir?: string
   botsDir?: string
+  expectedRevision?: number
+  expectedPackageHashes?: Record<string, string>
+  expectedBotId?: string | null
 }
 
 export interface ResolvedSkillPaths {
@@ -33,6 +41,7 @@ export interface ResolvedSkillPaths {
   vaultDir: string
   vaultSkillsDir: string
   vaultManifestPath: string
+  vaultLockPath: string
   profilesPath: string
   botsDir: string
 }
@@ -57,7 +66,8 @@ export interface GlobalSkillItem {
   hasReferences: boolean
   hasScripts: boolean
   estimatedMetadataTokens: number
-  aliasLinks: string[]
+  aliasCount: number
+  aliasLabels: string[]
   upstreamVersion: string | null
   upstreamCommit: string | null
   updatedAt: number
@@ -75,8 +85,9 @@ export interface VaultSkillItem {
   hasReferences: boolean
   hasScripts: boolean
   estimatedMetadataTokens: number
-  originalPath: string
-  recordedAliasLinks: string[]
+  recordedAliasCount: number
+  recordedAliasLabels: string[]
+  manifestState: string
   archivedAt: number
   upstreamVersion: string | null
   upstreamCommit: string | null
@@ -87,6 +98,7 @@ export interface ManagedBotSkillEntry {
   skillId: string
   source: string
   sha256: string | null
+  packageSha256: string | null
   profile: string | null
   projectedAt: number
 }
@@ -96,17 +108,19 @@ export interface BotSkillInventoryItem {
   botName: string
   botId: string | null
   profile: string | null
+  manifestRevision: number
   managedSkills: ManagedBotSkillEntry[]
   manualSkills: string[]
 }
 
 export interface SkillInventorySnapshot {
   paths: {
-    globalSkillsDir: string
-    aliasDirs: string[]
-    vaultDir: string
-    botsDir: string
+    globalSkillsLabel: string
+    aliasDirLabels: string[]
+    vaultLabel: string
+    botsLabel: string
   }
+  vaultManifestRevision: number
   tokenEstimateNote: string
   healthyLimit: number
   warnLimit: number
@@ -127,51 +141,61 @@ export interface SkillInventorySnapshot {
 export interface SkillConflictItem {
   skillId: string
   reason: string
-  path: string
-  message?: string
+  displayPath: string
 }
 
 export interface ArchivePreviewResult {
   dryRun: true
+  manifestRevision: number
+  packageHashes: Record<string, string>
   toArchive: Array<{
     skillId: string
     name: string
     category: SkillCategory
-    sourcePath: string
-    vaultPath: string
     sha256: string
+    packageSha256: string
     estimatedMetadataTokens: number
-    aliasLinks: string[]
+    aliasLabels: string[]
   }>
-  aliasLinksToRemove: Array<{ skillId: string; linkPath: string; aliasDir: string }>
+  aliasLinksToRemove: Array<{ skillId: string; displayLabel: string }>
   conflicts: SkillConflictItem[]
   estimatedSavedTokens: number
 }
 
 export interface ArchiveApplyResult {
   dryRun: false
-  archived: Array<{ skillId: string; vaultPath: string; sha256: string; archivedAt: number }>
-  removedAliasLinks: string[]
+  manifestRevision: number
+  archived: Array<{ skillId: string; sha256: string; packageSha256: string; archivedAt: number }>
+  removedAliasLabels: string[]
+  items: Array<{ skillId: string; status: ItemCommitStatus; reason?: string }>
   conflicts: SkillConflictItem[]
   estimatedSavedTokens: number
 }
 
 export interface RestorePreviewResult {
   dryRun: true
+  manifestRevision: number
+  packageHashes: Record<string, string>
   toRestore: Array<{
     skillId: string
-    vaultPath: string
-    destGlobalPath: string
-    aliasLinks: string[]
+    packageSha256: string
+    aliasLabels: string[]
   }>
-  aliasLinksToRestore: Array<{ skillId: string; linkPath: string }>
+  aliasLinksToRestore: Array<{ skillId: string; displayLabel: string }>
   conflicts: SkillConflictItem[]
 }
 
 export interface RestoreApplyResult {
   dryRun: false
-  restored: Array<{ skillId: string; destGlobalPath: string; sha256: string }>
-  restoredAliasLinks: string[]
+  manifestRevision: number
+  restored: Array<{
+    skillId: string
+    sha256: string
+    packageSha256: string
+    status: 'committed' | 'recoverable_error'
+  }>
+  restoredAliasLabels: string[]
+  items: Array<{ skillId: string; status: ItemCommitStatus; reason?: string }>
   conflicts: SkillConflictItem[]
 }
 
@@ -179,25 +203,32 @@ export interface ProjectionSkillChange {
   skillId: string
   source: 'vault' | 'global'
   sha256: string
-  destPath: string
+  packageSha256: string
 }
 
 export interface ProjectionPreviewResult {
   dryRun: true
+  botId: string | null
+  botName: string
   botDirName: string
   profileName: string | null
+  manifestRevision: number
+  packageHashes: Record<string, string>
   toAdd: ProjectionSkillChange[]
   toUpdate: ProjectionSkillChange[]
   toKeep: ProjectionSkillChange[]
-  toRemove: Array<{ skillId: string; destPath: string }>
+  toRemove: Array<{ skillId: string; displayPath: string }>
   missing: string[]
   manualConflicts: SkillConflictItem[]
 }
 
 export interface ProjectionApplyResult {
   dryRun: false
+  botId: string | null
+  botName: string
   botDirName: string
   profileName: string | null
+  manifestRevision: number
   added: string[]
   updated: string[]
   removed: string[]
@@ -207,15 +238,24 @@ export interface ProjectionApplyResult {
 
 export interface ClearProjectionPreviewResult {
   dryRun: true
+  botId: string | null
+  botName: string
   botDirName: string
-  toRemove: Array<{ skillId: string; destPath: string }>
+  manifestRevision: number
+  packageHashes: Record<string, string>
+  toRemove: Array<{ skillId: string; displayPath: string }>
+  manualConflicts: SkillConflictItem[]
   preservedManualSkills: string[]
 }
 
 export interface ClearProjectionApplyResult {
   dryRun: false
+  botId: string | null
+  botName: string
   botDirName: string
+  manifestRevision: number
   removed: string[]
+  manualConflicts: SkillConflictItem[]
   preservedManualSkills: string[]
 }
 
@@ -266,18 +306,41 @@ export interface SkillContentResult {
 
 export function validateSkillId(skillId: string, fieldName?: string): string
 export function validateBotDirName(botDirName: string): string
+export function validateReferencePathInput(rawReferencePath: string): string
 export function isPathInside(parentPath: string, childPath: string): boolean
+export function lstatSafe(targetPath: string): { exists: boolean; lstat: unknown }
+export function withExclusiveLock<T>(lockFilePath: string, fn: () => T): T
 export function resolveSkillPaths(options?: SkillStoreOptions): ResolvedSkillPaths
 export function parseSkillFrontmatter(content: string): SkillFrontmatter
 export function estimateMetadataTokens(name: string, description: string): number
 export function classifySkill(skillId: string, frontmatter: SkillFrontmatter, orcaDigestIds?: Set<string>): SkillCategory
-export function readVaultManifest(options?: SkillStoreOptions): { version: number; archived: Record<string, unknown> }
+export function computePackageManifestAndHash(packageDir: string): {
+  packageSha256: string
+  skillMdSha256: string
+  fileCount: number
+  files: Array<{ relPath: string; sha256: string; size: number }>
+}
+export function readVaultManifest(options?: SkillStoreOptions): {
+  version: number
+  revision: number
+  archived: Record<string, unknown>
+}
 export function loadRoleProfiles(options?: SkillStoreOptions): Record<string, string[]>
+export function resolveVerifiedBotSkillsDir(
+  botRealDir: string,
+  opts?: { createIfMissing?: boolean }
+): { exists: boolean; dir: string }
 export function readBotManagedManifest(botDir: string): {
   version: number
+  revision: number
   profile: string | null
   skills: Record<string, ManagedBotSkillEntry>
 }
+export function resolveBotDirSafe(
+  botDirName: string,
+  paths: ResolvedSkillPaths,
+  expectedBotId?: string | null
+): { botDirName: string; botDir: string; botId: string | null; botName: string }
 export function scanSkillInventory(options?: SkillStoreOptions): SkillInventorySnapshot
 export function previewArchiveSkills(skillIds: string[], options?: SkillStoreOptions): ArchivePreviewResult
 export function archiveSkills(skillIds: string[], options?: SkillStoreOptions): ArchiveApplyResult

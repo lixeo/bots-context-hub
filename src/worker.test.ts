@@ -252,69 +252,103 @@ test('v0.2.0 Tab 4 worker handlers: read-only inventory, dry-run archive/restore
 
   const worker = await mountWorker(main)
   try {
-    // 1. Read-only inventory must NOT create vaultDir or mutate any files
+    // 1. Read-only inventory must NOT create vaultDir or mutate any files, and DTO has ZERO host absolute paths (B7)
     const inv = await worker.request('skills.inventory')
     assert.equal(inv.globalCount, 3)
     assert.equal(inv.vaultCount, 0)
     assert.equal(inv.activeBotCheckAvailable, true)
     assert.equal(inv.bots.length, 1)
+    assert.equal(inv.bots[0].botId, 'bot-builder-1')
     assert.equal(inv.bots[0].activeInOrca, true)
     assert.equal(fs.existsSync(vaultDir), false)
+    assert.equal(JSON.stringify(inv).includes(root), false)
 
-    // 2. Dry-run archive preview does not touch disk
+    // 2. Dry-run archive preview issues one-time previewToken and does not touch disk
     const archPreview = await worker.request('skills.previewArchive', {
       skillIds: ['principle-fix-root-causes']
     })
     assert.equal(archPreview.dryRun, true)
+    assert.ok(archPreview.previewToken.length >= 16)
     assert.equal(archPreview.toArchive.length, 1)
     assert.equal(archPreview.aliasLinksToRemove.length, 1)
     assert.equal(fs.existsSync(vaultDir), false)
+    assert.equal(JSON.stringify(archPreview).includes(root), false)
 
-    // 3. Apply archive -> moves skill & removes verified alias link
-    const archApply = await worker.request('skills.archive', {
+    // 3. B5: Mutating package on disk between preview and confirm -> PREVIEW_STALE!
+    const stalePreview = await worker.request('skills.previewArchive', {
       skillIds: ['principle-fix-root-causes']
     })
+    fs.writeFileSync(
+      path.join(globalSkillsDir, 'principle-fix-root-causes', 'SKILL.md'),
+      '---\nname: principle-fix-root-causes\ndescription: Modified!\n---\n# Changed\nBody',
+      'utf8'
+    )
+    await assert.rejects(
+      () => worker.request('skills.archive', { previewToken: stalePreview.previewToken }),
+      /PREVIEW_STALE/
+    )
+
+    // 4. Fresh preview + confirm archive -> succeeds, and replaying the same one-time token fails with PREVIEW_STALE
+    const freshArchPreview = await worker.request('skills.previewArchive', {
+      skillIds: ['principle-fix-root-causes']
+    })
+    const archApply = await worker.request('skills.archive', {
+      previewToken: freshArchPreview.previewToken
+    })
     assert.equal(archApply.archived.length, 1)
-    assert.equal(archApply.removedAliasLinks.length, 1)
+    assert.equal(archApply.removedAliasLabels.length, 1)
+    assert.equal(JSON.stringify(archApply).includes(root), false)
     assert.equal(fs.existsSync(path.join(globalSkillsDir, 'principle-fix-root-causes')), false)
     assert.equal(fs.existsSync(path.join(vaultDir, 'skills', 'principle-fix-root-causes', 'SKILL.md')), true)
 
-    // 4. Preview & apply role projection ('builder' includes tdd & typescript-best-practices)
+    await assert.rejects(
+      () => worker.request('skills.archive', { previewToken: freshArchPreview.previewToken }),
+      /PREVIEW_STALE/
+    )
+
+    // 5. B1: Inactive botId rejected with BOT_NOT_ACTIVE (and zero host path leakage)
+    await assert.rejects(
+      () => worker.request('skills.previewProjection', { botId: 'bot-not-active', profileName: 'builder' }),
+      (err: Error) => /BOT_NOT_ACTIVE/.test(err.message) && !err.message.includes(root)
+    )
+
+    // 6. Preview & apply role projection by live botId ('builder' includes tdd & typescript-best-practices)
     const projPreview = await worker.request('skills.previewProjection', {
-      botDirName: 'builder',
+      botId: 'bot-builder-1',
       profileName: 'builder'
     })
     assert.equal(projPreview.dryRun, true)
     assert.deepEqual(projPreview.toAdd.map((x) => x.skillId), ['tdd'])
     assert.equal(projPreview.manualConflicts.length, 1)
     assert.equal(projPreview.manualConflicts[0].skillId, 'typescript-best-practices')
+    assert.equal(JSON.stringify(projPreview).includes(root), false)
 
     const projApply = await worker.request('skills.applyProjection', {
-      botDirName: 'builder',
-      profileName: 'builder'
+      previewToken: projPreview.previewToken
     })
     assert.deepEqual(projApply.added, ['tdd'])
     assert.equal(projApply.manualConflicts.length, 1)
+    assert.equal(JSON.stringify(projApply).includes(root), false)
     assert.equal(
       fs.readFileSync(path.join(botRoot, 'skills', 'typescript-best-practices', 'SKILL.md'), 'utf8'),
       '# Manual TS Skill'
     )
 
-    // 5. Preview & clear projection preserves manual skill
-    const clearPrev = await worker.request('skills.previewClearProjection', { botDirName: 'builder' })
+    // 7. Preview & clear projection preserves manual skill
+    const clearPrev = await worker.request('skills.previewClearProjection', { botId: 'bot-builder-1' })
     assert.deepEqual(clearPrev.toRemove.map((x) => x.skillId), ['tdd'])
     assert.deepEqual(clearPrev.preservedManualSkills, ['typescript-best-practices'])
 
-    const clearApply = await worker.request('skills.clearProjection', { botDirName: 'builder' })
+    const clearApply = await worker.request('skills.clearProjection', { previewToken: clearPrev.previewToken })
     assert.deepEqual(clearApply.removed, ['tdd'])
     assert.deepEqual(clearApply.preservedManualSkills, ['typescript-best-practices'])
 
-    // 6. Preview & restore all from vault -> lossless rollback including alias junction
+    // 8. Preview & restore all from vault (expanded to concrete skillIds in previewToken) -> lossless rollback including alias junction
     const restorePrev = await worker.request('skills.previewRestore', { skillIds: 'all' })
     assert.equal(restorePrev.toRestore.length, 1)
-    const restoreApply = await worker.request('skills.restore', { skillIds: 'all' })
+    const restoreApply = await worker.request('skills.restore', { previewToken: restorePrev.previewToken })
     assert.equal(restoreApply.restored.length, 1)
-    assert.equal(restoreApply.restoredAliasLinks.length, 1)
+    assert.equal(restoreApply.restoredAliasLabels.length, 1)
     assert.equal(fs.existsSync(path.join(globalSkillsDir, 'principle-fix-root-causes', 'SKILL.md')), true)
     assert.equal(fs.lstatSync(path.join(aliasDir, 'principle-fix-root-causes')).isSymbolicLink(), true)
 

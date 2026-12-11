@@ -147,6 +147,7 @@ export type SkillCategory =
   | 'custom'
 
 export type SkillHealthStatus = 'healthy' | 'warning' | 'over_limit'
+export type SkillCommitStatus = 'committed' | 'conflict' | 'recoverable_error' | 'skipped'
 
 export interface GlobalSkillSummary {
   skillId: string
@@ -160,7 +161,8 @@ export interface GlobalSkillSummary {
   hasReferences: boolean
   hasScripts: boolean
   estimatedMetadataTokens: number
-  aliasLinks: string[]
+  aliasCount: number
+  aliasLabels: string[]
   upstreamVersion: string | null
   upstreamCommit: string | null
   updatedAt: number
@@ -178,8 +180,9 @@ export interface VaultSkillSummary {
   hasReferences: boolean
   hasScripts: boolean
   estimatedMetadataTokens: number
-  originalPath: string
-  recordedAliasLinks: string[]
+  recordedAliasCount: number
+  recordedAliasLabels: string[]
+  manifestState: string
   archivedAt: number
   upstreamVersion: string | null
   upstreamCommit: string | null
@@ -190,27 +193,29 @@ export interface ManagedBotSkillInfo {
   skillId: string
   source: string
   sha256: string | null
+  packageSha256: string | null
   profile: string | null
   projectedAt: number
 }
 
 export interface SkillGovernanceBotItem {
-  dirName: string
+  botId: string
   botName: string
-  botId: string | null
   activeInOrca: boolean
   profile: string | null
+  manifestRevision: number
   managedSkills: ManagedBotSkillInfo[]
   manualSkills: string[]
 }
 
 export interface SkillGovernanceInventory {
   paths: {
-    globalSkillsDir: string
-    aliasDirs: string[]
-    vaultDir: string
-    botsDir: string
+    globalSkillsLabel: string
+    aliasDirLabels: string[]
+    vaultLabel: string
+    botsLabel: string
   }
+  vaultManifestRevision: number
   tokenEstimateNote: string
   healthyLimit: number
   warnLimit: number
@@ -232,70 +237,88 @@ export interface SkillGovernanceInventory {
 export interface SkillConflictDetail {
   skillId: string
   reason: string
-  path: string
-  message?: string
+  displayPath: string
 }
 
 export interface SkillArchivePreview {
   dryRun: true
+  previewToken: string
+  expiresAt: number
+  manifestRevision: number
   toArchive: Array<{
     skillId: string
     name: string
     category: SkillCategory
-    sourcePath: string
-    vaultPath: string
     sha256: string
+    packageSha256: string
     estimatedMetadataTokens: number
-    aliasLinks: string[]
+    aliasLabels: string[]
   }>
-  aliasLinksToRemove: Array<{ skillId: string; linkPath: string; aliasDir: string }>
+  aliasLinksToRemove: Array<{ skillId: string; displayLabel: string }>
   conflicts: SkillConflictDetail[]
   estimatedSavedTokens: number
 }
 
 export interface SkillArchiveApply {
   dryRun: false
-  archived: Array<{ skillId: string; vaultPath: string; sha256: string; archivedAt: number }>
-  removedAliasLinks: string[]
+  manifestRevision: number
+  archived: Array<{ skillId: string; sha256: string; packageSha256: string; archivedAt: number }>
+  removedAliasLabels: string[]
+  items: Array<{ skillId: string; status: SkillCommitStatus; reason?: string }>
   conflicts: SkillConflictDetail[]
   estimatedSavedTokens: number
 }
 
 export interface SkillRestorePreview {
   dryRun: true
+  previewToken: string
+  expiresAt: number
+  manifestRevision: number
   toRestore: Array<{
     skillId: string
-    vaultPath: string
-    destGlobalPath: string
-    aliasLinks: string[]
+    packageSha256: string
+    aliasLabels: string[]
   }>
-  aliasLinksToRestore: Array<{ skillId: string; linkPath: string }>
+  aliasLinksToRestore: Array<{ skillId: string; displayLabel: string }>
   conflicts: SkillConflictDetail[]
 }
 
 export interface SkillRestoreApply {
   dryRun: false
-  restored: Array<{ skillId: string; destGlobalPath: string; sha256: string }>
-  restoredAliasLinks: string[]
+  manifestRevision: number
+  restored: Array<{
+    skillId: string
+    sha256: string
+    packageSha256: string
+    status: 'committed' | 'recoverable_error'
+  }>
+  restoredAliasLabels: string[]
+  items: Array<{ skillId: string; status: SkillCommitStatus; reason?: string }>
   conflicts: SkillConflictDetail[]
 }
 
 export interface SkillProjectionPreview {
   dryRun: true
-  botDirName: string
+  previewToken: string
+  expiresAt: number
+  botId: string
+  botName: string
   profileName: string | null
-  toAdd: Array<{ skillId: string; source: 'vault' | 'global'; sha256: string; destPath: string }>
-  toUpdate: Array<{ skillId: string; source: 'vault' | 'global'; sha256: string; destPath: string }>
-  toKeep: Array<{ skillId: string; source: 'vault' | 'global'; sha256: string; destPath: string }>
-  toRemove: Array<{ skillId: string; destPath: string }>
+  manifestRevision: number
+  toAdd: Array<{ skillId: string; source: 'vault' | 'global'; sha256: string; packageSha256: string }>
+  toUpdate: Array<{ skillId: string; source: 'vault' | 'global'; sha256: string; packageSha256: string }>
+  toKeep: Array<{ skillId: string; source: 'vault' | 'global'; sha256: string; packageSha256: string }>
+  toRemove: Array<{ skillId: string; displayPath: string }>
   missing: string[]
   manualConflicts: SkillConflictDetail[]
 }
 
 export interface SkillProjectionApply {
   dryRun: false
-  botDirName: string
+  botId: string
+  botName: string
   profileName: string | null
+  manifestRevision: number
   added: string[]
   updated: string[]
   removed: string[]
@@ -305,15 +328,23 @@ export interface SkillProjectionApply {
 
 export interface SkillClearProjectionPreview {
   dryRun: true
-  botDirName: string
-  toRemove: Array<{ skillId: string; destPath: string }>
+  previewToken: string
+  expiresAt: number
+  botId: string
+  botName: string
+  manifestRevision: number
+  toRemove: Array<{ skillId: string; displayPath: string }>
+  manualConflicts: SkillConflictDetail[]
   preservedManualSkills: string[]
 }
 
 export interface SkillClearProjectionApply {
   dryRun: false
-  botDirName: string
+  botId: string
+  botName: string
+  manifestRevision: number
   removed: string[]
+  manualConflicts: SkillConflictDetail[]
   preservedManualSkills: string[]
 }
 
@@ -335,7 +366,7 @@ declare module 'orca' {
       output: SkillArchivePreview
     }
     'skills.archive': {
-      input: { skillIds: string[] }
+      input: { previewToken: string }
       output: SkillArchiveApply
     }
     'skills.previewRestore': {
@@ -343,23 +374,23 @@ declare module 'orca' {
       output: SkillRestorePreview
     }
     'skills.restore': {
-      input: { skillIds: string[] | 'all' }
+      input: { previewToken: string }
       output: SkillRestoreApply
     }
     'skills.previewProjection': {
-      input: { botDirName: string; profileName?: string | null; skillIds?: string[] | null }
+      input: { botId: string; profileName?: string | null; skillIds?: string[] | null }
       output: SkillProjectionPreview
     }
     'skills.applyProjection': {
-      input: { botDirName: string; profileName?: string | null; skillIds?: string[] | null }
+      input: { previewToken: string }
       output: SkillProjectionApply
     }
     'skills.previewClearProjection': {
-      input: { botDirName: string }
+      input: { botId: string }
       output: SkillClearProjectionPreview
     }
     'skills.clearProjection': {
-      input: { botDirName: string }
+      input: { previewToken: string }
       output: SkillClearProjectionApply
     }
   }

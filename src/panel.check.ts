@@ -249,11 +249,12 @@ const emptyCompliance: ComplianceAudit = {
 
 const sampleSkillInventory: SkillGovernanceInventory = {
   paths: {
-    globalSkillsDir: 'C:/Users/demo/.agents/skills',
-    aliasDirs: ['C:/Users/demo/.claude/skills', 'C:/Users/demo/.gemini/config/skills'],
-    vaultDir: 'C:/Users/demo/.orca/skill-vault',
-    botsDir: 'C:/Users/demo/.orca/bots'
+    globalSkillsLabel: '~/.agents/skills',
+    aliasDirLabels: ['~/.claude/skills', '~/.gemini/config/skills'],
+    vaultLabel: '~/.orca/skill-vault',
+    botsLabel: '~/.orca/bots'
   },
+  vaultManifestRevision: 2,
   tokenEstimateNote: '元数据库存估算口径：Math.round(nonCjk / 4 + cjk)（基于 name + description）',
   healthyLimit: 12,
   warnLimit: 30,
@@ -283,7 +284,8 @@ const sampleSkillInventory: SkillGovernanceInventory = {
       hasReferences: false,
       hasScripts: false,
       estimatedMetadataTokens: 32,
-      aliasLinks: ['C:/Users/demo/.claude/skills/principle-fix-root-causes'],
+      aliasCount: 1,
+      aliasLabels: ['~/.claude/skills/principle-fix-root-causes'],
       upstreamVersion: '1.0.0',
       upstreamCommit: null,
       updatedAt: 1796890000000
@@ -300,7 +302,8 @@ const sampleSkillInventory: SkillGovernanceInventory = {
       hasReferences: true,
       hasScripts: false,
       estimatedMetadataTokens: 28,
-      aliasLinks: [],
+      aliasCount: 0,
+      aliasLabels: [],
       upstreamVersion: null,
       upstreamCommit: null,
       updatedAt: 1796890000000
@@ -319,8 +322,9 @@ const sampleSkillInventory: SkillGovernanceInventory = {
       hasReferences: false,
       hasScripts: false,
       estimatedMetadataTokens: 48,
-      originalPath: 'C:/Users/demo/.agents/skills/orca-emulator',
-      recordedAliasLinks: ['C:/Users/demo/.claude/skills/orca-emulator'],
+      recordedAliasCount: 1,
+      recordedAliasLabels: ['~/.claude/skills/orca-emulator'],
+      manifestState: 'committed',
       archivedAt: 1796885000000,
       upstreamVersion: null,
       upstreamCommit: null,
@@ -338,16 +342,17 @@ const sampleSkillInventory: SkillGovernanceInventory = {
   activeBotCheckAvailable: true,
   bots: [
     {
-      dirName: 'codex',
-      botName: 'Reviewer-Bot',
       botId: 'bot-codex-1',
+      botName: 'Reviewer-Bot',
       activeInOrca: true,
       profile: 'reviewer',
+      manifestRevision: 1,
       managedSkills: [
         {
           skillId: 'bots-group-context-discipline',
           source: 'global',
           sha256: 'def456',
+          packageSha256: 'pkg456',
           profile: 'reviewer',
           projectedAt: 1796889000000
         }
@@ -360,11 +365,12 @@ const sampleSkillInventory: SkillGovernanceInventory = {
 
 const emptySkillInventory: SkillGovernanceInventory = {
   paths: {
-    globalSkillsDir: 'C:/Users/demo/.agents/skills',
-    aliasDirs: [],
-    vaultDir: 'C:/Users/demo/.orca/skill-vault',
-    botsDir: 'C:/Users/demo/.orca/bots'
+    globalSkillsLabel: '~/.agents/skills',
+    aliasDirLabels: [],
+    vaultLabel: '~/.orca/skill-vault',
+    botsLabel: '~/.orca/bots'
   },
+  vaultManifestRevision: 0,
   tokenEstimateNote: '元数据库存估算口径：Math.round(nonCjk / 4 + cjk)（基于 name + description）',
   healthyLimit: 12,
   warnLimit: 30,
