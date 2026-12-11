@@ -199,10 +199,11 @@ export interface ManagedBotSkillInfo {
 }
 
 export interface SkillGovernanceBotItem {
-  botId: string
-  botName: string
+  botHandle: string
+  displayName: string
   activeInOrca: boolean
   profile: string | null
+  pendingAction: 'projection' | 'clear_projection' | null
   manifestRevision: number
   managedSkills: ManagedBotSkillInfo[]
   manualSkills: string[]
@@ -216,6 +217,7 @@ export interface SkillGovernanceInventory {
     botsLabel: string
   }
   vaultManifestRevision: number
+  pendingVaultOperations: Array<{ skillId: string; action: 'archive' | 'restore' }>
   tokenEstimateNote: string
   healthyLimit: number
   warnLimit: number
@@ -238,6 +240,17 @@ export interface SkillConflictDetail {
   skillId: string
   reason: string
   displayPath: string
+}
+
+export interface SkillOperationItem {
+  skillId: string
+  status: SkillCommitStatus
+  reason?: string
+}
+
+export interface SkillProjectionRecovery {
+  skillId: string
+  kind: 'add' | 'update' | 'remove'
 }
 
 export interface SkillArchivePreview {
@@ -264,8 +277,9 @@ export interface SkillArchiveApply {
   manifestRevision: number
   archived: Array<{ skillId: string; sha256: string; packageSha256: string; archivedAt: number }>
   removedAliasLabels: string[]
-  items: Array<{ skillId: string; status: SkillCommitStatus; reason?: string }>
+  items: SkillOperationItem[]
   conflicts: SkillConflictDetail[]
+  errors: SkillConflictDetail[]
   estimatedSavedTokens: number
 }
 
@@ -290,19 +304,26 @@ export interface SkillRestoreApply {
     skillId: string
     sha256: string
     packageSha256: string
-    status: 'committed' | 'recoverable_error'
+    status: 'committed'
   }>
-  restoredAliasLabels: string[]
-  items: Array<{ skillId: string; status: SkillCommitStatus; reason?: string }>
+  partial: Array<{
+    skillId: string
+    sha256: string
+    packageSha256: string
+    pendingAliasCount: number
+  }>
   conflicts: SkillConflictDetail[]
+  errors: SkillConflictDetail[]
+  restoredAliasLabels: string[]
+  items: SkillOperationItem[]
 }
 
 export interface SkillProjectionPreview {
   dryRun: true
   previewToken: string
   expiresAt: number
-  botId: string
-  botName: string
+  botHandle: string
+  displayName: string
   profileName: string | null
   manifestRevision: number
   toAdd: Array<{ skillId: string; source: 'vault' | 'global'; sha256: string; packageSha256: string }>
@@ -311,12 +332,13 @@ export interface SkillProjectionPreview {
   toRemove: Array<{ skillId: string; displayPath: string }>
   missing: string[]
   manualConflicts: SkillConflictDetail[]
+  recovery: SkillProjectionRecovery | null
 }
 
 export interface SkillProjectionApply {
   dryRun: false
-  botId: string
-  botName: string
+  botHandle: string
+  displayName: string
   profileName: string | null
   manifestRevision: number
   added: string[]
@@ -324,28 +346,31 @@ export interface SkillProjectionApply {
   removed: string[]
   missing: string[]
   manualConflicts: SkillConflictDetail[]
+  items: SkillOperationItem[]
 }
 
 export interface SkillClearProjectionPreview {
   dryRun: true
   previewToken: string
   expiresAt: number
-  botId: string
-  botName: string
+  botHandle: string
+  displayName: string
   manifestRevision: number
   toRemove: Array<{ skillId: string; displayPath: string }>
   manualConflicts: SkillConflictDetail[]
   preservedManualSkills: string[]
+  recovery: SkillProjectionRecovery | null
 }
 
 export interface SkillClearProjectionApply {
   dryRun: false
-  botId: string
-  botName: string
+  botHandle: string
+  displayName: string
   manifestRevision: number
   removed: string[]
   manualConflicts: SkillConflictDetail[]
   preservedManualSkills: string[]
+  items: SkillOperationItem[]
 }
 
 declare module 'orca' {
@@ -378,7 +403,7 @@ declare module 'orca' {
       output: SkillRestoreApply
     }
     'skills.previewProjection': {
-      input: { botId: string; profileName?: string | null; skillIds?: string[] | null }
+      input: { botHandle: string; profileName?: string | null; skillIds?: string[] | null }
       output: SkillProjectionPreview
     }
     'skills.applyProjection': {
@@ -386,7 +411,7 @@ declare module 'orca' {
       output: SkillProjectionApply
     }
     'skills.previewClearProjection': {
-      input: { botId: string }
+      input: { botHandle: string }
       output: SkillClearProjectionPreview
     }
     'skills.clearProjection': {

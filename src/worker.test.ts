@@ -258,10 +258,12 @@ test('v0.2.0 Tab 4 worker handlers: read-only inventory, dry-run archive/restore
     assert.equal(inv.vaultCount, 0)
     assert.equal(inv.activeBotCheckAvailable, true)
     assert.equal(inv.bots.length, 1)
-    assert.equal(inv.bots[0].botId, 'bot-builder-1')
+    const { botHandle } = inv.bots[0]
+    assert.match(botHandle, /^bot-[A-Za-z0-9_-]{22}$/)
     assert.equal(inv.bots[0].activeInOrca, true)
     assert.equal(fs.existsSync(vaultDir), false)
     assert.equal(JSON.stringify(inv).includes(root), false)
+    assert.equal(JSON.stringify(inv).includes('bot-builder-1'), false)
 
     // 2. Dry-run archive preview issues one-time previewToken and does not touch disk
     const archPreview = await worker.request('skills.previewArchive', {
@@ -308,13 +310,13 @@ test('v0.2.0 Tab 4 worker handlers: read-only inventory, dry-run archive/restore
 
     // 5. B1: Inactive botId rejected with BOT_NOT_ACTIVE (and zero host path leakage)
     await assert.rejects(
-      () => worker.request('skills.previewProjection', { botId: 'bot-not-active', profileName: 'builder' }),
-      (err: Error) => /BOT_NOT_ACTIVE/.test(err.message) && !err.message.includes(root)
+      () => worker.request('skills.previewProjection', { botHandle: 'bot-not-active', profileName: 'builder' }),
+      (err) => err instanceof Error && /BOT_NOT_ACTIVE/.test(err.message) && !err.message.includes(root)
     )
 
     // 6. Preview & apply role projection by live botId ('builder' includes tdd & typescript-best-practices)
     const projPreview = await worker.request('skills.previewProjection', {
-      botId: 'bot-builder-1',
+      botHandle,
       profileName: 'builder'
     })
     assert.equal(projPreview.dryRun, true)
@@ -322,6 +324,7 @@ test('v0.2.0 Tab 4 worker handlers: read-only inventory, dry-run archive/restore
     assert.equal(projPreview.manualConflicts.length, 1)
     assert.equal(projPreview.manualConflicts[0].skillId, 'typescript-best-practices')
     assert.equal(JSON.stringify(projPreview).includes(root), false)
+    assert.equal(JSON.stringify(projPreview).includes('bot-builder-1'), false)
 
     const projApply = await worker.request('skills.applyProjection', {
       previewToken: projPreview.previewToken
@@ -335,7 +338,7 @@ test('v0.2.0 Tab 4 worker handlers: read-only inventory, dry-run archive/restore
     )
 
     // 7. Preview & clear projection preserves manual skill
-    const clearPrev = await worker.request('skills.previewClearProjection', { botId: 'bot-builder-1' })
+    const clearPrev = await worker.request('skills.previewClearProjection', { botHandle })
     assert.deepEqual(clearPrev.toRemove.map((x) => x.skillId), ['tdd'])
     assert.deepEqual(clearPrev.preservedManualSkills, ['typescript-best-practices'])
 
@@ -353,6 +356,93 @@ test('v0.2.0 Tab 4 worker handlers: read-only inventory, dry-run archive/restore
     assert.equal(fs.lstatSync(path.join(aliasDir, 'principle-fix-root-causes')).isSymbolicLink(), true)
 
     assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Round 3: projection and clear revalidate the full approved plan and directory identities', async () => {
+  const root = createTempRoot()
+  const globalSkills = path.join(root, 'global')
+  const vault = path.join(root, 'vault')
+  const bots = path.join(root, 'bots')
+  const botDirectoryName = 'fixture-private-directory'
+  const botRoot = path.join(bots, botDirectoryName)
+  const botSkills = path.join(botRoot, 'skills')
+  const privateId = 'fixture-private-bot-id'
+  const active = JSON.stringify([{ id: privateId, name: `C:/fixture-private-name/${privateId}` }])
+  process.env.BOTS_CONTEXT_HUB_DB = path.join(root, 'hub.sqlite')
+  process.env.BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR = globalSkills
+  process.env.BOTS_CONTEXT_HUB_SKILL_VAULT = vault
+  process.env.BOTS_CONTEXT_HUB_ALIAS_DIRS = '[]'
+  process.env.BOTS_CONTEXT_HUB_BOTS_DIR = bots
+  process.env.BOTS_CONTEXT_HUB_ACTIVE_BOTS = active
+
+  for (const dir of [path.join(globalSkills, 'one'), path.join(globalSkills, 'two'), vault, botRoot]) {
+    fs.mkdirSync(dir, { recursive: true })
+  }
+  fs.writeFileSync(path.join(globalSkills, 'one', 'SKILL.md'), '# One')
+  fs.writeFileSync(path.join(globalSkills, 'two', 'SKILL.md'), '# Two')
+  const botJson = JSON.stringify({ id: privateId, name: 'Fixture disk name' })
+  fs.writeFileSync(path.join(botRoot, 'bot.json'), botJson)
+  const profileFile = path.join(vault, 'profiles.json')
+  fs.writeFileSync(profileFile, JSON.stringify({ builder: ['one', 'two', 'old-missing'] }))
+  const worker = await mountWorker(main)
+  try {
+    const inventory = await worker.request('skills.inventory')
+    const { botHandle, displayName } = inventory.bots[0]
+    assert.match(displayName, /^Bot \d+$/)
+    const payload = JSON.stringify(inventory)
+    for (const privateValue of [path.basename(root), privateId, botDirectoryName, 'fixture-private-name']) {
+      assert.ok(!payload.includes(privateValue))
+    }
+    const preview = () => worker.request('skills.previewProjection', { botHandle, profileName: 'builder' })
+    const apply = (previewToken: string) => worker.request('skills.applyProjection', { previewToken })
+    const clearPreview = () => worker.request('skills.previewClearProjection', { botHandle })
+    const clear = (previewToken: string) => worker.request('skills.clearProjection', { previewToken })
+
+    const beforeProfile = await preview()
+    fs.writeFileSync(profileFile, JSON.stringify({ builder: ['one', 'two', 'new-missing'] }))
+    await assert.rejects(() => apply(beforeProfile.previewToken), /PREVIEW_STALE/)
+    assert.deepEqual(fs.readdirSync(botRoot), ['bot.json'])
+
+    const beforeRegistryChange = await preview()
+    process.env.BOTS_CONTEXT_HUB_ACTIVE_BOTS = '[]'
+    await assert.rejects(() => apply(beforeRegistryChange.previewToken), /PREVIEW_STALE/)
+    assert.deepEqual(fs.readdirSync(botRoot), ['bot.json'])
+    process.env.BOTS_CONTEXT_HUB_ACTIVE_BOTS = active
+
+    const beforeDuplicate = await preview()
+    const duplicate = path.join(bots, 'fixture-duplicate')
+    fs.mkdirSync(duplicate)
+    fs.writeFileSync(path.join(duplicate, 'bot.json'), botJson)
+    await assert.rejects(() => apply(beforeDuplicate.previewToken), /PREVIEW_STALE/)
+    const ambiguous = await worker.request('skills.inventory')
+    assert.ok(ambiguous.bots.every(({ activeInOrca }) => !activeInOrca))
+    assert.equal(new Set(ambiguous.bots.map(({ botHandle }) => botHandle)).size, 2)
+    assert.deepEqual(fs.readdirSync(botRoot), ['bot.json'])
+    assert.deepEqual(fs.readdirSync(duplicate), ['bot.json'])
+    fs.renameSync(duplicate, path.join(root, 'parked-duplicate'))
+
+    const fresh = await preview()
+    assert.deepEqual((await apply(fresh.previewToken)).added, ['one', 'two'])
+    const beforeManual = await clearPreview()
+    const manual = path.join(botSkills, 'manual')
+    fs.mkdirSync(manual)
+    fs.writeFileSync(path.join(manual, 'SKILL.md'), '# Manual')
+    await assert.rejects(() => clear(beforeManual.previewToken), /PREVIEW_STALE/)
+    assert.equal(fs.readFileSync(path.join(botSkills, 'one', 'SKILL.md'), 'utf8'), '# One')
+
+    const beforeRemoval = await clearPreview()
+    const parked = path.join(botRoot, '.parked-skills')
+    fs.renameSync(botSkills, parked)
+    await assert.rejects(() => clear(beforeRemoval.previewToken), /PREVIEW_STALE/)
+    assert.equal(fs.existsSync(botSkills), false)
+    fs.renameSync(parked, botSkills)
+    const approved = await clearPreview()
+    assert.deepEqual((await clear(approved.previewToken)).removed, ['one', 'two'])
+    assert.equal(fs.readFileSync(path.join(manual, 'SKILL.md'), 'utf8'), '# Manual')
+    assert.equal(fs.readFileSync(path.join(botRoot, 'bot.json'), 'utf8'), botJson)
   } finally {
     await worker.deactivate()
   }

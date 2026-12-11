@@ -23,9 +23,11 @@ import {
 
 import {
   getSkillContent,
+  MAX_REFERENCE_PATH_CHARS,
   searchSkills,
   SKILL_CATEGORIES,
-  SKILL_ID_RE
+  SKILL_ID_RE,
+  validateReferencePathInput
 } from './skills-store.mjs'
 
 export const SERVER_INFO = {
@@ -212,18 +214,22 @@ export const TOOLS = [
           description: 'Where to resolve the skill from (default "auto": vault first, then global).'
         },
         section: {
-          oneOf: [{ type: 'integer', minimum: 1 }, { type: 'string', minLength: 1 }],
+          oneOf: [
+            { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+            { type: 'string', minLength: 1, maxLength: MAX_QUERY_CHARS }
+          ],
           description: 'Optional 1-based section integer or heading keyword string.'
         },
         reference_path: {
           type: 'string',
           minLength: 1,
-          maxLength: 256,
+          maxLength: MAX_REFERENCE_PATH_CHARS,
           description: 'Optional relative Markdown path inside the skill references/ directory (e.g., "references/guide.md").'
         },
         offset: {
           type: 'integer',
           minimum: 0,
+          maximum: Number.MAX_SAFE_INTEGER,
           description: 'Optional UTF-16 character offset within the document or selected section.'
         },
         max_chars: {
@@ -255,6 +261,57 @@ function isValidMcpRequestId(id) {
 
 function safeFallbackId(id) {
   return isValidMcpRequestId(id) ? id : null
+}
+
+const SKILL_TOOL_ERROR_WHITELIST = Object.freeze({
+  SKILL_NOT_FOUND: 'Requested skill was not found.',
+  SECTION_NOT_FOUND: 'Requested section was not found.',
+  REFERENCE_NOT_FOUND: 'Requested reference file was not found.',
+  BUDGET_TOO_SMALL: 'Output budget is too small for the next Unicode code point.',
+  PATH_ESCAPE: 'Requested path escapes allowed skill storage boundary.',
+  SYMLINK_NOT_ALLOWED: 'Symlink entries are not allowed inside skill packages.',
+  INVALID_SKILL_PACKAGE: 'Skill package is incomplete or invalid.',
+  MANIFEST_CORRUPT: 'Skill package or manifest is corrupted.',
+  IO_ERROR: 'Skill storage read failed.',
+  RESPONSE_TOO_LARGE: 'Response exceeds wire frame budget.'
+})
+
+const SKILL_TOOL_NUMERIC_DETAILS = [
+  'section',
+  'total_sections',
+  'offset',
+  'requested_max_chars',
+  'min_required_chars'
+]
+
+const LEGACY_TOOL_ERROR_CODES = new Set(['BUDGET_TOO_SMALL', 'NOT_FOUND', 'READONLY_STORE', 'SECTION_NOT_FOUND', 'VERSION_CONFLICT'])
+
+function buildSanitizedSkillToolErrorPayload(toolErr) {
+  const rawCode = typeof toolErr?.code === 'string' ? toolErr.code : ''
+  const code = Object.prototype.hasOwnProperty.call(SKILL_TOOL_ERROR_WHITELIST, rawCode)
+    ? rawCode
+    : 'IO_ERROR'
+  const payload = {
+    error_code: code,
+    message: SKILL_TOOL_ERROR_WHITELIST[code]
+  }
+  const details = toolErr?.details
+  if (code !== 'IO_ERROR' && isPlainObject(details)) {
+    if (typeof details.skill_id === 'string' && SKILL_ID_RE.test(details.skill_id)) payload.skill_id = details.skill_id
+    if (['auto', 'vault', 'global'].includes(details.source)) payload.source = details.source
+    for (const key of SKILL_TOOL_NUMERIC_DETAILS) {
+      if (Number.isSafeInteger(details[key]) && details[key] >= 0) payload[key] = details[key]
+    }
+    if (details.file_path === 'SKILL.md') payload.file_path = details.file_path
+    else if (typeof details.file_path === 'string' && details.file_path.startsWith('references/')) {
+      try {
+        payload.file_path = `references/${validateReferencePathInput(details.file_path)}`
+      } catch {
+        // Only valid logical reference paths belong on the wire.
+      }
+    }
+  }
+  return payload
 }
 
 export function callTool(store, name, args, skillOptions = undefined) {
@@ -659,29 +716,26 @@ export function handleJsonRpcMessage(store, message, session = createSessionStat
           )
         } catch (toolErr) {
           const code = toolErr?.code
+          const isSkillTool = toolName === 'skill_search' || toolName === 'skill_get'
           if (code === 'UNKNOWN_TOOL' || code === 'INVALID_PARAMS') {
             return {
               jsonrpc: '2.0',
               id,
               error: {
                 code: -32602,
-                message: toolErr instanceof Error ? toolErr.message : String(toolErr),
-                ...(toolErr?.details ? { data: toolErr.details } : {})
+                message: isSkillTool ? 'Invalid skill tool arguments.'
+                  : code === 'UNKNOWN_TOOL' ? 'Unknown tool.' : toolErr.message,
+                ...(!isSkillTool && toolErr?.details ? { data: toolErr.details } : {})
               }
             }
           }
-          const isSkillTool = toolName === 'skill_search' || toolName === 'skill_get'
-          const safeErrorCode = typeof code === 'string' ? code : 'TOOL_ERROR'
-          const rawMessage = toolErr instanceof Error ? toolErr.message : String(toolErr)
-          const safeMessage =
-            isSkillTool && !code
-              ? 'Skill storage operation failed'
-              : rawMessage
-          const errPayload = {
-            error_code: safeErrorCode,
-            message: safeMessage,
-            ...(toolErr?.details && typeof toolErr.details === 'object' ? toolErr.details : {})
-          }
+          const errPayload = isSkillTool
+            ? buildSanitizedSkillToolErrorPayload(toolErr)
+            : LEGACY_TOOL_ERROR_CODES.has(code) ? {
+                error_code: code,
+                message: toolErr.message,
+                ...(toolErr?.details && typeof toolErr.details === 'object' ? toolErr.details : {})
+              } : { error_code: 'TOOL_ERROR', message: 'Context storage operation failed.' }
           const errResult = {
             isError: true,
             content: [{ type: 'text', text: JSON.stringify(errPayload) }]
@@ -700,16 +754,16 @@ export function handleJsonRpcMessage(store, message, session = createSessionStat
         return {
           jsonrpc: '2.0',
           id,
-          error: { code: -32601, message: `Method not found: ${method}` }
+          error: { code: -32601, message: 'Method not found.' }
         }
     }
-  } catch (err) {
+  } catch {
     return {
       jsonrpc: '2.0',
       id,
       error: {
         code: -32603,
-        message: err instanceof Error ? err.message : String(err)
+        message: 'Internal server error.'
       }
     }
   }
@@ -959,12 +1013,12 @@ export function startStdioServer(options = {}) {
     let parsed
     try {
       parsed = JSON.parse(rawText)
-    } catch (err) {
+    } catch {
       enqueuePayload(
         {
           jsonrpc: '2.0',
           id: null,
-          error: { code: -32700, message: `Parse error: ${err instanceof Error ? err.message : String(err)}` }
+          error: { code: -32700, message: 'Parse error: invalid JSON' }
         },
         framing
       )
@@ -1253,16 +1307,21 @@ function isExecutedDirectly() {
 }
 
 if (isExecutedDirectly()) {
-  const srv = startStdioServer({
-    onFatalClose: () => {
-      if (typeof process.stdin.destroy === 'function') process.stdin.destroy()
+  try {
+    const srv = startStdioServer({
+      onFatalClose: () => {
+        if (typeof process.stdin.destroy === 'function') process.stdin.destroy()
+        process.exit(0)
+      }
+    })
+    const shutdown = () => {
+      srv.close()
       process.exit(0)
     }
-  })
-  const shutdown = () => {
-    srv.close()
-    process.exit(0)
+    process.once('SIGINT', shutdown)
+    process.once('SIGTERM', shutdown)
+  } catch {
+    process.stderr.write('Unable to start Bots Context Hub storage.\n')
+    process.exitCode = 1
   }
-  process.once('SIGINT', shutdown)
-  process.once('SIGTERM', shutdown)
 }

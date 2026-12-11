@@ -37,6 +37,7 @@ import type {
   SkillCategory,
   SkillClearProjectionPreview,
   SkillGovernanceInventory,
+  SkillOperationItem,
   SkillProjectionPreview,
   SkillRestorePreview,
   UsageMetrics
@@ -127,13 +128,14 @@ const complianceError = atom<string | null>(null)
 
 const skillsLoading = atom<boolean>(true)
 const skillsError = atom<string | null>(null)
-const skillsActionBusy = atom<boolean>(false)
+const skillsPreviewBusy = atom<boolean>(false)
+const skillsWriting = atom<boolean>(false)
 const skillsActionError = atom<string | null>(null)
-const skillsActionNotice = atom<string | null>(null)
+const skillsActionNotice = atom<{ message: string; warning: boolean } | null>(null)
 const selectedArchiveIds = atom<string[]>([])
 const pendingArchivePreview = atom<SkillArchivePreview | null>(null)
 const pendingRestorePreview = atom<SkillRestorePreview | null>(null)
-const selectedProjectionBotId = atom<string>('')
+const selectedProjectionBotHandle = atom<string>('')
 const selectedProjectionProfile = atom<string>('builder')
 const pendingProjectionPreview = atom<SkillProjectionPreview | null>(null)
 const pendingClearPreview = atom<SkillClearProjectionPreview | null>(null)
@@ -150,7 +152,7 @@ let detailSeq = 0
 let usageSeq = 0
 let complianceSeq = 0
 let skillsSeq = 0
-let skillsActionSeq = 0
+let skillsPreviewSeq = 0
 
 function formatNumber(n: number): string {
   return Math.round(n).toLocaleString('en-US')
@@ -323,12 +325,35 @@ async function loadComplianceAudit(): Promise<void> {
 }
 
 function invalidatePendingSkillPreviews(): void {
-  skillsActionSeq += 1
-  set(skillsActionBusy, false)
+  skillsPreviewSeq += 1
+  set(skillsPreviewBusy, false)
   set(pendingArchivePreview, null)
   set(pendingRestorePreview, null)
   set(pendingProjectionPreview, null)
   set(pendingClearPreview, null)
+}
+
+function isPreviewExpired(expiresAt: number): boolean {
+  return !Number.isFinite(expiresAt) || expiresAt <= Date.now()
+}
+
+function skillActionsUnavailable(): boolean {
+  return read(skillsWriting) || read(skillsLoading) || Boolean(read(skillsError)) || !read(skillsInventoryAtom)
+}
+
+function showSkillReceipt(message: string, items: SkillOperationItem[], conflicts: number): void {
+  const pending = items.filter((item) => item.status === 'recoverable_error')
+  const skipped = items.filter((item) => item.status === 'skipped')
+  const rejected = items.filter((item) => item.status === 'conflict')
+  const details = [
+    pending.length ? `待重试 ${pending.map((item) => item.skillId).join('、')}` : '',
+    skipped.length ? `未执行 ${skipped.map((item) => item.skillId).join('、')}` : '',
+    rejected.length ? `有冲突 ${rejected.map((item) => item.skillId).join('、')}` : ''
+  ].filter(Boolean)
+  set(skillsActionNotice, {
+    message: details.length ? `${message} ${details.join('。')}。` : message,
+    warning: details.length > 0 || conflicts > 0
+  })
 }
 
 async function loadSkillInventory(): Promise<void> {
@@ -346,13 +371,13 @@ async function loadSkillInventory(): Promise<void> {
     set(selectedArchiveIds, filteredSelected)
 
     const activeBots = inv.activeBotCheckAvailable ? inv.bots.filter((b) => b.activeInOrca) : []
-    const curBotId = read(selectedProjectionBotId)
+    const curBotHandle = read(selectedProjectionBotHandle)
     if (activeBots.length > 0) {
-      if (!curBotId || !activeBots.some((b) => b.botId === curBotId)) {
-        set(selectedProjectionBotId, activeBots[0].botId)
+      if (!curBotHandle || !activeBots.some((b) => b.botHandle === curBotHandle)) {
+        set(selectedProjectionBotHandle, activeBots[0].botHandle)
       }
     } else {
-      set(selectedProjectionBotId, '')
+      set(selectedProjectionBotHandle, '')
     }
 
     const profileKeys = Object.keys(inv.profiles)
@@ -426,188 +451,197 @@ function applyArchiveQuickFilter(inv: SkillGovernanceInventory, mode: 'principle
   )
 }
 
-async function requestArchivePreview(): Promise<void> {
-  const ids = read(selectedArchiveIds)
+async function requestArchivePreview(ids = read(selectedArchiveIds)): Promise<void> {
+  if (skillActionsUnavailable()) return
   if (ids.length === 0) return
   invalidatePendingSkillPreviews()
-  const seq = ++skillsActionSeq
-  set(skillsActionBusy, true)
+  const seq = ++skillsPreviewSeq
+  set(skillsPreviewBusy, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
   try {
     const preview = await plugin.request('skills.previewArchive', { skillIds: ids })
-    if (seq !== skillsActionSeq) return
+    if (seq !== skillsPreviewSeq) return
     set(pendingArchivePreview, preview)
   } catch (err) {
-    if (seq !== skillsActionSeq) return
+    if (seq !== skillsPreviewSeq) return
     set(skillsActionError, `预览归档失败: ${toErrorMessage(err)}`)
   } finally {
-    if (seq === skillsActionSeq) set(skillsActionBusy, false)
+    if (seq === skillsPreviewSeq) set(skillsPreviewBusy, false)
   }
 }
 
 async function confirmArchive(): Promise<void> {
+  if (skillActionsUnavailable()) return
   const preview = read(pendingArchivePreview)
   if (!preview || preview.toArchive.length === 0) return
+  if (isPreviewExpired(preview.expiresAt)) {
+    invalidatePendingSkillPreviews()
+    set(skillsActionError, '归档预览已过期，请重新预览后再确认。')
+    return
+  }
   const previewToken = preview.previewToken
-  const seq = ++skillsActionSeq
   set(pendingArchivePreview, null)
-  set(skillsActionBusy, true)
+  set(skillsWriting, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
   try {
     const result = await plugin.request('skills.archive', { previewToken })
-    if (seq !== skillsActionSeq) return
     set(selectedArchiveIds, [])
-    set(
-      skillsActionNotice,
-      `已归档 ${result.archived.length} 项到 Vault（移除 ${result.removedAliasLabels.length} 个别名链接，冲突 ${result.conflicts.length} 项）。`
+    showSkillReceipt(
+      `已归档 ${result.archived.length} 项到 Vault，移除 ${result.removedAliasLabels.length} 个别名链接。`,
+      result.items, result.conflicts.length
     )
-    void loadSkillInventory()
     void loadUsageMetrics()
   } catch (err) {
-    if (seq !== skillsActionSeq) return
     set(skillsActionError, `执行归档失败: ${toErrorMessage(err)}`)
-    void loadSkillInventory()
   } finally {
-    if (seq === skillsActionSeq) set(skillsActionBusy, false)
+    set(skillsWriting, false)
+    void loadSkillInventory()
   }
 }
 
 async function requestRestorePreview(skillIds: string[] | 'all'): Promise<void> {
+  if (skillActionsUnavailable()) return
   invalidatePendingSkillPreviews()
-  const seq = ++skillsActionSeq
-  set(skillsActionBusy, true)
+  const seq = ++skillsPreviewSeq
+  set(skillsPreviewBusy, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
   try {
     const preview = await plugin.request('skills.previewRestore', { skillIds })
-    if (seq !== skillsActionSeq) return
+    if (seq !== skillsPreviewSeq) return
     set(pendingRestorePreview, preview)
   } catch (err) {
-    if (seq !== skillsActionSeq) return
+    if (seq !== skillsPreviewSeq) return
     set(skillsActionError, `预览还原失败: ${toErrorMessage(err)}`)
   } finally {
-    if (seq === skillsActionSeq) set(skillsActionBusy, false)
+    if (seq === skillsPreviewSeq) set(skillsPreviewBusy, false)
   }
 }
 
 async function confirmRestore(): Promise<void> {
+  if (skillActionsUnavailable()) return
   const preview = read(pendingRestorePreview)
   if (!preview || preview.toRestore.length === 0) return
+  if (isPreviewExpired(preview.expiresAt)) {
+    invalidatePendingSkillPreviews()
+    set(skillsActionError, '还原预览已过期，请重新预览后再确认。')
+    return
+  }
   const previewToken = preview.previewToken
-  const seq = ++skillsActionSeq
   set(pendingRestorePreview, null)
-  set(skillsActionBusy, true)
+  set(skillsWriting, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
   try {
     const result = await plugin.request('skills.restore', { previewToken })
-    if (seq !== skillsActionSeq) return
-    set(
-      skillsActionNotice,
-      `已还原 ${result.restored.length} 项到全局目录（重建 ${result.restoredAliasLabels.length} 个别名链接，冲突 ${result.conflicts.length} 项）。`
+    showSkillReceipt(
+      `已完全还原 ${result.restored.length} 项到全局目录，重建 ${result.restoredAliasLabels.length} 个别名链接。`,
+      result.items, result.conflicts.length
     )
-    void loadSkillInventory()
     void loadUsageMetrics()
   } catch (err) {
-    if (seq !== skillsActionSeq) return
     set(skillsActionError, `执行还原失败: ${toErrorMessage(err)}`)
-    void loadSkillInventory()
   } finally {
-    if (seq === skillsActionSeq) set(skillsActionBusy, false)
+    set(skillsWriting, false)
+    void loadSkillInventory()
   }
 }
 
-async function requestProjectionPreview(botId: string, profileName: string): Promise<void> {
-  if (!botId || !profileName) return
+async function requestProjectionPreview(botHandle: string, profileName: string): Promise<void> {
+  if (skillActionsUnavailable() || !botHandle || !profileName) return
   invalidatePendingSkillPreviews()
-  const seq = ++skillsActionSeq
-  set(skillsActionBusy, true)
+  const seq = ++skillsPreviewSeq
+  set(skillsPreviewBusy, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
   try {
-    const preview = await plugin.request('skills.previewProjection', { botId, profileName })
-    if (seq !== skillsActionSeq) return
+    const preview = await plugin.request('skills.previewProjection', { botHandle, profileName })
+    if (seq !== skillsPreviewSeq) return
     set(pendingProjectionPreview, preview)
   } catch (err) {
-    if (seq !== skillsActionSeq) return
+    if (seq !== skillsPreviewSeq) return
     set(skillsActionError, `预览角色投影失败: ${toErrorMessage(err)}`)
   } finally {
-    if (seq === skillsActionSeq) set(skillsActionBusy, false)
+    if (seq === skillsPreviewSeq) set(skillsPreviewBusy, false)
   }
 }
 
 async function confirmProjection(): Promise<void> {
+  if (skillActionsUnavailable()) return
   const preview = read(pendingProjectionPreview)
   if (!preview) return
+  if (isPreviewExpired(preview.expiresAt)) {
+    invalidatePendingSkillPreviews()
+    set(skillsActionError, '投影预览已过期，请重新预览后再确认。')
+    return
+  }
   const previewToken = preview.previewToken
-  const seq = ++skillsActionSeq
   set(pendingProjectionPreview, null)
-  set(skillsActionBusy, true)
+  set(skillsWriting, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
   try {
     const result = await plugin.request('skills.applyProjection', { previewToken })
-    if (seq !== skillsActionSeq) return
-    set(
-      skillsActionNotice,
-      `已应用 ${result.profileName ?? '自定义'} 投影至 ${result.botName}（新增 ${result.added.length} / 更新 ${result.updated.length} / 移除 ${result.removed.length} / 手工冲突 ${result.manualConflicts.length}）。`
+    showSkillReceipt(
+      `${result.displayName} 的投影已新增 ${result.added.length} 项，更新 ${result.updated.length} 项，移除 ${result.removed.length} 项。手工冲突 ${result.manualConflicts.length} 项。`,
+      result.items, result.manualConflicts.length
     )
-    void loadSkillInventory()
     void loadComplianceAudit()
   } catch (err) {
-    if (seq !== skillsActionSeq) return
     set(skillsActionError, `执行投影失败: ${toErrorMessage(err)}`)
-    void loadSkillInventory()
   } finally {
-    if (seq === skillsActionSeq) set(skillsActionBusy, false)
+    set(skillsWriting, false)
+    void loadSkillInventory()
   }
 }
 
-async function requestClearProjectionPreview(botId: string): Promise<void> {
-  if (!botId) return
+async function requestClearProjectionPreview(botHandle: string): Promise<void> {
+  if (skillActionsUnavailable() || !botHandle) return
   invalidatePendingSkillPreviews()
-  const seq = ++skillsActionSeq
-  set(skillsActionBusy, true)
+  const seq = ++skillsPreviewSeq
+  set(skillsPreviewBusy, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
   try {
-    const preview = await plugin.request('skills.previewClearProjection', { botId })
-    if (seq !== skillsActionSeq) return
+    const preview = await plugin.request('skills.previewClearProjection', { botHandle })
+    if (seq !== skillsPreviewSeq) return
     set(pendingClearPreview, preview)
   } catch (err) {
-    if (seq !== skillsActionSeq) return
+    if (seq !== skillsPreviewSeq) return
     set(skillsActionError, `预览清理投影失败: ${toErrorMessage(err)}`)
   } finally {
-    if (seq === skillsActionSeq) set(skillsActionBusy, false)
+    if (seq === skillsPreviewSeq) set(skillsPreviewBusy, false)
   }
 }
 
 async function confirmClearProjection(): Promise<void> {
+  if (skillActionsUnavailable()) return
   const preview = read(pendingClearPreview)
   if (!preview) return
+  if (isPreviewExpired(preview.expiresAt)) {
+    invalidatePendingSkillPreviews()
+    set(skillsActionError, '清理预览已过期，请重新预览后再确认。')
+    return
+  }
   const previewToken = preview.previewToken
-  const seq = ++skillsActionSeq
   set(pendingClearPreview, null)
-  set(skillsActionBusy, true)
+  set(skillsWriting, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)
   try {
     const result = await plugin.request('skills.clearProjection', { previewToken })
-    if (seq !== skillsActionSeq) return
-    set(
-      skillsActionNotice,
-      `已清理 ${result.botName} 的 ${result.removed.length} 项受管投影（保留 ${result.preservedManualSkills.length} 项手工技能）。`
+    showSkillReceipt(
+      `已清理 ${result.displayName} 的 ${result.removed.length} 项受管投影，保留 ${result.preservedManualSkills.length} 项手工技能。`,
+      result.items, result.manualConflicts.length
     )
-    void loadSkillInventory()
     void loadComplianceAudit()
   } catch (err) {
-    if (seq !== skillsActionSeq) return
     set(skillsActionError, `清理投影失败: ${toErrorMessage(err)}`)
-    void loadSkillInventory()
   } finally {
-    if (seq === skillsActionSeq) set(skillsActionBusy, false)
+    set(skillsWriting, false)
+    void loadSkillInventory()
   }
 }
 
@@ -1305,13 +1339,13 @@ function renderSkillGovernanceTab() {
   const isLoading = read(skillsLoading)
   const err = read(skillsError)
   const inv = read(skillsInventoryAtom)
-  const busy = read(skillsActionBusy)
+  const busy = skillActionsUnavailable() || read(skillsPreviewBusy)
   const actionErr = read(skillsActionError)
   const actionNotice = read(skillsActionNotice)
   const selectedIds = read(selectedArchiveIds)
   const archivePreview = read(pendingArchivePreview)
   const restorePreview = read(pendingRestorePreview)
-  const projBotId = read(selectedProjectionBotId)
+  const projBotHandle = read(selectedProjectionBotHandle)
   const projProfile = read(selectedProjectionProfile)
   const projPreview = read(pendingProjectionPreview)
   const clearPreview = read(pendingClearPreview)
@@ -1319,8 +1353,8 @@ function renderSkillGovernanceTab() {
   const activeBots =
     inv && inv.activeBotCheckAvailable ? inv.bots.filter((b) => b.activeInOrca) : []
   const selectedBotObj =
-    activeBots.find((b) => b.botId === projBotId) ?? activeBots[0] ?? null
-  const effectiveBotId = selectedBotObj?.botId ?? ''
+    activeBots.find((b) => b.botHandle === projBotHandle) ?? activeBots[0] ?? null
+  const effectiveBotHandle = selectedBotObj?.botHandle ?? ''
   const profileKeys = inv ? Object.keys(inv.profiles) : []
   const effectiveProfile = profileKeys.includes(projProfile) ? projProfile : profileKeys[0] ?? ''
 
@@ -1362,8 +1396,8 @@ function renderSkillGovernanceTab() {
       ) : null}
 
       {actionNotice ? (
-        <Callout tone="success" title="操作已生效">
-          <Text size="xs">{actionNotice}</Text>
+        <Callout tone={actionNotice.warning ? 'warning' : 'success'} title={actionNotice.warning ? '有操作待处理' : '操作回执'}>
+          <Text size="xs">{actionNotice.message}</Text>
         </Callout>
       ) : null}
 
@@ -1511,6 +1545,19 @@ function renderSkillGovernanceTab() {
                 </Callout>
               ) : null}
 
+              {inv.pendingVaultOperations.length ? (
+                <Callout tone="warning" title="Vault 有待恢复的操作">
+                  <Stack gap="xs">
+                    {inv.pendingVaultOperations.map(({ skillId, action }) => (
+                      <Button key={`${action}-${skillId}`} size="xs" variant="outline" disabled={busy}
+                        onPress={() => void (action === 'archive' ? requestArchivePreview([skillId]) : requestRestorePreview([skillId]))}>
+                        {`预览${action === 'archive' ? '续做归档' : '续做还原'} · ${skillId}`}
+                      </Button>
+                    ))}
+                  </Stack>
+                </Callout>
+              ) : null}
+
               <Separator />
 
               <Row justify="between" align="center" wrap>
@@ -1608,13 +1655,14 @@ function renderSkillGovernanceTab() {
                 <Stack gap="sm">
                   <Select
                     label="目标活跃 Bot（实时注册表已校验）"
-                    value={effectiveBotId}
+                    value={effectiveBotHandle}
                     options={activeBots.map((b) => ({
-                      value: b.botId,
-                      label: `${b.botName} (${b.botId})`
+                      value: b.botHandle,
+                      label: b.displayName
                     }))}
+                    disabled={busy}
                     onChange={(val) => {
-                      set(selectedProjectionBotId, val)
+                      set(selectedProjectionBotHandle, val)
                       invalidatePendingSkillPreviews()
                     }}
                   />
@@ -1624,8 +1672,9 @@ function renderSkillGovernanceTab() {
                     value={effectiveProfile}
                     options={profileKeys.map((key) => ({
                       value: key,
-                      label: PROFILE_LABELS[key] ?? key
+                      label: Object.hasOwn(PROFILE_LABELS, key) ? PROFILE_LABELS[key] : key
                     }))}
+                    disabled={busy}
                     onChange={(val) => {
                       set(selectedProjectionProfile, val)
                       invalidatePendingSkillPreviews()
@@ -1659,25 +1708,26 @@ function renderSkillGovernanceTab() {
                     <Button
                       size="xs"
                       variant="outline"
-                      disabled={busy || !effectiveBotId || !effectiveProfile}
-                      onPress={() => void requestProjectionPreview(effectiveBotId, effectiveProfile)}
+                      disabled={busy || !effectiveBotHandle || !effectiveProfile || selectedBotObj?.pendingAction === 'clear_projection'}
+                      onPress={() => void requestProjectionPreview(effectiveBotHandle, effectiveProfile)}
                     >
-                      预览投影 Diff
+                      {selectedBotObj?.pendingAction === 'projection' ? '预览续做投影' : '预览投影 Diff'}
                     </Button>
                     <Button
                       size="xs"
                       variant="ghost"
-                      disabled={busy || !effectiveBotId || !selectedBotObj || selectedBotObj.managedSkills.length === 0}
-                      onPress={() => void requestClearProjectionPreview(effectiveBotId)}
+                      disabled={busy || !effectiveBotHandle || !selectedBotObj || selectedBotObj.pendingAction === 'projection' ||
+                        (selectedBotObj.managedSkills.length === 0 && selectedBotObj.pendingAction !== 'clear_projection')}
+                      onPress={() => void requestClearProjectionPreview(effectiveBotHandle)}
                     >
-                      预览清理受管投影
+                      {selectedBotObj?.pendingAction === 'clear_projection' ? '预览续做清理' : '预览清理受管投影'}
                     </Button>
                   </Row>
 
                   {projPreview ? (
                     <Callout
                       tone={projPreview.manualConflicts.length > 0 ? 'warning' : 'neutral'}
-                      title={`Dry-Run 投影预览 · ${projPreview.botName} (${projPreview.profileName ?? '自定义'})`}
+                      title={`Dry-Run ${projPreview.recovery ? '续做' : ''}投影预览 · ${projPreview.displayName} (${projPreview.profileName ?? '自定义'})`}
                     >
                       <Stack gap="xs">
                         <Text size="xs">
@@ -1711,7 +1761,7 @@ function renderSkillGovernanceTab() {
                   ) : null}
 
                   {clearPreview ? (
-                    <Callout tone="warning" title={`Dry-Run 清理预览 · ${clearPreview.botName}`}>
+                    <Callout tone="warning" title={`Dry-Run ${clearPreview.recovery ? '续做' : ''}清理预览 · ${clearPreview.displayName}`}>
                       <Stack gap="xs">
                         <Text size="xs">
                           {`将移除受管技能：${clearPreview.toRemove.map((i) => i.skillId).join(', ') || '无'}；保留手工技能：${clearPreview.preservedManualSkills.join(', ') || '无'}`}
@@ -1754,7 +1804,7 @@ function renderSkillGovernanceTab() {
 
 export default function Panel() {
   const tab = read(activeTab)
-  const anyLoading = read(hubLoading) || read(usageLoading) || read(complianceLoading) || read(skillsLoading)
+  const anyLoading = read(hubLoading) || read(usageLoading) || read(complianceLoading) || read(skillsLoading) || read(skillsWriting)
 
   return (
     <Stack gap="md">
@@ -1767,7 +1817,14 @@ export default function Panel() {
 
       <Separator />
 
-      <Tabs label="Context Hub 视图" value={tab} onChange={(val) => set(activeTab, val)}>
+      <Tabs
+        label="Context Hub 视图"
+        value={tab}
+        onChange={(val) => {
+          invalidatePendingSkillPreviews()
+          set(activeTab, val)
+        }}
+      >
         <Tab value="hub" label="上下文与 SSOT" icon="database">
           {renderHubTab()}
         </Tab>

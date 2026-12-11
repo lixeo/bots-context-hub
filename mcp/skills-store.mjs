@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -24,7 +25,17 @@ export const MANAGED_MANIFEST_FILENAME = '.orca-skill-managed.json'
 export const VAULT_MANIFEST_FILENAME = 'vault-manifest.json'
 export const PROFILES_FILENAME = 'profiles.json'
 export const VAULT_LOCK_FILENAME = '.vault.lock'
-export const BOT_MANAGED_LOCK_FILENAME = '.managed.lock'
+export const BOT_MANAGED_LOCK_FILENAME = '.orca-skill-managed.lock'
+const BOT_TRANSACTION_FILENAME = '.orca-skill-transaction.json'
+const SHA256_RE = /^[a-f0-9]{64}$/
+const DISK_ID_RE = /^\d+:\d+:-?\d+$/
+const TRANSACTION_DIR_RE = /^\.orca-skill-txn-[a-f0-9]{32}$/
+const PROFILE_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}$/u
+const GOVERNANCE_ERROR_CODES = new Set([
+  'ALIAS_PENDING', 'COPY_VERIFY_FAILED', 'DESTINATION_EXISTS', 'INVALID_SKILL_PACKAGE', 'IO_ERROR',
+  'LEGACY_MANIFEST', 'MANIFEST_CORRUPT', 'PATH_ESCAPE', 'RECOVERY_CONFLICT', 'RECOVERY_PENDING',
+  'SOURCE_CHANGED', 'SYMLINK_NOT_ALLOWED'
+])
 export const MAX_REFERENCE_PATH_CHARS = 256
 export const MAX_CATEGORY_CHARS = 64
 
@@ -83,6 +94,10 @@ function isPlainObject(value) {
 
 function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key)
+}
+
+function governanceReason(error, fallback = 'IO_ERROR') {
+  return GOVERNANCE_ERROR_CODES.has(error?.code) ? error.code : fallback
 }
 
 function assertPlainObject(value, label = 'arguments') {
@@ -251,6 +266,64 @@ function realpathOrNullOnEnoent(targetPath) {
   }
 }
 
+function diskEntry(targetPath) {
+  try {
+    const stat = fs.lstatSync(targetPath, { bigint: true })
+    return { stat, id: diskIdentity(stat) }
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null
+    throw createStoreError('IO_ERROR', 'Failed to inspect filesystem identity')
+  }
+}
+
+function diskIdentity(stat) {
+  return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`
+}
+
+function readRegularFile(file, identity) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0))
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true })
+    if (!opened.isFile() || diskIdentity(opened) !== identity) {
+      throw createStoreError('PATH_ESCAPE', 'Verified file was replaced before read')
+    }
+    return fs.readFileSync(fd)
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+function regularDirectory(dir) {
+  const entry = diskEntry(dir)
+  if (!entry) return null
+  if (!entry.stat.isDirectory() || entry.stat.ino === 0n) {
+    throw createStoreError('PATH_ESCAPE', 'Expected a regular physical directory')
+  }
+  return { dir: fs.realpathSync(dir), id: entry.id }
+}
+
+function ensureRegularDirectory(dir) {
+  const existing = regularDirectory(dir)
+  if (existing) return existing
+  if (path.dirname(dir) === dir) throw createStoreError('PATH_ESCAPE', 'Filesystem root is unavailable')
+  const parent = ensureRegularDirectory(path.dirname(dir))
+  const child = path.join(parent.dir, path.basename(dir))
+  try {
+    fs.mkdirSync(child)
+  } catch (err) {
+    if (err?.code !== 'EEXIST') throw err
+  }
+  return regularDirectory(child)
+}
+
+function assertDirectory(dir, expectedId) {
+  const current = regularDirectory(dir)
+  if (!current || current.id !== expectedId || normalizeForCompare(current.dir) !== normalizeForCompare(dir)) {
+    throw createStoreError('PATH_ESCAPE', 'Verified directory identity changed')
+  }
+  return current
+}
+
 function isPidAlive(pid) {
   if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return false
   try {
@@ -262,66 +335,65 @@ function isPidAlive(pid) {
 }
 
 /**
- * Cross-process exclusive file lock with ownerToken verification and dead-PID atomic reclaim.
+ * Publish a complete owner record exclusively. A separate, owner-specific lock
+ * serializes dead-owner reclamation so a stale reader cannot unlink a new owner.
  */
 export function withExclusiveLock(lockFilePath, fn) {
-  fs.mkdirSync(path.dirname(lockFilePath), { recursive: true })
-  const ownerToken = `${process.pid}-${Date.now()}-${crypto.randomBytes(8).toString('hex')}`
-  const payload = JSON.stringify({ pid: process.pid, ownerToken, acquiredAt: Date.now() })
-  const deadline = Date.now() + 3000
-  let acquired = false
+  const parent = regularDirectory(path.dirname(lockFilePath))
+  if (!parent) throw createStoreError('LOCK_ERROR', 'Lock parent is missing')
+  return withLock(path.join(parent.dir, path.basename(lockFilePath)), parent, Date.now() + 3000, fn)
+}
 
-  while (!acquired) {
-    try {
-      const fd = fs.openSync(lockFilePath, 'wx')
-      try {
-        fs.writeFileSync(fd, payload, 'utf8')
-      } finally {
-        fs.closeSync(fd)
-      }
-      acquired = true
-      break
-    } catch (err) {
-      if (err?.code !== 'EEXIST') {
-        throw createStoreError('LOCK_ERROR', 'Unable to acquire exclusive lock')
-      }
-      try {
-        const raw = fs.readFileSync(lockFilePath, 'utf8')
-        const parsed = JSON.parse(raw)
-        if (isPlainObject(parsed) && typeof parsed.pid === 'number' && !isPidAlive(parsed.pid)) {
-          const reclaimPath = `${lockFilePath}.reclaim.${process.pid}.${crypto.randomBytes(4).toString('hex')}`
-          try {
-            fs.renameSync(lockFilePath, reclaimPath)
-            try {
-              fs.unlinkSync(reclaimPath)
-            } catch {
-              // Ignore tombstone cleanup error
-            }
-            continue
-          } catch {
-            // Raced by another process; retry
-          }
-        }
-      } catch {
-        // Lock file may be mid-write or already released
-      }
-      if (Date.now() >= deadline) {
-        throw createStoreError('LOCK_TIMEOUT', 'Exclusive lock busy; please retry')
-      }
-      sleepSync(20 + Math.floor(Math.random() * 25))
-    }
-  }
-
+function readLockOwner(lockFilePath) {
+  const entry = diskEntry(lockFilePath)
+  if (!entry?.stat.isFile()) return null
   try {
+    const data = JSON.parse(readRegularFile(lockFilePath, entry.id).toString('utf8'))
+    if (!Number.isSafeInteger(data?.pid) || data.pid <= 0 || typeof data.ownerToken !== 'string') return null
+    return { id: entry.id, pid: data.pid, token: data.ownerToken }
+  } catch {
+    return null
+  }
+}
+
+function withLock(lockPath, parent, deadline, fn) {
+  const token = crypto.randomBytes(16).toString('hex')
+  const candidate = path.join(parent.dir, `.orca-skill-lock-${token}`)
+  let acquired = false
+  try {
+    assertDirectory(parent.dir, parent.id)
+    fs.writeFileSync(candidate, JSON.stringify({ pid: process.pid, ownerToken: token }), { flag: 'wx', mode: 0o600 })
+    while (!acquired) {
+      assertDirectory(parent.dir, parent.id)
+      try {
+        fs.linkSync(candidate, lockPath)
+        acquired = true
+      } catch (err) {
+        if (err?.code !== 'EEXIST') throw createStoreError('LOCK_ERROR', 'Unable to publish exclusive lock')
+        if (Date.now() >= deadline) throw createStoreError('LOCK_TIMEOUT', 'Exclusive lock busy; please retry')
+        const stale = readLockOwner(lockPath)
+        if (stale && !isPidAlive(stale.pid)) {
+          const guard = path.join(parent.dir, `.orca-skill-reclaim-${sha256Text(`${lockPath}\0${stale.token}`).slice(0, 32)}`)
+          withLock(guard, parent, deadline, () => {
+            const current = readLockOwner(lockPath)
+            if (current?.id === stale.id && current.token === stale.token && !isPidAlive(current.pid)) {
+              fs.unlinkSync(lockPath)
+            }
+          })
+        } else {
+          sleepSync(25)
+        }
+      }
+    }
+    fs.unlinkSync(candidate)
     return fn()
   } finally {
     try {
-      const current = JSON.parse(fs.readFileSync(lockFilePath, 'utf8'))
-      if (isPlainObject(current) && current.ownerToken === ownerToken) {
-        fs.unlinkSync(lockFilePath)
-      }
+      assertDirectory(parent.dir, parent.id)
+      if (acquired && readLockOwner(lockPath)?.token === token) fs.unlinkSync(lockPath)
+      if (readLockOwner(candidate)?.token === token) fs.unlinkSync(candidate)
     } catch {
-      // Already released or replaced
+      // The owner record remains available for dead-process recovery.
     }
   }
 }
@@ -427,7 +499,9 @@ export function resolveSkillPaths(options = {}) {
     vaultDir,
     vaultSkillsDir: path.join(vaultDir, 'skills'),
     vaultManifestPath: path.join(vaultDir, VAULT_MANIFEST_FILENAME),
-    vaultLockPath: path.join(vaultDir, VAULT_LOCK_FILENAME),
+    vaultLockPath: path.join(path.dirname(vaultDir), `${VAULT_LOCK_FILENAME}-${sha256Text(
+      process.platform === 'win32' ? path.basename(vaultDir).toLowerCase() : path.basename(vaultDir)
+    ).slice(0, 24)}`),
     profilesPath: path.join(vaultDir, PROFILES_FILENAME),
     botsDir
   }
@@ -552,12 +626,14 @@ export function estimateMetadataTokens(name, description) {
 
 function readOrcaDigestSkillIds(globalSkillsDir) {
   const ids = new Set()
+  const root = regularDirectory(globalSkillsDir)
+  if (!root) return ids
   for (const fileName of ['.orca-skill-digests', '.orca-skill-digests.json']) {
-    const filePath = path.join(globalSkillsDir, fileName)
-    const probe = lstatSafe(filePath)
-    if (!probe.exists || probe.lstat.isSymbolicLink() || !probe.lstat.isFile()) continue
+    const filePath = path.join(root.dir, fileName)
+    const probe = diskEntry(filePath)
+    if (!probe?.stat.isFile()) continue
     try {
-      const raw = fs.readFileSync(filePath, 'utf8')
+      const raw = readRegularFile(filePath, probe.id).toString('utf8')
       const parsed = JSON.parse(raw)
       if (isPlainObject(parsed)) {
         for (const k of Object.keys(parsed)) {
@@ -597,10 +673,12 @@ function sha256Text(text) {
 }
 
 function atomicWriteJson(filePath, data) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
+  const parent = regularDirectory(path.dirname(filePath))
+  if (!parent) throw createStoreError('PATH_ESCAPE', 'Manifest parent is missing')
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`
   try {
-    fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
+    fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, { flag: 'wx', mode: 0o600, flush: true })
+    assertDirectory(parent.dir, parent.id)
     fs.renameSync(tmpPath, filePath)
   } catch (err) {
     try {
@@ -617,12 +695,21 @@ function atomicWriteJson(filePath, data) {
  * Strictly rejects any symlink or non-regular file inside the package.
  */
 export function computePackageManifestAndHash(packageDir) {
+  const manifest = inspectPackageTree(packageDir)
+  if (!manifest.skillMdSha256) {
+    throw createStoreError('INVALID_SKILL_PACKAGE', 'Skill package is missing regular SKILL.md')
+  }
+  return manifest
+}
+
+function inspectPackageTree(packageDir) {
   const probe = lstatSafe(packageDir)
   if (!probe.exists || probe.lstat.isSymbolicLink() || !probe.lstat.isDirectory()) {
     throw createStoreError('INVALID_SKILL_PACKAGE', 'Skill package must be a regular directory')
   }
   const rootReal = fs.realpathSync(packageDir)
   const files = []
+  const directories = []
 
   const walk = (curDir, relPrefix) => {
     const entries = fs.readdirSync(curDir)
@@ -630,18 +717,19 @@ export function computePackageManifestAndHash(packageDir) {
     for (const name of entries) {
       const fullPath = path.join(curDir, name)
       const relPath = relPrefix ? `${relPrefix}/${name}` : name
-      const entryLstat = fs.lstatSync(fullPath)
-      if (entryLstat.isSymbolicLink()) {
+      const entry = diskEntry(fullPath)
+      if (!entry || entry.stat.isSymbolicLink()) {
         throw createStoreError('PATH_ESCAPE', 'Symlink entries inside a skill package are forbidden')
       }
-      if (entryLstat.isDirectory()) {
+      if (entry.stat.isDirectory()) {
+        directories.push(relPath)
         walk(fullPath, relPath)
-      } else if (entryLstat.isFile()) {
+      } else if (entry.stat.isFile()) {
         const realFile = fs.realpathSync(fullPath)
         if (!isPathInside(rootReal, realFile)) {
           throw createStoreError('PATH_ESCAPE', 'Skill package file escapes physical boundary')
         }
-        const buf = fs.readFileSync(realFile)
+        const buf = readRegularFile(realFile, entry.id)
         files.push({
           relPath,
           sha256: sha256Buffer(buf),
@@ -656,17 +744,13 @@ export function computePackageManifestAndHash(packageDir) {
   walk(rootReal, '')
   files.sort((a, b) => a.relPath.localeCompare(b.relPath))
 
-  const skillMdEntry = files.find((f) => f.relPath === 'SKILL.md')
-  if (!skillMdEntry) {
-    throw createStoreError('INVALID_SKILL_PACKAGE', 'Skill package is missing regular SKILL.md')
-  }
-
   const digestInput = files.map((f) => `${f.relPath}\0${f.sha256}\0${f.size}\n`).join('')
   return {
     packageSha256: sha256Text(digestInput),
-    skillMdSha256: skillMdEntry.sha256,
+    skillMdSha256: files.find((file) => file.relPath === 'SKILL.md')?.sha256 ?? null,
     fileCount: files.length,
-    files
+    files,
+    directories
   }
 }
 
@@ -674,7 +758,7 @@ export function computePackageManifestAndHash(packageDir) {
  * Copy a verified regular-file skill directory without following or copying any symlinks.
  */
 function copyDirectoryNoSymlinks(srcRealDir, destDir) {
-  fs.mkdirSync(destDir, { recursive: true })
+  fs.mkdirSync(destDir)
   const entries = fs.readdirSync(srcRealDir)
   entries.sort()
   for (const name of entries) {
@@ -687,53 +771,162 @@ function copyDirectoryNoSymlinks(srcRealDir, destDir) {
     if (entryLstat.isDirectory()) {
       copyDirectoryNoSymlinks(srcChild, destChild)
     } else if (entryLstat.isFile()) {
-      fs.copyFileSync(srcChild, destChild)
+      fs.copyFileSync(srcChild, destChild, fs.constants.COPYFILE_EXCL)
     } else {
       throw createStoreError('INVALID_SKILL_PACKAGE', 'Refusing to copy non-regular file inside skill package')
     }
   }
 }
 
-/**
- * Publish staged directory to destination WITHOUT ever overwriting an existing path.
- */
-function publishDirNoOverwrite(stagingDir, destDir) {
-  const destProbe = lstatSafe(destDir)
-  if (destProbe.exists) {
-    throw createStoreError('DESTINATION_EXISTS', 'Target destination already exists')
-  }
+function packageFingerprint(manifest) {
+  return sha256Text(JSON.stringify([manifest.packageSha256, manifest.directories]))
+}
+
+function createWorkspace(parent) {
+  assertDirectory(parent.dir, parent.id)
+  const name = `.orca-skill-txn-${crypto.randomBytes(16).toString('hex')}`
+  const workspace = path.join(parent.dir, name)
+  fs.mkdirSync(workspace, { mode: 0o700 })
+  const id = regularDirectory(workspace).id
   try {
-    fs.renameSync(stagingDir, destDir)
+    fs.writeFileSync(path.join(workspace, 'claim'), '', { flag: 'wx', mode: 0o600 })
+    return { name, id, parentId: parent.id }
   } catch (err) {
-    if (err?.code === 'EEXIST' || err?.code === 'ENOTEMPTY' || err?.code === 'EPERM' || lstatSafe(destDir).exists) {
-      throw createStoreError('DESTINATION_EXISTS', 'Target destination already exists')
-    }
-    throw createStoreError('IO_ERROR', 'Failed to publish skill directory')
+    removeWorkspace(parent, { name, id, parentId: parent.id })
+    throw err
   }
 }
 
-function stageCopyVerifiedPackage(srcRealDir, destParentDir, stagingTag) {
-  const srcManifest = computePackageManifestAndHash(srcRealDir)
-  fs.mkdirSync(destParentDir, { recursive: true })
-  const stagingDir = path.join(
-    destParentDir,
-    `.staging-${stagingTag}-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`
-  )
+function workspacePath(parent, workspace, { allowMissing = false } = {}) {
+  if (!TRANSACTION_DIR_RE.test(workspace?.name) || !DISK_ID_RE.test(workspace.id)) {
+    throw createStoreError('MANIFEST_CORRUPT', 'Invalid transaction workspace record')
+  }
+  assertDirectory(parent.dir, workspace.parentId)
+  const target = path.join(parent.dir, workspace.name)
+  if (allowMissing && !diskEntry(target)) return null
+  return assertDirectory(target, workspace.id).dir
+}
+
+function removeWorkspace(parent, workspace) {
+  if (!workspace) return
+  const dir = workspacePath(parent, workspace, { allowMissing: true })
+  if (dir) fs.rmSync(dir, { recursive: true })
+}
+
+function stagePackage(source, parent, workspace, expectedFingerprint) {
+  const staged = path.join(workspacePath(parent, workspace), 'new')
+  if (packageFingerprint(computePackageManifestAndHash(source)) !== expectedFingerprint) {
+    throw createStoreError('SOURCE_CHANGED', 'Skill source changed after it was checked')
+  }
+  copyDirectoryNoSymlinks(source, staged)
+  if (packageFingerprint(computePackageManifestAndHash(staged)) !== expectedFingerprint) {
+    throw createStoreError('COPY_VERIFY_FAILED', 'Staged package did not match the verified source')
+  }
+}
+
+function verifyRecordedPackage(target, id, fingerprint) {
+  const entry = diskEntry(target)
+  if (entry?.id !== id || !entry?.stat.isDirectory() ||
+      packageFingerprint(computePackageManifestAndHash(target)) !== fingerprint) {
+    throw createStoreError('RECOVERY_CONFLICT', 'Skill package identity or content changed')
+  }
+}
+
+function hasDirectoryClaim(target, workspaceDir, name) {
+  if (!diskEntry(target)?.stat.isDirectory()) return false
+  const marker = diskEntry(path.join(target, name))
+  return Boolean(marker?.stat.isFile() && marker.id === diskEntry(path.join(workspaceDir, 'claim'))?.id)
+}
+
+function claimDirectory(target, workspaceDir, name) {
+  if (hasDirectoryClaim(target, workspaceDir, name)) return regularDirectory(target)
   try {
-    copyDirectoryNoSymlinks(srcRealDir, stagingDir)
-    const stagedManifest = computePackageManifestAndHash(stagingDir)
-    if (stagedManifest.packageSha256 !== srcManifest.packageSha256) {
-      throw createStoreError('COPY_VERIFY_FAILED', 'Whole-package SHA-256 verification failed after copy')
-    }
-    return { stagingDir, manifest: srcManifest }
+    fs.mkdirSync(target)
   } catch (err) {
-    try {
-      if (lstatSafe(stagingDir).exists) fs.rmSync(stagingDir, { recursive: true, force: true })
-    } catch {
-      // Ignore staging cleanup
-    }
+    if (err?.code === 'EEXIST') throw createStoreError('DESTINATION_EXISTS', 'Skill destination is occupied')
     throw err
   }
+  const reserved = regularDirectory(target)
+  try {
+    assertDirectory(target, reserved.id)
+    fs.linkSync(path.join(workspaceDir, 'claim'), path.join(target, name))
+  } catch (err) {
+    // Avoid stranding an empty reservation when publication of its marker fails.
+    if (regularDirectory(target)?.id === reserved.id && fs.readdirSync(target).length === 0) fs.rmdirSync(target)
+    throw err
+  }
+  return reserved
+}
+
+function removeDirectoryClaim(target, workspaceDir, name) {
+  if (hasDirectoryClaim(target, workspaceDir, name)) fs.unlinkSync(path.join(target, name))
+}
+
+// Exclusive mkdir and hard links work on the filesystems used by Windows, Linux
+// and macOS. The entry point becomes visible last. An unrecorded reservation is
+// treated as occupied, even when its contents match the requested package.
+function publishStagedPackage(parent, workspaceParent, operation, dest, save) {
+  assertDirectory(parent.dir, parent.id)
+  const workspace = workspacePath(workspaceParent, operation.workspace)
+  const staging = path.join(workspace, 'new')
+  const manifest = computePackageManifestAndHash(staging)
+  if (packageFingerprint(manifest) !== operation.fingerprint) {
+    throw createStoreError('RECOVERY_CONFLICT', 'Staged package contents changed')
+  }
+  if (!operation.targetId) {
+    operation.targetId = claimDirectory(dest, workspace, operation.workspace.name).id
+    save()
+  }
+  assertDirectory(dest, operation.targetId)
+  removeDirectoryClaim(dest, workspace, operation.workspace.name)
+
+  const dirs = new Set(manifest.directories)
+  const files = new Set(manifest.files.map((file) => file.relPath))
+  function checkPartial(dir, prefix = '') {
+    for (const name of fs.readdirSync(dir)) {
+      const rel = `${prefix}${name}`
+      const target = path.join(dir, name)
+      const current = diskEntry(target)
+      if (dirs.has(rel) && current?.stat.isDirectory()) {
+        checkPartial(target, `${rel}/`)
+      } else if (!files.has(rel) || !current?.stat.isFile() || current.id !== diskEntry(path.join(staging, rel))?.id) {
+        throw createStoreError('RECOVERY_CONFLICT', 'Skill publication contains an unrelated entry')
+      }
+    }
+  }
+  checkPartial(dest)
+  const publishedDirs = new Map([[dest, operation.targetId]])
+  for (const rel of dirs) {
+    const target = path.join(dest, rel)
+    assertDirectory(path.dirname(target), publishedDirs.get(path.dirname(target)))
+    if (!diskEntry(target)) fs.mkdirSync(target)
+    const subdir = regularDirectory(target)
+    if (!subdir) throw createStoreError('RECOVERY_CONFLICT', 'Skill subdirectory changed')
+    publishedDirs.set(target, subdir.id)
+  }
+  for (const rel of [...manifest.files.map((file) => file.relPath).filter((name) => name !== 'SKILL.md'), 'SKILL.md']) {
+    assertDirectory(dest, operation.targetId)
+    const source = path.join(staging, rel)
+    const target = path.join(dest, rel)
+    assertDirectory(path.dirname(target), publishedDirs.get(path.dirname(target)))
+    const current = diskEntry(target)
+    if (!current) fs.linkSync(source, target)
+    else if (!current.stat.isFile() || current.id !== diskEntry(source)?.id) {
+      throw createStoreError('RECOVERY_CONFLICT', 'Skill file destination is occupied')
+    }
+  }
+  verifyRecordedPackage(dest, operation.targetId, operation.fingerprint)
+}
+
+function movePackageToBackup(target, parent, workspaceParent, workspace, previous) {
+  assertDirectory(parent.dir, parent.id)
+  const backup = path.join(workspacePath(workspaceParent, workspace), 'old')
+  if (!diskEntry(backup)) {
+    verifyRecordedPackage(target, previous.id, previous.fingerprint)
+    // The backup name is inside this transaction's exclusively created workspace.
+    fs.renameSync(target, backup)
+  }
+  verifyRecordedPackage(backup, previous.id, previous.fingerprint)
 }
 
 function hasNonEmptyRegularSubdir(skillRealDir, subName) {
@@ -799,32 +992,42 @@ function listRelativeReferenceFiles(skillRealDir) {
  * Throws structured error on symlink escape, corrupt package, or missing SKILL.md.
  */
 function inspectSkillPackageStrict(skillId, rootDir, source, orcaDigestIds, { includePackageHash = false } = {}) {
-  const rootReal = realpathOrNullOnEnoent(rootDir)
-  if (!rootReal) return null
+  const root = regularDirectory(rootDir)
+  if (!root) return null
 
-  const skillDir = path.join(rootDir, skillId)
-  const dirProbe = lstatSafe(skillDir)
-  if (!dirProbe.exists) return null
+  const skillDir = path.join(root.dir, skillId)
+  const dirProbe = diskEntry(skillDir)
+  if (!dirProbe) return null
 
-  if (dirProbe.lstat.isSymbolicLink() || !dirProbe.lstat.isDirectory()) {
+  if (dirProbe.stat.isSymbolicLink()) {
+    throw createStoreError('SYMLINK_NOT_ALLOWED', `Skill "${skillId}" in ${source} must not be a symlink`)
+  }
+  if (!dirProbe.stat.isDirectory()) {
     throw createStoreError('PATH_ESCAPE', `Skill "${skillId}" in ${source} must be a regular directory`)
   }
   const realDir = fs.realpathSync(skillDir)
-  if (!isPathInside(rootReal, realDir)) {
+  if (normalizeForCompare(realDir) !== normalizeForCompare(skillDir)) {
     throw createStoreError('PATH_ESCAPE', `Skill "${skillId}" in ${source} escapes root boundary`)
   }
 
   const skillMdPath = path.join(realDir, 'SKILL.md')
-  const mdProbe = lstatSafe(skillMdPath)
-  if (!mdProbe.exists || mdProbe.lstat.isSymbolicLink() || !mdProbe.lstat.isFile()) {
-    throw createStoreError('INVALID_SKILL_PACKAGE', `Skill "${skillId}" in ${source} is missing a regular SKILL.md`)
+  const mdProbe = diskEntry(skillMdPath)
+  if (!mdProbe) {
+    throw createStoreError('INVALID_SKILL_PACKAGE', `Skill "${skillId}" in ${source} is missing SKILL.md`)
+  }
+  if (mdProbe.stat.isSymbolicLink()) {
+    throw createStoreError('SYMLINK_NOT_ALLOWED', `SKILL.md in "${skillId}" must not be a symlink`)
+  }
+  if (!mdProbe.stat.isFile()) {
+    throw createStoreError('INVALID_SKILL_PACKAGE', `SKILL.md in "${skillId}" must be a regular file`)
   }
   const skillMdReal = fs.realpathSync(skillMdPath)
   if (!isPathInside(realDir, skillMdReal)) {
     throw createStoreError('PATH_ESCAPE', `SKILL.md in "${skillId}" escapes skill directory`)
   }
 
-  const content = fs.readFileSync(skillMdReal, 'utf8')
+  const skillBytes = readRegularFile(skillMdReal, mdProbe.id)
+  const content = skillBytes.toString('utf8')
   const frontmatter = parseSkillFrontmatter(content)
   const sections = parseMarkdownSections(content)
   const name = frontmatter.name || skillId
@@ -834,9 +1037,10 @@ function inspectSkillPackageStrict(skillId, rootDir, source, orcaDigestIds, { in
   const hasReferences = hasNonEmptyRegularSubdir(realDir, 'references')
   const hasScripts = hasNonEmptyRegularSubdir(realDir, 'scripts')
 
-  let packageSha256 = null
-  if (includePackageHash) {
-    packageSha256 = computePackageManifestAndHash(realDir).packageSha256
+  const pkg = includePackageHash ? computePackageManifestAndHash(realDir) : null
+  const sha256 = sha256Buffer(skillBytes)
+  if (pkg && pkg.skillMdSha256 !== sha256) {
+    throw createStoreError('SOURCE_CHANGED', 'Skill metadata changed during inspection')
   }
 
   return {
@@ -847,9 +1051,12 @@ function inspectSkillPackageStrict(skillId, rootDir, source, orcaDigestIds, { in
     category,
     path: skillDir,
     realPath: realDir,
-    skillMdRealPath: skillMdReal,
-    sha256: sha256Text(content),
-    packageSha256,
+    content,
+    sha256,
+    packageSha256: pkg?.packageSha256 ?? null,
+    fingerprint: pkg && packageFingerprint(pkg),
+    directoryId: dirProbe.id,
+    rootId: root.id,
     charCount: content.length,
     sectionCount: sections.length,
     hasReferences,
@@ -857,22 +1064,22 @@ function inspectSkillPackageStrict(skillId, rootDir, source, orcaDigestIds, { in
     estimatedMetadataTokens,
     upstreamVersion: frontmatter.upstreamVersion,
     upstreamCommit: frontmatter.upstreamCommit,
-    updatedAt: Math.floor(mdProbe.lstat.mtimeMs)
+    updatedAt: Number(mdProbe.stat.mtimeMs)
   }
 }
 
 function scanDirectorySkills(rootDir, source, orcaDigestIds) {
-  const rootReal = realpathOrNullOnEnoent(rootDir)
-  if (!rootReal) return []
+  const root = regularDirectory(rootDir)
+  if (!root) return []
 
-  const entries = fs.readdirSync(rootDir)
+  const entries = fs.readdirSync(root.dir)
   entries.sort()
   const records = []
   for (const entryName of entries) {
     if (entryName.startsWith('.')) continue
     if (!SKILL_ID_RE.test(entryName)) continue
     try {
-      const rec = inspectSkillPackageStrict(entryName, rootDir, source, orcaDigestIds)
+      const rec = inspectSkillPackageStrict(entryName, root.dir, source, orcaDigestIds)
       if (rec) records.push(rec)
     } catch {
       // Skip invalid/corrupt individual directories during bulk inventory scan
@@ -881,25 +1088,43 @@ function scanDirectorySkills(rootDir, source, orcaDigestIds) {
   return records
 }
 
-function findMatchingAliasRecords(skillId, globalSkillReal, aliasDirs) {
+function aliasLinkType(linkPath) {
+  if (process.platform !== 'win32') return 'dir'
+  const script = "(Get-Item -Force -LiteralPath $env:BOTS_CONTEXT_HUB_ALIAS_PROBE -ErrorAction Stop).LinkType"
+  const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+    env: { ...process.env, BOTS_CONTEXT_HUB_ALIAS_PROBE: linkPath },
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+    timeout: 5000
+  }).trim()
+  if (output === 'Junction') return 'junction'
+  if (output === 'SymbolicLink') return 'dir'
+  throw createStoreError('RECOVERY_CONFLICT', 'Unable to confirm the alias link type')
+}
+
+function findMatchingAliasRecords(skillId, globalSkillReal, aliasDirs, { includeIdentity = false } = {}) {
   const matches = []
+  const seenRoots = new Set()
   for (let i = 0; i < aliasDirs.length; i += 1) {
     const aliasDir = aliasDirs[i]
-    const aliasRootReal = realpathOrNullOnEnoent(aliasDir)
-    if (!aliasRootReal) continue
-    const candidate = path.join(aliasDir, skillId)
-    const probe = lstatSafe(candidate)
-    if (!probe.exists || !probe.lstat.isSymbolicLink()) continue
+    const root = regularDirectory(aliasDir)
+    if (!root || seenRoots.has(root.id)) continue
+    seenRoots.add(root.id)
+    const candidate = path.join(root.dir, skillId)
+    const probe = diskEntry(candidate)
+    if (!probe?.stat.isSymbolicLink()) continue
     const targetReal = realpathOrNullOnEnoent(candidate)
     if (!targetReal) continue
     if (normalizeForCompare(targetReal) === normalizeForCompare(globalSkillReal)) {
       matches.push({
         aliasRoot: aliasDir,
-        aliasIndex: i,
+        rootId: root.id,
         entryName: skillId,
-        linkType: process.platform === 'win32' ? 'junction' : 'dir',
+        linkType: includeIdentity ? aliasLinkType(candidate) : null,
         originalTarget: globalSkillReal,
-        linkPath: candidate,
+        rawTarget: includeIdentity ? fs.readlinkSync(candidate) : null,
+        linkId: probe.id,
         displayLabel: formatAliasEntryLabel(aliasDir, i, skillId)
       })
     }
@@ -913,21 +1138,24 @@ function findMatchingAliasRecords(skillId, globalSkillReal, aliasDirs) {
  * Throws MANIFEST_CORRUPT if file exists but is unreadable, symlinked, invalid JSON, or invalid schema.
  */
 export function readVaultManifest(options = {}) {
-  const { vaultManifestPath } = resolveSkillPaths(options)
-  const probe = lstatSafe(vaultManifestPath)
-  if (!probe.exists) {
-    return { version: 2, revision: 0, archived: {} }
+  const { vaultDir } = resolveSkillPaths(options)
+  const root = regularDirectory(vaultDir)
+  if (!root) return { version: 2, revision: 0, archived: Object.create(null) }
+  const vaultManifestPath = path.join(root.dir, VAULT_MANIFEST_FILENAME)
+  const probe = diskEntry(vaultManifestPath)
+  if (!probe) {
+    return { version: 2, revision: 0, archived: Object.create(null) }
   }
-  if (probe.lstat.isSymbolicLink() || !probe.lstat.isFile()) {
+  if (!probe.stat.isFile()) {
     throw createStoreError('MANIFEST_CORRUPT', 'Vault manifest must be a regular file')
   }
   let parsed
   try {
-    parsed = JSON.parse(fs.readFileSync(vaultManifestPath, 'utf8'))
+    parsed = JSON.parse(readRegularFile(vaultManifestPath, probe.id).toString('utf8'))
   } catch {
     throw createStoreError('MANIFEST_CORRUPT', 'Vault manifest JSON is corrupted or unreadable')
   }
-  if (!isPlainObject(parsed) || !isPlainObject(parsed.archived)) {
+  if (!isPlainObject(parsed) || ![1, 2].includes(parsed.version) || !isPlainObject(parsed.archived)) {
     throw createStoreError('MANIFEST_CORRUPT', 'Vault manifest schema is invalid')
   }
   const revision = parsed.revision === undefined ? 0 : parsed.revision
@@ -936,36 +1164,50 @@ export function readVaultManifest(options = {}) {
   }
   const archived = Object.create(null)
   for (const key of Object.keys(parsed.archived)) {
-    if (!SKILL_ID_RE.test(key) || !isPlainObject(parsed.archived[key])) {
+    const entry = parsed.archived[key]
+    if (!SKILL_ID_RE.test(key) || !isPlainObject(entry) || entry.skillId !== key ||
+        !SHA256_RE.test(entry.sha256) || (entry.packageSha256 !== undefined && !SHA256_RE.test(entry.packageSha256)) ||
+        (entry.state !== undefined && !['committed', 'pending_cleanup', 'pending_alias_restore'].includes(entry.state)) ||
+        (entry.originalGlobalRootId !== undefined && !DISK_ID_RE.test(entry.originalGlobalRootId)) ||
+        (entry.originalGlobalRoot !== undefined && (typeof entry.originalGlobalRoot !== 'string' || !path.isAbsolute(entry.originalGlobalRoot))) ||
+        (entry.aliasRecords !== undefined && (!Array.isArray(entry.aliasRecords) ||
+          entry.aliasRecords.some((record) => !isPlainObject(record) || record.entryName !== key ||
+            typeof record.aliasRoot !== 'string' || !path.isAbsolute(record.aliasRoot) ||
+            typeof record.originalTarget !== 'string' || !path.isAbsolute(record.originalTarget) ||
+            !['dir', 'junction', 'file'].includes(record.linkType) ||
+            (record.rawTarget != null && (typeof record.rawTarget !== 'string' || record.rawTarget.includes('\0'))) ||
+            (record.rootId != null && !DISK_ID_RE.test(record.rootId)) ||
+            (record.linkId != null && !DISK_ID_RE.test(record.linkId)))))) {
       throw createStoreError('MANIFEST_CORRUPT', 'Vault manifest contains invalid skill entry')
     }
-    archived[key] = parsed.archived[key]
+    archived[key] = entry
   }
   return { version: 2, revision, archived }
 }
 
 export function loadRoleProfiles(options = {}) {
-  const { profilesPath } = resolveSkillPaths(options)
-  const merged = {}
+  const { vaultDir } = resolveSkillPaths(options)
+  const merged = Object.create(null)
   for (const [k, v] of Object.entries(DEFAULT_ROLE_PROFILES)) {
     merged[k] = v.slice()
   }
-  const probe = lstatSafe(profilesPath)
-  if (!probe.exists || probe.lstat.isSymbolicLink() || !probe.lstat.isFile()) {
-    return merged
-  }
+  const root = regularDirectory(vaultDir)
+  if (!root) return merged
+  const profilesPath = path.join(root.dir, PROFILES_FILENAME)
+  const probe = diskEntry(profilesPath)
+  if (!probe?.stat.isFile()) return merged
   try {
-    const parsed = JSON.parse(fs.readFileSync(profilesPath, 'utf8'))
+    const parsed = JSON.parse(readRegularFile(profilesPath, probe.id).toString('utf8'))
     if (isPlainObject(parsed)) {
       for (const [profileName, list] of Object.entries(parsed)) {
-        if (typeof profileName !== 'string' || !profileName.trim() || !Array.isArray(list)) continue
+        if (!PROFILE_NAME_RE.test(profileName) || profileName !== profileName.trim() || !Array.isArray(list)) continue
         const validIds = []
         for (const id of list) {
           if (typeof id === 'string' && SKILL_ID_RE.test(id)) {
             validIds.push(id)
           }
         }
-        merged[profileName.trim()] = Array.from(new Set(validIds))
+        merged[profileName] = Array.from(new Set(validIds))
       }
     }
   } catch {
@@ -979,25 +1221,16 @@ export function loadRoleProfiles(options = {}) {
  */
 export function resolveVerifiedBotSkillsDir(botRealDir, { createIfMissing = false } = {}) {
   const botSkillsDir = path.join(botRealDir, 'skills')
-  const probe = lstatSafe(botSkillsDir)
-  if (!probe.exists) {
-    if (!createIfMissing) {
-      return { exists: false, dir: botSkillsDir }
-    }
+  let root = regularDirectory(botSkillsDir)
+  if (!root && createIfMissing) {
     fs.mkdirSync(botSkillsDir)
-    const createdProbe = lstatSafe(botSkillsDir)
-    if (!createdProbe.exists || createdProbe.lstat.isSymbolicLink() || !createdProbe.lstat.isDirectory()) {
-      throw createStoreError('INVALID_BOT_SKILLS_DIR', 'Bot skills directory could not be verified as a regular directory')
-    }
-  } else if (probe.lstat.isSymbolicLink() || !probe.lstat.isDirectory()) {
-    throw createStoreError('PATH_ESCAPE', 'Bot skills directory must be a regular directory (not a symlink or junction)')
+    root = regularDirectory(botSkillsDir)
   }
-
-  const skillsReal = fs.realpathSync(botSkillsDir)
-  if (normalizeForCompare(skillsReal) !== normalizeForCompare(path.join(botRealDir, 'skills'))) {
+  if (!root) return { exists: false, dir: botSkillsDir, id: null }
+  if (normalizeForCompare(root.dir) !== normalizeForCompare(botSkillsDir)) {
     throw createStoreError('PATH_ESCAPE', 'Bot skills directory physical path does not match bot root')
   }
-  return { exists: true, dir: skillsReal }
+  return { exists: true, ...root }
 }
 
 /**
@@ -1006,26 +1239,27 @@ export function resolveVerifiedBotSkillsDir(botRealDir, { createIfMissing = fals
  * Throws MANIFEST_CORRUPT if file exists but is unreadable, symlinked, or invalid JSON/schema.
  */
 export function readBotManagedManifest(botDir) {
-  const botReal = fs.realpathSync(botDir)
-  const skillsInfo = resolveVerifiedBotSkillsDir(botReal, { createIfMissing: false })
+  const bot = regularDirectory(botDir)
+  if (!bot) throw createStoreError('NOT_FOUND', 'Bot directory not found')
+  const skillsInfo = resolveVerifiedBotSkillsDir(bot.dir)
   if (!skillsInfo.exists) {
     return { version: 2, revision: 0, profile: null, skills: Object.create(null) }
   }
   const manifestPath = path.join(skillsInfo.dir, MANAGED_MANIFEST_FILENAME)
-  const probe = lstatSafe(manifestPath)
-  if (!probe.exists) {
+  const probe = diskEntry(manifestPath)
+  if (!probe) {
     return { version: 2, revision: 0, profile: null, skills: Object.create(null) }
   }
-  if (probe.lstat.isSymbolicLink() || !probe.lstat.isFile()) {
+  if (!probe.stat.isFile()) {
     throw createStoreError('MANIFEST_CORRUPT', 'Bot managed manifest must be a regular file')
   }
   let parsed
   try {
-    parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+    parsed = JSON.parse(readRegularFile(manifestPath, probe.id).toString('utf8'))
   } catch {
     throw createStoreError('MANIFEST_CORRUPT', 'Bot managed manifest JSON is corrupted or unreadable')
   }
-  if (!isPlainObject(parsed) || !isPlainObject(parsed.skills)) {
+  if (!isPlainObject(parsed) || ![1, 2].includes(parsed.version) || !isPlainObject(parsed.skills)) {
     throw createStoreError('MANIFEST_CORRUPT', 'Bot managed manifest schema is invalid')
   }
   const revision = parsed.revision === undefined ? 0 : parsed.revision
@@ -1034,15 +1268,19 @@ export function readBotManagedManifest(botDir) {
   }
   const skills = Object.create(null)
   for (const key of Object.keys(parsed.skills)) {
-    if (!SKILL_ID_RE.test(key) || !isPlainObject(parsed.skills[key])) {
+    const entry = parsed.skills[key]
+    if (!SKILL_ID_RE.test(key) || !isPlainObject(entry) || entry.skillId !== key ||
+        !SHA256_RE.test(entry.sha256) || (entry.packageSha256 !== undefined && !SHA256_RE.test(entry.packageSha256)) ||
+        (entry.directoryId !== undefined && !DISK_ID_RE.test(entry.directoryId)) ||
+        (entry.fingerprint !== undefined && !SHA256_RE.test(entry.fingerprint))) {
       throw createStoreError('MANIFEST_CORRUPT', 'Bot managed manifest contains invalid skill entry')
     }
-    skills[key] = parsed.skills[key]
+    skills[key] = entry
   }
   return {
     version: 2,
     revision,
-    profile: typeof parsed.profile === 'string' ? parsed.profile : null,
+    profile: typeof parsed.profile === 'string' && PROFILE_NAME_RE.test(parsed.profile) ? parsed.profile : null,
     skills
   }
 }
@@ -1054,46 +1292,32 @@ function verifyManagedSkillTarget(botSkillsReal, skillId, managedManifest) {
   validateSkillId(skillId, 'skill_id')
   const isRegistered = hasOwn(managedManifest.skills, skillId)
   const destDir = path.join(botSkillsReal, skillId)
-  const probe = lstatSafe(destDir)
+  const entry = diskEntry(destDir)
+  const observed = entry ? { id: entry.id, changedAt: String(entry.stat.ctimeNs) } : null
 
   if (!isRegistered) {
-    if (probe.exists) {
-      return { ok: false, reason: 'manual_skill_conflict', exists: true }
+    if (entry) {
+      return { ok: false, reason: 'manual_skill_conflict', observed }
     }
-    return { ok: true, exists: false, packageSha256: null }
+    return { ok: true, observed }
   }
 
-  if (!probe.exists) {
-    return { ok: true, exists: false, packageSha256: null }
-  }
-
-  if (probe.lstat.isSymbolicLink() || !probe.lstat.isDirectory()) {
-    return { ok: false, reason: 'MANUAL_MODIFICATION_CONFLICT', exists: true }
-  }
-
-  const destReal = fs.realpathSync(destDir)
-  if (normalizeForCompare(destReal) !== normalizeForCompare(path.join(botSkillsReal, skillId))) {
-    return { ok: false, reason: 'MANUAL_MODIFICATION_CONFLICT', exists: true }
-  }
-
-  const entry = managedManifest.skills[skillId]
-  const expectedPkgHash = typeof entry?.packageSha256 === 'string' ? entry.packageSha256 : null
-  if (!expectedPkgHash) {
-    return { ok: false, reason: 'MANUAL_MODIFICATION_CONFLICT', exists: true }
-  }
-
-  let currentPkg
+  if (!entry) return { ok: true, observed }
+  const conflict = { ok: false, reason: 'MANUAL_MODIFICATION_CONFLICT', observed }
+  const expected = managedManifest.skills[skillId]
+  if (!entry.stat.isDirectory() || (expected.directoryId && expected.directoryId !== entry.id)) return conflict
   try {
-    currentPkg = computePackageManifestAndHash(destReal)
+    assertDirectory(destDir, entry.id)
+    const pkg = computePackageManifestAndHash(destDir)
+    const fingerprint = packageFingerprint(pkg)
+    observed.fingerprint = fingerprint
+    if (pkg.packageSha256 !== expected.packageSha256 || (expected.fingerprint && fingerprint !== expected.fingerprint)) {
+      return conflict
+    }
+    return { ok: true, observed, previous: { id: entry.id, fingerprint }, packageSha256: pkg.packageSha256 }
   } catch {
-    return { ok: false, reason: 'MANUAL_MODIFICATION_CONFLICT', exists: true }
+    return conflict
   }
-
-  if (currentPkg.packageSha256 !== expectedPkgHash) {
-    return { ok: false, reason: 'MANUAL_MODIFICATION_CONFLICT', exists: true }
-  }
-
-  return { ok: true, exists: true, packageSha256: currentPkg.packageSha256 }
 }
 
 function scanBotSkillsState(botRealDir) {
@@ -1107,7 +1331,7 @@ function scanBotSkillsState(botRealDir) {
     const entries = fs.readdirSync(skillsInfo.dir)
     entries.sort()
     for (const entryName of entries) {
-      if (entryName.startsWith('.')) continue
+      if (!SKILL_ID_RE.test(entryName)) continue
       const fullPath = path.join(skillsInfo.dir, entryName)
       const probe = lstatSafe(fullPath)
       if (!probe.exists || probe.lstat.isSymbolicLink() || !probe.lstat.isDirectory()) continue
@@ -1115,11 +1339,11 @@ function scanBotSkillsState(botRealDir) {
         const meta = managedManifest.skills[entryName]
         managedSkills.push({
           skillId: entryName,
-          source: typeof meta?.source === 'string' ? meta.source : 'unknown',
-          sha256: typeof meta?.sha256 === 'string' ? meta.sha256 : null,
-          packageSha256: typeof meta?.packageSha256 === 'string' ? meta.packageSha256 : null,
-          profile: typeof meta?.profile === 'string' ? meta.profile : managedManifest.profile,
-          projectedAt: typeof meta?.projectedAt === 'number' ? meta.projectedAt : 0
+          source: ['vault', 'global'].includes(meta.source) ? meta.source : 'unknown',
+          sha256: meta.sha256,
+          packageSha256: meta.packageSha256 ?? null,
+          profile: typeof meta.profile === 'string' && PROFILE_NAME_RE.test(meta.profile) ? meta.profile : managedManifest.profile,
+          projectedAt: Number.isSafeInteger(meta.projectedAt) && meta.projectedAt >= 0 ? meta.projectedAt : 0
         })
       } else {
         manualSkills.push(entryName)
@@ -1133,6 +1357,7 @@ function scanBotSkillsState(botRealDir) {
   return {
     revision: managedManifest.revision,
     profile: managedManifest.profile,
+    pendingAction: readBotTransaction(botRealDir)?.action ?? null,
     managedSkills,
     manualSkills
   }
@@ -1176,8 +1401,8 @@ export function scanSkillInventory(options = {}) {
     const manifestEntry = hasOwn(vaultManifest.archived, rec.skillId) ? vaultManifest.archived[rec.skillId] : null
     const rawLinks = Array.isArray(manifestEntry?.aliasRecords) ? manifestEntry.aliasRecords : []
     const labels = rawLinks.map((r, idx) =>
-      typeof r?.aliasRoot === 'string' && typeof r?.entryName === 'string'
-        ? formatAliasEntryLabel(r.aliasRoot, idx, r.entryName)
+      typeof r?.aliasRoot === 'string'
+        ? formatAliasEntryLabel(r.aliasRoot, idx, rec.skillId)
         : `alias[${idx}]/${rec.skillId}`
     )
     return {
@@ -1221,17 +1446,17 @@ export function scanSkillInventory(options = {}) {
   }
 
   const bots = []
-  const botsRootReal = realpathOrNullOnEnoent(paths.botsDir)
-  if (botsRootReal) {
-    const entries = fs.readdirSync(paths.botsDir)
+  const botsRoot = regularDirectory(paths.botsDir)
+  if (botsRoot) {
+    const entries = fs.readdirSync(botsRoot.dir)
     entries.sort()
     for (const entryName of entries) {
       if (entryName.startsWith('.')) continue
-      const botRoot = path.join(paths.botsDir, entryName)
+      const botRoot = path.join(botsRoot.dir, entryName)
       const dirProbe = lstatSafe(botRoot)
       if (!dirProbe.exists || dirProbe.lstat.isSymbolicLink() || !dirProbe.lstat.isDirectory()) continue
       const botReal = fs.realpathSync(botRoot)
-      if (!isPathInside(botsRootReal, botReal)) continue
+      if (normalizeForCompare(botReal) !== normalizeForCompare(botRoot)) continue
 
       const botJsonPath = path.join(botReal, 'bot.json')
       const bjProbe = lstatSafe(botJsonPath)
@@ -1257,6 +1482,7 @@ export function scanSkillInventory(options = {}) {
         botName,
         botId,
         profile: state.profile,
+        pendingAction: state.pendingAction,
         manifestRevision: state.revision,
         managedSkills: state.managedSkills,
         manualSkills: state.manualSkills
@@ -1281,6 +1507,9 @@ export function scanSkillInventory(options = {}) {
       botsLabel: '~/.orca/bots'
     },
     vaultManifestRevision: vaultManifest.revision,
+    pendingVaultOperations: Object.entries(vaultManifest.archived)
+      .filter(([, entry]) => entry.operation)
+      .map(([skillId, entry]) => ({ skillId, action: validateVaultOperation(entry.operation).action })),
     tokenEstimateNote: '元数据库存估算口径：Math.round(nonCjk / 4 + cjk)（基于 name + description）',
     healthyLimit: GLOBAL_SKILLS_HEALTHY_LIMIT,
     warnLimit: GLOBAL_SKILLS_WARN_LIMIT,
@@ -1299,22 +1528,6 @@ export function scanSkillInventory(options = {}) {
   }
 }
 
-function removeSymlinkOrJunction(linkPath) {
-  const probe = lstatSafe(linkPath)
-  if (!probe.exists || !probe.lstat.isSymbolicLink()) {
-    throw createStoreError('CONFLICT', 'Refusing to unlink non-symlink alias entry')
-  }
-  try {
-    fs.unlinkSync(linkPath)
-  } catch (err) {
-    if (process.platform === 'win32') {
-      fs.rmdirSync(linkPath)
-    } else {
-      throw err
-    }
-  }
-}
-
 function assertExpectedPreconditions(currentRevision, expectedRevision, actualHashes, expectedPackageHashes) {
   if (expectedRevision !== undefined && currentRevision !== expectedRevision) {
     throw createStoreError('PREVIEW_STALE', 'Manifest changed since preview; please preview again')
@@ -1328,959 +1541,822 @@ function assertExpectedPreconditions(currentRevision, expectedRevision, actualHa
   }
 }
 
-export function previewArchiveSkills(skillIds, options = {}) {
-  if (!Array.isArray(skillIds) || skillIds.length === 0) {
-    throw createStoreError('INVALID_PARAMS', 'Field "skillIds" must be a non-empty array of skill IDs')
+function skillDisplayPath(source, skillId) {
+  return (source === 'vault' ? '~/.orca/skill-vault/skills/' : '~/.agents/skills/') + skillId
+}
+
+function validateRecordedAlias(skillId, rec, paths, globalRoot, targetId = null) {
+  const fallbackLabel = `alias/${skillId}`
+  if (!isPlainObject(rec) || rec.entryName !== skillId ||
+      typeof rec.aliasRoot !== 'string' || typeof rec.originalTarget !== 'string' ||
+      !['dir', 'junction'].includes(rec.linkType)) {
+    return { reason: 'alias_record_invalid', displayLabel: fallbackLabel }
   }
-  const uniqueIds = Array.from(new Set(skillIds.map((id) => validateSkillId(id, 'skillIds[]'))))
+  const index = paths.aliasDirs.findIndex((dir) => normalizeForCompare(dir) === normalizeForCompare(rec.aliasRoot))
+  if (index < 0) return { reason: 'alias_root_not_configured', displayLabel: fallbackLabel }
+  const displayLabel = formatAliasEntryLabel(paths.aliasDirs[index], index, skillId)
+  const root = regularDirectory(paths.aliasDirs[index])
+  if (!root || (rec.rootId && root.id !== rec.rootId)) {
+    return { reason: 'alias_root_changed', displayLabel, rootId: root?.id }
+  }
+  const linkPath = path.join(root.dir, skillId)
+  const target = path.join(globalRoot.dir, skillId)
+  const rawTarget = rec.rawTarget ?? target
+  const resolvedRaw = path.resolve(root.dir, rawTarget)
+  const rawParent = realpathOrNullOnEnoent(path.dirname(resolvedRaw)) ?? path.dirname(resolvedRaw)
+  if (normalizeForCompare(rec.originalTarget) !== normalizeForCompare(target) ||
+      normalizeForCompare(path.join(rawParent, path.basename(resolvedRaw))) !== normalizeForCompare(target)) {
+    return { reason: 'alias_global_root_mismatch', displayLabel, rootId: root.id }
+  }
+  const occupant = diskEntry(linkPath)
+  const staysCorrect = occupant?.stat.isSymbolicLink() && targetId &&
+    fs.readlinkSync(linkPath) === rawTarget && aliasLinkType(linkPath) === rec.linkType &&
+    realpathOrNullOnEnoent(linkPath) === target && diskEntry(target)?.id === targetId
+  return {
+    reason: occupant && !staysCorrect ? 'alias_target_exists' : null,
+    displayLabel, linkPath, rawTarget, rootId: root.id, occupantId: occupant?.id ?? null,
+    alreadyRestored: Boolean(staysCorrect)
+  }
+}
+
+function restoreAliasRecords(entry) {
+  // v1 knew the paths but never recorded link identity or type.
+  if (Array.isArray(entry.aliasLinks) && entry.aliasLinks.length && !Array.isArray(entry.aliasRecords)) {
+    throw createStoreError('LEGACY_MANIFEST', 'Legacy alias records require manual verification')
+  }
+  return entry.aliasRecords ?? entry.pendingAliasLinks ?? []
+}
+
+function describePackage(rec) {
+  return { id: rec.directoryId, fingerprint: rec.fingerprint }
+}
+
+function validateVaultOperation(operation) {
+  if (!isPlainObject(operation) || !['archive', 'restore'].includes(operation.action) ||
+      !['working', 'finalizing'].includes(operation.phase) ||
+      !SHA256_RE.test(operation.fingerprint) ||
+      (operation.targetId !== null && !DISK_ID_RE.test(operation.targetId)) ||
+      !DISK_ID_RE.test(operation.previous?.id) || !SHA256_RE.test(operation.previous?.fingerprint) ||
+      !DISK_ID_RE.test(operation.globalId) || !DISK_ID_RE.test(operation.vaultSkillsId)) {
+    throw createStoreError('MANIFEST_CORRUPT', 'Vault transaction record is invalid')
+  }
+  return operation
+}
+
+function buildVaultPreview(action, selection, options) {
+  const isArchive = action === 'archive'
   const paths = resolveSkillPaths(options)
   const manifest = readVaultManifest(options)
+  let ids
+  if (action === 'restore' && selection === 'all') ids = Object.keys(manifest.archived).sort()
+  else if (Array.isArray(selection) && selection.length) {
+    ids = [...new Set(selection.map((id) => validateSkillId(id, 'skillIds[]')))]
+  } else {
+    throw createStoreError('INVALID_PARAMS', 'A non-empty skill selection is required')
+  }
+
+  const globalRoot = regularDirectory(paths.globalSkillsDir)
+  const vaultRoot = regularDirectory(paths.vaultDir)
+  const vaultSkills = regularDirectory(paths.vaultSkillsDir)
   const orcaDigestIds = readOrcaDigestSkillIds(paths.globalSkillsDir)
+  const source = isArchive ? 'global' : 'vault'
+  const target = isArchive ? 'vault' : 'global'
+  const sourceRoot = isArchive ? globalRoot : vaultSkills
+  const targetRoot = isArchive ? vaultSkills : globalRoot
+  const targetDir = isArchive ? paths.vaultSkillsDir : paths.globalSkillsDir
+  const globalPath = globalRoot?.dir ?? paths.globalSkillsDir
+  const vaultPath = vaultRoot?.dir ?? paths.vaultDir
+  if (isPathInside(globalPath, vaultPath) || isPathInside(vaultPath, globalPath)) {
+    throw createStoreError('PATH_ESCAPE', 'Global skills and Vault must have separate roots')
+  }
 
-  const toArchive = []
-  const aliasLinksToRemove = []
   const conflicts = []
-  const packageHashes = {}
-  let estimatedSavedTokens = 0
-
-  for (const skillId of uniqueIds) {
-    const destDir = path.join(paths.vaultSkillsDir, skillId)
-    const destProbe = lstatSafe(destDir)
-    if (destProbe.exists) {
-      conflicts.push({ skillId, reason: 'already_in_vault', displayPath: `~/.orca/skill-vault/skills/${skillId}` })
+  const packageHashes = Object.create(null)
+  const planHashes = Object.create(null)
+  const plans = []
+  const aliases = []
+  for (const skillId of ids) {
+    const entry = manifest.archived[skillId]
+    const operation = entry?.operation ? validateVaultOperation(entry.operation) : null
+    const dest = path.join(targetRoot?.dir ?? targetDir, skillId)
+    const occupant = diskEntry(dest)
+    const sourceDisplay = skillDisplayPath(source, skillId)
+    const destDisplay = skillDisplayPath(target, skillId)
+    const fail = (reason, displayPath = sourceDisplay) => conflicts.push({ skillId, reason, displayPath })
+    if (operation && operation.action !== action) {
+      fail('RECOVERY_PENDING')
+      continue
+    }
+    if (isArchive && !operation && (entry || occupant)) {
+      fail('already_in_vault', destDisplay)
+      continue
+    }
+    if (!isArchive && !entry) {
+      fail('not_registered_in_manifest')
+      continue
+    }
+    if (!isArchive && !operation && entry.state === 'pending_cleanup') {
+      fail('LEGACY_MANIFEST')
+      continue
+    }
+    if (operation && (operation.globalId !== globalRoot?.id || operation.vaultSkillsId !== vaultSkills?.id ||
+        (operation.targetId && occupant?.id !== operation.targetId))) {
+      fail('RECOVERY_CONFLICT', destDisplay)
+      continue
+    }
+    const claimed = occupant && operation && !operation.targetId && occupant.stat.isDirectory() &&
+      hasDirectoryClaim(dest, workspacePath(targetRoot, operation.workspace), operation.workspace.name)
+    if (occupant && !claimed && (!operation?.targetId || occupant.id !== operation.targetId)) {
+      fail(isArchive ? 'already_in_vault' : 'already_exists_in_global', destDisplay)
       continue
     }
 
-    let rec
+    let rec = null
+    let recordedAliases
     try {
-      rec = inspectSkillPackageStrict(skillId, paths.globalSkillsDir, 'global', orcaDigestIds, {
-        includePackageHash: true
-      })
-    } catch (err) {
-      conflicts.push({
-        skillId,
-        reason: err?.code === 'PATH_ESCAPE' ? 'escaping_or_symlink_global_skill' : 'invalid_skill_package',
-        displayPath: `~/.agents/skills/${skillId}`
-      })
-      continue
-    }
-
-    if (!rec) {
-      conflicts.push({ skillId, reason: 'not_found_in_global', displayPath: `~/.agents/skills/${skillId}` })
-      continue
-    }
-
-    const aliases = findMatchingAliasRecords(skillId, rec.realPath, paths.aliasDirs)
-    for (const a of aliases) {
-      aliasLinksToRemove.push({ skillId, displayLabel: a.displayLabel })
-    }
-    estimatedSavedTokens += rec.estimatedMetadataTokens
-    packageHashes[skillId] = rec.packageSha256
-    toArchive.push({
-      skillId,
-      name: rec.name,
-      category: rec.category,
-      sha256: rec.sha256,
-      packageSha256: rec.packageSha256,
-      estimatedMetadataTokens: rec.estimatedMetadataTokens,
-      aliasLabels: aliases.map((a) => a.displayLabel)
-    })
-  }
-
-  return {
-    dryRun: true,
-    manifestRevision: manifest.revision,
-    packageHashes,
-    toArchive,
-    aliasLinksToRemove,
-    conflicts,
-    estimatedSavedTokens
-  }
-}
-
-export function archiveSkills(skillIds, options = {}) {
-  const paths = resolveSkillPaths(options)
-  return withExclusiveLock(paths.vaultLockPath, () => {
-    const manifest = readVaultManifest(options)
-    const preview = previewArchiveSkills(skillIds, options)
-    assertExpectedPreconditions(
-      manifest.revision,
-      options.expectedRevision,
-      preview.packageHashes,
-      options.expectedPackageHashes
-    )
-
-    const archived = []
-    const removedAliasLabels = []
-    const items = []
-    const conflicts = preview.conflicts.slice()
-
-    for (const c of preview.conflicts) {
-      items.push({ skillId: c.skillId, status: 'conflict', reason: c.reason })
-    }
-
-    if (preview.toArchive.length > 0) {
-      fs.mkdirSync(paths.vaultSkillsDir, { recursive: true })
-    }
-
-    const orcaDigestIds = readOrcaDigestSkillIds(paths.globalSkillsDir)
-
-    for (const item of preview.toArchive) {
-      let rec
-      try {
-        rec = inspectSkillPackageStrict(item.skillId, paths.globalSkillsDir, 'global', orcaDigestIds, {
+      if (operation) {
+        recordedAliases = entry.aliasRecords ?? []
+      } else {
+        rec = inspectSkillPackageStrict(skillId, sourceRoot?.dir ?? (isArchive ? paths.globalSkillsDir : paths.vaultSkillsDir), source, orcaDigestIds, {
           includePackageHash: true
         })
-      } catch (err) {
-        const reason = err?.code || 'invalid_skill_package'
-        conflicts.push({ skillId: item.skillId, reason, displayPath: `~/.agents/skills/${item.skillId}` })
-        items.push({ skillId: item.skillId, status: 'conflict', reason })
-        continue
-      }
-      if (!rec) {
-        conflicts.push({
-          skillId: item.skillId,
-          reason: 'not_found_in_global',
-          displayPath: `~/.agents/skills/${item.skillId}`
-        })
-        items.push({ skillId: item.skillId, status: 'skipped', reason: 'not_found_in_global' })
-        continue
-      }
-
-      const aliasRecords = findMatchingAliasRecords(item.skillId, rec.realPath, paths.aliasDirs)
-      const destVaultPath = path.join(paths.vaultSkillsDir, item.skillId)
-
-      let staged
-      try {
-        staged = stageCopyVerifiedPackage(rec.realPath, paths.vaultSkillsDir, item.skillId)
-        publishDirNoOverwrite(staged.stagingDir, destVaultPath)
-      } catch (err) {
-        if (staged?.stagingDir && lstatSafe(staged.stagingDir).exists) {
-          fs.rmSync(staged.stagingDir, { recursive: true, force: true })
+        if (!rec) {
+          fail(`not_found_in_${source}`)
+          continue
         }
-        const reason = err?.code === 'DESTINATION_EXISTS' ? 'already_in_vault' : err?.code || 'archive_failed'
-        conflicts.push({ skillId: item.skillId, reason, displayPath: `~/.orca/skill-vault/skills/${item.skillId}` })
-        items.push({ skillId: item.skillId, status: 'conflict', reason })
-        continue
-      }
-
-      const archivedAt = Date.now()
-      // Phase 1: write pending_cleanup manifest entry atomically BEFORE mutating global/aliases
-      manifest.revision += 1
-      manifest.archived[item.skillId] = {
-        skillId: item.skillId,
-        sha256: staged.manifest.skillMdSha256,
-        packageSha256: staged.manifest.packageSha256,
-        fileCount: staged.manifest.fileCount,
-        originalGlobalRoot: fs.realpathSync(paths.globalSkillsDir),
-        aliasRecords: aliasRecords.map((a) => ({
-          aliasRoot: a.aliasRoot,
-          entryName: a.entryName,
-          linkType: a.linkType,
-          originalTarget: a.originalTarget
-        })),
-        state: 'pending_cleanup',
-        archivedAt
-      }
-      atomicWriteJson(paths.vaultManifestPath, manifest)
-
-      // Phase 2: remove verified alias links and global original dir
-      let cleanupError = null
-      for (const a of aliasRecords) {
-        try {
-          const probe = lstatSafe(a.linkPath)
-          const targetReal = probe.exists && probe.lstat.isSymbolicLink() ? realpathOrNullOnEnoent(a.linkPath) : null
-          if (targetReal && normalizeForCompare(targetReal) === normalizeForCompare(rec.realPath)) {
-            removeSymlinkOrJunction(a.linkPath)
-            removedAliasLabels.push(a.displayLabel)
+        if (isArchive) {
+          recordedAliases = findMatchingAliasRecords(skillId, rec.realPath, paths.aliasDirs, { includeIdentity: true })
+        } else {
+          const expectedGlobal = entry.originalGlobalRoot ?? (entry.originalPath ? path.dirname(entry.originalPath) : null)
+          const currentGlobal = globalRoot?.dir ?? paths.globalSkillsDir
+          if (!expectedGlobal || normalizeForCompare(expectedGlobal) !== normalizeForCompare(currentGlobal) ||
+              (entry.originalGlobalRootId && entry.originalGlobalRootId !== globalRoot?.id)) {
+            fail('global_root_changed', destDisplay)
+            continue
           }
-        } catch {
-          cleanupError = 'alias_cleanup_failed'
+          if (entry.sha256 !== rec.sha256 || (entry.packageSha256 && entry.packageSha256 !== rec.packageSha256)) {
+            fail('RECOVERY_CONFLICT')
+            continue
+          }
+          recordedAliases = restoreAliasRecords(entry)
         }
       }
-
-      try {
-        fs.rmSync(rec.path, { recursive: true, force: false })
-      } catch {
-        cleanupError = 'global_cleanup_failed'
-      }
-
-      // Phase 3: update manifest to committed (or retain pending_cleanup on recoverable error)
-      manifest.revision += 1
-      if (!cleanupError) {
-        manifest.archived[item.skillId].state = 'committed'
-        atomicWriteJson(paths.vaultManifestPath, manifest)
-        archived.push({
-          skillId: item.skillId,
-          sha256: staged.manifest.skillMdSha256,
-          packageSha256: staged.manifest.packageSha256,
-          archivedAt
-        })
-        items.push({ skillId: item.skillId, status: 'committed' })
-      } else {
-        atomicWriteJson(paths.vaultManifestPath, manifest)
-        conflicts.push({
-          skillId: item.skillId,
-          reason: cleanupError,
-          displayPath: `~/.agents/skills/${item.skillId}`
-        })
-        items.push({ skillId: item.skillId, status: 'recoverable_error', reason: cleanupError })
-      }
+      if (!Array.isArray(recordedAliases)) throw createStoreError('MANIFEST_CORRUPT', 'Invalid alias records')
+      const aliasStates = recordedAliases.map((alias, index) => {
+        const checked = validateRecordedAlias(skillId, alias, paths,
+          globalRoot ?? { dir: paths.globalSkillsDir }, isArchive ? null : operation?.targetId)
+        if (isArchive) {
+          // A recorded original is removable only while it has the same identity.
+          const present = checked.occupantId
+          if (checked.reason === 'alias_target_exists' && present === alias.linkId) checked.reason = null
+        }
+        if (checked.reason) fail(checked.reason, checked.displayLabel)
+        else if (!checked.alreadyRestored && (!isArchive || checked.occupantId)) {
+          aliases.push({ skillId, displayLabel: checked.displayLabel })
+        }
+        return { ...checked, index }
+      })
+      packageHashes[skillId] = entry?.packageSha256 ?? rec?.packageSha256
+      planHashes[skillId] = sha256Text(JSON.stringify([
+        skillId, action, globalRoot, paths.globalSkillsDir, vaultRoot, targetDir, vaultSkills, occupant?.id,
+        rec && describePackage(rec), entry, recordedAliases, aliasStates
+      ]))
+      plans.push({ skillId, rec, entry, operation, recordedAliases, aliasStates })
+    } catch (err) {
+      fail(governanceReason(err, 'invalid_skill_package'))
     }
-
-    return {
-      dryRun: false,
-      manifestRevision: manifest.revision,
-      archived,
-      removedAliasLabels,
-      items,
-      conflicts,
-      estimatedSavedTokens: preview.estimatedSavedTokens
-    }
-  })
+  }
+  return { paths, manifest, vaultRoot, vaultSkills, globalRoot, conflicts, packageHashes, planHashes, plans, aliases }
 }
 
-function validateRecordedAliasForRestore(skillId, rec, paths, globalRootForCompare) {
-  if (
-    !isPlainObject(rec) ||
-    typeof rec.aliasRoot !== 'string' ||
-    typeof rec.entryName !== 'string' ||
-    typeof rec.originalTarget !== 'string'
-  ) {
-    return { ok: false, reason: 'alias_record_invalid', displayLabel: `alias/${skillId}` }
-  }
-  if (!SKILL_ID_RE.test(rec.entryName) || rec.entryName !== skillId) {
-    return { ok: false, reason: 'alias_entry_invalid', displayLabel: `alias/${skillId}` }
-  }
-  const linkType = rec.linkType === 'junction' || rec.linkType === 'dir' || rec.linkType === 'file' ? rec.linkType : 'dir'
-
-  // Check aliasRoot belongs to currently configured aliasDirs
-  let matchedAliasIdx = -1
-  let matchedAliasRoot = null
-  for (let i = 0; i < paths.aliasDirs.length; i += 1) {
-    if (normalizeForCompare(paths.aliasDirs[i]) === normalizeForCompare(rec.aliasRoot)) {
-      matchedAliasIdx = i
-      matchedAliasRoot = paths.aliasDirs[i]
-      break
-    }
-  }
-  if (matchedAliasIdx === -1 || !matchedAliasRoot) {
-    return { ok: false, reason: 'alias_root_not_configured', displayLabel: `unconfigured-alias/${skillId}` }
-  }
-
-  const displayLabel = formatAliasEntryLabel(matchedAliasRoot, matchedAliasIdx, rec.entryName)
-
-  // Verify recorded original global root matches current globalSkillsDir
-  if (normalizeForCompare(path.dirname(rec.originalTarget)) !== normalizeForCompare(globalRootForCompare)) {
-    return { ok: false, reason: 'alias_global_root_mismatch', displayLabel }
-  }
-
-  const linkPath = path.join(matchedAliasRoot, rec.entryName)
-  const linkProbe = lstatSafe(linkPath)
-  if (linkProbe.exists) {
-    return { ok: false, reason: 'alias_target_exists', displayLabel }
-  }
-
+function archivePreview(plan) {
+  const { manifest, plans, aliases, conflicts, packageHashes, planHashes } = plan
+  const toArchive = plans.map(({ skillId, rec, entry, aliasStates }) => ({
+    skillId,
+    name: rec?.name ?? skillId,
+    category: rec?.category ?? 'custom',
+    sha256: entry?.sha256 ?? rec.sha256,
+    packageSha256: entry?.packageSha256 ?? rec.packageSha256,
+    estimatedMetadataTokens: rec?.estimatedMetadataTokens ?? 0,
+    aliasLabels: aliasStates.filter((state) => !state.reason && state.occupantId).map((state) => state.displayLabel)
+  }))
   return {
-    ok: true,
-    aliasRoot: matchedAliasRoot,
-    entryName: rec.entryName,
-    linkType,
-    linkPath,
-    displayLabel
+    dryRun: true, manifestRevision: manifest.revision, packageHashes, planHashes,
+    toArchive, aliasLinksToRemove: aliases, conflicts,
+    estimatedSavedTokens: toArchive.reduce((sum, item) => sum + item.estimatedMetadataTokens, 0)
   }
+}
+
+export function previewArchiveSkills(skillIds, options = {}) {
+  return archivePreview(buildVaultPreview('archive', skillIds, options))
 }
 
 export function previewRestoreSkills(skillIdsOrAll, options = {}) {
-  const paths = resolveSkillPaths(options)
-  const manifest = readVaultManifest(options)
-  const orcaDigestIds = readOrcaDigestSkillIds(paths.globalSkillsDir)
-
-  let targetIds
-  if (skillIdsOrAll === 'all') {
-    // 'all' ONLY restores entries explicitly registered in vault-manifest.json
-    targetIds = Object.keys(manifest.archived).sort()
-  } else if (Array.isArray(skillIdsOrAll) && skillIdsOrAll.length > 0) {
-    targetIds = Array.from(new Set(skillIdsOrAll.map((id) => validateSkillId(id, 'skillIds[]'))))
-  } else {
-    throw createStoreError('INVALID_PARAMS', 'Field "skillIds" must be "all" or a non-empty array of skill IDs')
-  }
-
-  const globalRootForCompare = realpathOrNullOnEnoent(paths.globalSkillsDir) ?? paths.globalSkillsDir
-  const toRestore = []
-  const aliasLinksToRestore = []
-  const conflicts = []
-  const packageHashes = {}
-
-  for (const skillId of targetIds) {
-    if (!hasOwn(manifest.archived, skillId)) {
-      conflicts.push({
-        skillId,
-        reason: 'not_registered_in_manifest',
-        displayPath: `~/.orca/skill-vault/skills/${skillId}`
-      })
-      continue
-    }
-
-    const manifestEntry = manifest.archived[skillId]
-    let rec
-    try {
-      rec = inspectSkillPackageStrict(skillId, paths.vaultSkillsDir, 'vault', orcaDigestIds, {
-        includePackageHash: true
-      })
-    } catch (err) {
-      conflicts.push({
-        skillId,
-        reason: err?.code || 'invalid_skill_package',
-        displayPath: `~/.orca/skill-vault/skills/${skillId}`
-      })
-      continue
-    }
-    if (!rec) {
-      conflicts.push({
-        skillId,
-        reason: 'not_found_in_vault',
-        displayPath: `~/.orca/skill-vault/skills/${skillId}`
-      })
-      continue
-    }
-
-    const destGlobalPath = path.join(paths.globalSkillsDir, skillId)
-    const destProbe = lstatSafe(destGlobalPath)
-    const isPendingAliasRetry = manifestEntry.state === 'pending_alias_restore'
-
-    if (destProbe.exists && !isPendingAliasRetry) {
-      conflicts.push({
-        skillId,
-        reason: 'already_exists_in_global',
-        displayPath: `~/.agents/skills/${skillId}`
-      })
-      continue
-    }
-
-    const rawRecords = Array.isArray(manifestEntry.pendingAliasLinks)
-      ? manifestEntry.pendingAliasLinks
-      : Array.isArray(manifestEntry.aliasRecords)
-        ? manifestEntry.aliasRecords
-        : []
-
-    const validAliasLabels = []
-    for (const rawRec of rawRecords) {
-      const checked = validateRecordedAliasForRestore(skillId, rawRec, paths, globalRootForCompare)
-      if (!checked.ok) {
-        conflicts.push({ skillId, reason: checked.reason, displayPath: checked.displayLabel })
-      } else {
-        validAliasLabels.push(checked.displayLabel)
-        aliasLinksToRestore.push({ skillId, displayLabel: checked.displayLabel })
-      }
-    }
-
-    packageHashes[skillId] = rec.packageSha256
-    toRestore.push({
-      skillId,
-      packageSha256: rec.packageSha256,
-      aliasLabels: validAliasLabels
-    })
-  }
-
+  const { manifest, plans, aliases, conflicts, packageHashes, planHashes } = buildVaultPreview('restore', skillIdsOrAll, options)
   return {
-    dryRun: true,
-    manifestRevision: manifest.revision,
-    packageHashes,
-    toRestore,
-    aliasLinksToRestore,
-    conflicts
+    dryRun: true, manifestRevision: manifest.revision, packageHashes, planHashes,
+    toRestore: plans.map(({ skillId, aliasStates }) => ({
+      skillId, packageSha256: packageHashes[skillId],
+      aliasLabels: aliasStates.filter((state) => !state.reason && !state.alreadyRestored).map((state) => state.displayLabel)
+    })),
+    aliasLinksToRestore: aliases, conflicts
   }
 }
 
-export function restoreSkills(skillIdsOrAll, options = {}) {
-  const paths = resolveSkillPaths(options)
-  return withExclusiveLock(paths.vaultLockPath, () => {
-    const manifest = readVaultManifest(options)
-    const preview = previewRestoreSkills(skillIdsOrAll, options)
-    assertExpectedPreconditions(
-      manifest.revision,
-      options.expectedRevision,
-      preview.packageHashes,
-      options.expectedPackageHashes
-    )
-
-    const restored = []
-    const restoredAliasLabels = []
-    const items = []
-    const conflicts = preview.conflicts.slice()
-
-    for (const c of preview.conflicts) {
-      if (!preview.toRestore.some((r) => r.skillId === c.skillId)) {
-        items.push({ skillId: c.skillId, status: 'conflict', reason: c.reason })
-      }
+function startVaultOperation(action, plan, globalRoot, vaultSkills, manifest, save) {
+  const isArchive = action === 'archive'
+  const target = isArchive ? vaultSkills : globalRoot
+  const source = isArchive ? globalRoot : vaultSkills
+  const { skillId, rec, recordedAliases, aliasStates } = plan
+  const previous = describePackage(rec)
+  const workspace = createWorkspace(target)
+  let backupWorkspace
+  let saveAttempted = false
+  try {
+    backupWorkspace = createWorkspace(source)
+    assertDirectory(source.dir, source.id)
+    verifyRecordedPackage(rec.realPath, previous.id, previous.fingerprint)
+    stagePackage(rec.realPath, target, workspace, previous.fingerprint)
+    const operation = {
+      action, phase: 'working', targetId: null, fingerprint: previous.fingerprint, previous,
+      globalId: globalRoot.id, vaultSkillsId: vaultSkills.id, workspace, backupWorkspace
     }
-
-    if (preview.toRestore.length > 0) {
-      fs.mkdirSync(paths.globalSkillsDir, { recursive: true })
+    const entry = {
+      skillId, sha256: rec.sha256, packageSha256: rec.packageSha256,
+      originalGlobalRoot: globalRoot.dir, originalGlobalRootId: globalRoot.id,
+      archivedAt: plan.entry?.archivedAt ?? Date.now(),
+      aliasRecords: recordedAliases.map((alias, index) => {
+        const { displayLabel, ...record } = alias
+        return { ...record, rootId: record.rootId ?? aliasStates[index]?.rootId ?? null }
+      }),
+      state: isArchive ? 'pending_cleanup' : 'pending_alias_restore',
+      operation
     }
-
-    const globalRootReal = realpathOrNullOnEnoent(paths.globalSkillsDir) ?? paths.globalSkillsDir
-    const orcaDigestIds = readOrcaDigestSkillIds(paths.globalSkillsDir)
-
-    for (const item of preview.toRestore) {
-      const manifestEntry = manifest.archived[item.skillId]
-      if (!manifestEntry) {
-        items.push({ skillId: item.skillId, status: 'skipped', reason: 'not_registered_in_manifest' })
-        continue
+    manifest.archived[skillId] = entry
+    saveAttempted = true
+    save()
+    return entry
+  } catch (err) {
+    try {
+      const savedEntry = saveAttempted ? readVaultManifest({ vaultDir: path.dirname(vaultSkills.dir) }).archived[skillId] : null
+      if (savedEntry?.operation?.workspace?.name !== workspace.name) {
+        removeWorkspace(target, workspace)
+        removeWorkspace(source, backupWorkspace)
       }
+    } catch {
+      // Keep the private copies if the durable record cannot be checked.
+    }
+    throw err
+  }
+}
 
-      let rec
-      try {
-        rec = inspectSkillPackageStrict(item.skillId, paths.vaultSkillsDir, 'vault', orcaDigestIds, {
-          includePackageHash: true
-        })
-      } catch (err) {
-        const reason = err?.code || 'invalid_skill_package'
-        conflicts.push({
-          skillId: item.skillId,
-          reason,
-          displayPath: `~/.orca/skill-vault/skills/${item.skillId}`
-        })
-        items.push({ skillId: item.skillId, status: 'conflict', reason })
-        continue
-      }
-      if (!rec) {
-        items.push({ skillId: item.skillId, status: 'skipped', reason: 'not_found_in_vault' })
-        continue
-      }
+function finishVaultOperation(entry, paths, globalRoot, vaultSkills, save, aliasLabels) {
+  const { skillId, operation } = entry
+  const isArchive = operation.action === 'archive'
+  const target = isArchive ? vaultSkills : globalRoot
+  const source = isArchive ? globalRoot : vaultSkills
+  const dest = path.join(target.dir, skillId)
+  assertDirectory(globalRoot.dir, operation.globalId)
+  assertDirectory(vaultSkills.dir, operation.vaultSkillsId)
+  if (operation.phase === 'working') {
+    const backup = path.join(workspacePath(source, operation.backupWorkspace), 'old')
+    const original = diskEntry(backup) ? backup : path.join(source.dir, skillId)
+    verifyRecordedPackage(original, operation.previous.id, operation.previous.fingerprint)
+    publishStagedPackage(target, target, operation, dest, save)
+  } else {
+    verifyRecordedPackage(dest, operation.targetId, operation.fingerprint)
+  }
 
-      const destGlobalPath = path.join(paths.globalSkillsDir, item.skillId)
-      const isPendingAliasRetry = manifestEntry.state === 'pending_alias_restore'
-      let verifiedSkillMdSha = rec.sha256
-      let verifiedPackageSha = rec.packageSha256
-
-      if (!isPendingAliasRetry || !lstatSafe(destGlobalPath).exists) {
-        let staged
-        try {
-          staged = stageCopyVerifiedPackage(rec.realPath, paths.globalSkillsDir, item.skillId)
-          publishDirNoOverwrite(staged.stagingDir, destGlobalPath)
-          verifiedSkillMdSha = staged.manifest.skillMdSha256
-          verifiedPackageSha = staged.manifest.packageSha256
-        } catch (err) {
-          if (staged?.stagingDir && lstatSafe(staged.stagingDir).exists) {
-            fs.rmSync(staged.stagingDir, { recursive: true, force: true })
-          }
-          const reason = err?.code === 'DESTINATION_EXISTS' ? 'already_exists_in_global' : err?.code || 'restore_failed'
-          conflicts.push({ skillId: item.skillId, reason, displayPath: `~/.agents/skills/${item.skillId}` })
-          items.push({ skillId: item.skillId, status: 'conflict', reason })
-          continue
+  let pendingAliases = 0
+  for (const alias of entry.aliasRecords) {
+    try {
+      const checked = validateRecordedAlias(skillId, alias, paths, globalRoot, isArchive ? null : operation.targetId)
+      if (isArchive) {
+        if (checked.reason && checked.reason !== 'alias_target_exists') throw createStoreError('RECOVERY_CONFLICT', 'Alias root changed')
+        if (!checked.occupantId) continue
+        const link = diskEntry(checked.linkPath)
+        if (!link?.stat.isSymbolicLink() || link.id !== alias.linkId ||
+            fs.readlinkSync(checked.linkPath) !== alias.rawTarget ||
+            realpathOrNullOnEnoent(checked.linkPath) !== alias.originalTarget ||
+            diskEntry(alias.originalTarget)?.id !== operation.previous.id) {
+          throw createStoreError('RECOVERY_CONFLICT', 'Original alias changed')
         }
-      }
-
-      const rawRecords = Array.isArray(manifestEntry.pendingAliasLinks)
-        ? manifestEntry.pendingAliasLinks
-        : Array.isArray(manifestEntry.aliasRecords)
-          ? manifestEntry.aliasRecords
-          : []
-
-      const failedAliasRecords = []
-      for (const rawRec of rawRecords) {
-        const checked = validateRecordedAliasForRestore(item.skillId, rawRec, paths, globalRootReal)
-        if (!checked.ok) {
-          failedAliasRecords.push(rawRec)
-          continue
-        }
-        try {
-          fs.mkdirSync(path.dirname(checked.linkPath), { recursive: true })
-          const targetGlobalReal = fs.realpathSync(destGlobalPath)
-          const symType = checked.linkType === 'junction' && process.platform === 'win32' ? 'junction' : 'dir'
-          fs.symlinkSync(targetGlobalReal, checked.linkPath, symType)
-          restoredAliasLabels.push(checked.displayLabel)
-        } catch {
-          failedAliasRecords.push(rawRec)
-          conflicts.push({
-            skillId: item.skillId,
-            reason: 'alias_restore_failed',
-            displayPath: checked.displayLabel
-          })
-        }
-      }
-
-      manifest.revision += 1
-      if (failedAliasRecords.length > 0) {
-        // Recoverable partial state: KEEP vault copy & pending alias metadata so nothing is lost!
-        manifest.archived[item.skillId] = {
-          ...manifestEntry,
-          state: 'pending_alias_restore',
-          pendingAliasLinks: failedAliasRecords
-        }
-        atomicWriteJson(paths.vaultManifestPath, manifest)
-        restored.push({
-          skillId: item.skillId,
-          sha256: verifiedSkillMdSha,
-          packageSha256: verifiedPackageSha,
-          status: 'recoverable_error'
-        })
-        items.push({
-          skillId: item.skillId,
-          status: 'recoverable_error',
-          reason: 'pending_alias_restore'
-        })
+        fs.unlinkSync(checked.linkPath)
       } else {
-        fs.rmSync(rec.path, { recursive: true, force: false })
-        delete manifest.archived[item.skillId]
-        atomicWriteJson(paths.vaultManifestPath, manifest)
-        restored.push({
-          skillId: item.skillId,
-          sha256: verifiedSkillMdSha,
-          packageSha256: verifiedPackageSha,
-          status: 'committed'
-        })
-        items.push({ skillId: item.skillId, status: 'committed' })
+        if (checked.reason) throw createStoreError('RECOVERY_CONFLICT', 'Alias destination changed')
+        if (checked.alreadyRestored) continue
+        fs.symlinkSync(checked.rawTarget, checked.linkPath, alias.linkType)
+      }
+      aliasLabels.push(checked.displayLabel)
+    } catch {
+      pendingAliases += 1
+    }
+  }
+
+  if (pendingAliases) return pendingAliases
+
+  if (operation.phase === 'working') {
+    movePackageToBackup(path.join(source.dir, skillId), source, source, operation.backupWorkspace, operation.previous)
+    operation.phase = 'finalizing'
+    save()
+  }
+  removeWorkspace(target, operation.workspace)
+  removeWorkspace(source, operation.backupWorkspace)
+  return 0
+}
+
+function applyVaultOperation(action, selection, options) {
+  const isArchive = action === 'archive'
+  const paths = resolveSkillPaths(options)
+  const run = () => {
+    const preview = buildVaultPreview(action, selection, options)
+    let { manifest, globalRoot, vaultRoot, vaultSkills } = preview
+    assertExpectedPreconditions(manifest.revision, options.expectedRevision, preview.packageHashes, options.expectedPackageHashes)
+    assertExpectedPreconditions(manifest.revision, undefined, preview.planHashes, options.expectedVaultPlans)
+
+    const items = []
+    const completed = []
+    const partial = []
+    const errors = []
+    const aliasLabels = []
+    const plannedIds = new Set(preview.plans.map(({ skillId }) => skillId))
+    for (const { skillId, reason } of preview.conflicts) {
+      if (!plannedIds.has(skillId)) items.push({ skillId, status: 'conflict', reason })
+    }
+    if (preview.plans.length > 0) {
+      vaultRoot ??= ensureRegularDirectory(paths.vaultDir)
+      globalRoot ??= ensureRegularDirectory(paths.globalSkillsDir)
+      vaultSkills ??= ensureRegularDirectory(path.join(vaultRoot.dir, 'skills'))
+    }
+
+    function save() {
+      assertDirectory(vaultRoot.dir, vaultRoot.id)
+      manifest.revision += 1
+      atomicWriteJson(path.join(vaultRoot.dir, VAULT_MANIFEST_FILENAME), manifest)
+    }
+
+    for (const plan of preview.plans) {
+      const { skillId } = plan
+      let pendingAliasCount = 0
+      try {
+        const entry = plan.operation ? manifest.archived[skillId]
+          : startVaultOperation(action, plan, globalRoot, vaultSkills, manifest, save)
+        pendingAliasCount = finishVaultOperation(entry, paths, globalRoot, vaultSkills, save, aliasLabels)
+        if (pendingAliasCount) throw createStoreError('ALIAS_PENDING', 'One or more aliases require attention')
+        if (isArchive) {
+          entry.state = 'committed'
+          delete entry.operation
+          save()
+          const { sha256, packageSha256, archivedAt } = entry
+          completed.push({ skillId, sha256, packageSha256, archivedAt })
+        } else {
+          delete manifest.archived[skillId]
+          save()
+          const { sha256, packageSha256 } = entry
+          completed.push({ skillId, sha256, packageSha256, status: 'committed' })
+        }
+        items.push({ skillId, status: 'committed' })
+      } catch (err) {
+        manifest = readVaultManifest(options)
+        const entry = manifest.archived[skillId]
+        const retryable = entry?.operation?.action === action
+        const reason = governanceReason(err)
+        const displayPath = skillDisplayPath(isArchive ? 'global' : 'vault', skillId)
+        errors.push({ skillId, reason, displayPath })
+        if (retryable) {
+          partial.push({ skillId, sha256: entry.sha256, packageSha256: entry.packageSha256, pendingAliasCount })
+        }
+        items.push({ skillId, status: retryable ? 'recoverable_error' : 'conflict', reason })
       }
     }
 
-    return {
-      dryRun: false,
-      manifestRevision: manifest.revision,
-      restored,
-      restoredAliasLabels,
-      items,
-      conflicts
-    }
-  })
+    const common = { dryRun: false, manifestRevision: manifest.revision, items, conflicts: preview.conflicts }
+    return isArchive
+      ? { ...common, archived: completed, errors, removedAliasLabels: aliasLabels,
+          estimatedSavedTokens: archivePreview(preview).estimatedSavedTokens }
+      : { ...common, restored: completed, partial, errors, restoredAliasLabels: aliasLabels }
+  }
+  const lockParent = path.dirname(paths.vaultLockPath)
+  const parent = regularDirectory(lockParent) ?? (isArchive ? ensureRegularDirectory(lockParent) : null)
+  if (!parent) return run()
+  return withExclusiveLock(path.join(parent.dir, path.basename(paths.vaultLockPath)), run)
+}
+
+export function archiveSkills(skillIds, options = {}) {
+  return applyVaultOperation('archive', skillIds, options)
+}
+
+export function restoreSkills(skillIdsOrAll, options = {}) {
+  return applyVaultOperation('restore', skillIdsOrAll, options)
 }
 
 function resolveSkillSourceForProjection(skillId, paths) {
   const orcaDigestIds = readOrcaDigestSkillIds(paths.globalSkillsDir)
-  // Fail-closed: if vault entry exists but is corrupt/escaping, do NOT silently fall back to global!
-  const vaultRec = inspectSkillPackageStrict(skillId, paths.vaultSkillsDir, 'vault', orcaDigestIds, {
-    includePackageHash: true
-  })
-  if (vaultRec) {
-    return {
-      source: 'vault',
-      realPath: vaultRec.realPath,
-      sha256: vaultRec.sha256,
-      packageSha256: vaultRec.packageSha256
-    }
-  }
-  const globalRec = inspectSkillPackageStrict(skillId, paths.globalSkillsDir, 'global', orcaDigestIds, {
-    includePackageHash: true
-  })
-  if (globalRec) {
-    return {
-      source: 'global',
-      realPath: globalRec.realPath,
-      sha256: globalRec.sha256,
-      packageSha256: globalRec.packageSha256
-    }
-  }
-  return null
+  regularDirectory(paths.vaultDir)
+  return inspectSkillPackageStrict(skillId, paths.vaultSkillsDir, 'vault', orcaDigestIds, { includePackageHash: true })
+    ?? inspectSkillPackageStrict(skillId, paths.globalSkillsDir, 'global', orcaDigestIds, { includePackageHash: true })
 }
 
-/**
- * Strictly verify a bot directory:
- * - <botDir> is a regular directory inside <botsDir> (no symlink/junction)
- * - <botDir>/bot.json is a regular file containing a JSON object
- * - if expectedBotId is provided, bot.json.id MUST strictly equal expectedBotId
- */
 export function resolveBotDirSafe(botDirName, paths, expectedBotId = null) {
   const validName = validateBotDirName(botDirName)
-  const botsRootReal = realpathOrNullOnEnoent(paths.botsDir)
-  if (!botsRootReal) {
-    throw createStoreError('NOT_FOUND', 'Bots directory does not exist')
-  }
-  const botDir = path.join(paths.botsDir, validName)
-  const dirProbe = lstatSafe(botDir)
-  if (!dirProbe.exists) {
-    throw createStoreError('NOT_FOUND', 'Bot directory not found')
-  }
-  if (dirProbe.lstat.isSymbolicLink() || !dirProbe.lstat.isDirectory()) {
-    throw createStoreError('PATH_ESCAPE', 'Bot directory must be a regular directory')
-  }
-  const botReal = fs.realpathSync(botDir)
-  if (normalizeForCompare(botReal) !== normalizeForCompare(path.join(botsRootReal, validName))) {
-    throw createStoreError('PATH_ESCAPE', 'Bot directory escapes bots root')
-  }
+  const root = regularDirectory(paths.botsDir)
+  if (!root) throw createStoreError('NOT_FOUND', 'Bots directory does not exist')
+  const botDir = path.join(root.dir, validName)
+  const bot = regularDirectory(botDir)
+  if (!bot) throw createStoreError('NOT_FOUND', 'Bot directory not found')
+  assertDirectory(botDir, bot.id)
 
-  const botJsonPath = path.join(botReal, 'bot.json')
-  const bjProbe = lstatSafe(botJsonPath)
-  if (!bjProbe.exists || bjProbe.lstat.isSymbolicLink() || !bjProbe.lstat.isFile()) {
+  const botJsonPath = path.join(bot.dir, 'bot.json')
+  const metadata = diskEntry(botJsonPath)
+  if (!metadata?.stat.isFile()) {
     throw createStoreError('NOT_FOUND', 'Bot directory is missing a regular bot.json file')
   }
-
+  const text = readRegularFile(botJsonPath, metadata.id).toString('utf8')
   let parsed
   try {
-    parsed = JSON.parse(fs.readFileSync(botJsonPath, 'utf8'))
+    parsed = JSON.parse(text)
   } catch {
     throw createStoreError('INVALID_BOT', 'Bot metadata file bot.json is corrupted')
   }
-  if (!isPlainObject(parsed)) {
-    throw createStoreError('INVALID_BOT', 'Bot metadata file bot.json must be a JSON object')
+  if (!isPlainObject(parsed)) throw createStoreError('INVALID_BOT', 'Bot metadata must be a JSON object')
+
+  const botId = typeof parsed.id === 'string' && parsed.id.trim() ? parsed.id.trim() : null
+  if (expectedBotId !== null && botId !== expectedBotId) {
+    throw createStoreError('BOT_IDENTITY_MISMATCH', 'Bot directory does not match the selected identity')
+  }
+  const botName = [parsed.name, parsed.displayName].find((name) => typeof name === 'string' && name.trim()) ?? validName
+  return {
+    botDirName: validName, botDir: bot.dir, dirId: bot.id, botId, botName,
+    identity: sha256Text(JSON.stringify([root, bot, metadata.id, text]))
+  }
+}
+
+export function resolveUniqueBotDir(paths, botId) {
+  const root = regularDirectory(paths.botsDir)
+  if (!root) throw createStoreError('NOT_FOUND', 'Bots directory does not exist')
+  let found = null
+  for (const name of fs.readdirSync(root.dir)) {
+    if (name.startsWith('.')) continue
+    let match
+    try {
+      match = resolveBotDirSafe(name, paths, botId)
+    } catch (err) {
+      if (['INVALID_BOT', 'INVALID_PARAMS', 'NOT_FOUND', 'BOT_IDENTITY_MISMATCH', 'PATH_ESCAPE'].includes(err?.code)) {
+        continue
+      }
+      throw err
+    }
+    if (found) throw createStoreError('BOT_ID_AMBIGUOUS', 'Several Bot directories have the selected identity')
+    found = match
+  }
+  assertDirectory(root.dir, root.id)
+  if (!found) throw createStoreError('BOT_IDENTITY_MISMATCH', 'The selected Bot has no matching directory')
+  return found
+}
+
+function verifyBotSelection(botDirName, paths, expectedBotId) {
+  if (!expectedBotId) return resolveBotDirSafe(botDirName, paths)
+  const selected = resolveUniqueBotDir(paths, expectedBotId)
+  if (selected.botDirName !== botDirName) {
+    throw createStoreError('BOT_IDENTITY_MISMATCH', 'Bot directory changed')
+  }
+  return selected
+}
+
+function readBotTransaction(botDir) {
+  const journal = path.join(botDir, BOT_TRANSACTION_FILENAME)
+  const file = diskEntry(journal)
+  if (!file) return null
+  let operation
+  try {
+    if (file.stat.isFile()) operation = JSON.parse(readRegularFile(journal, file.id).toString('utf8'))
+  } catch {
+    throw createStoreError('MANIFEST_CORRUPT', 'Bot transaction could not be read')
+  }
+  if (!isPlainObject(operation) || !['projection', 'clear_projection'].includes(operation.action) ||
+      !['add', 'update', 'remove'].includes(operation.kind) || !SKILL_ID_RE.test(operation.skillId) ||
+      !SHA256_RE.test(operation.botIdentity) || !SHA256_RE.test(operation.baseHash) ||
+      (operation.commitHash !== null && !SHA256_RE.test(operation.commitHash)) ||
+      (operation.skillsId !== null && !DISK_ID_RE.test(operation.skillsId)) ||
+      (operation.targetId !== null && !DISK_ID_RE.test(operation.targetId)) ||
+      (operation.previous !== null && (!DISK_ID_RE.test(operation.previous?.id) || !SHA256_RE.test(operation.previous?.fingerprint))) ||
+      (operation.kind !== 'remove' && (!SHA256_RE.test(operation.fingerprint) ||
+        !['global', 'vault'].includes(operation.source) || !SHA256_RE.test(operation.sha256) ||
+        !SHA256_RE.test(operation.packageSha256))) ||
+      (operation.profileName !== null && (typeof operation.profileName !== 'string' || !PROFILE_NAME_RE.test(operation.profileName)))) {
+    throw createStoreError('MANIFEST_CORRUPT', 'Bot transaction record is invalid')
+  }
+  return operation
+}
+
+function managedManifestHash(manifest) {
+  return sha256Text(JSON.stringify(manifest))
+}
+
+function projectionChange(source) {
+  const { skillId, sha256, packageSha256 } = source
+  return { skillId, source: source.source, sha256, packageSha256 }
+}
+
+function selectedProjectionIds(skillIds, profileName, options) {
+  if (Array.isArray(skillIds)) return [...new Set(skillIds.map((id) => validateSkillId(id, 'skillIds[]')))]
+  const profiles = loadRoleProfiles(options)
+  if (!profileName || !hasOwn(profiles, profileName)) {
+    throw createStoreError('INVALID_PARAMS', 'Either skillIds or a valid profileName is required')
+  }
+  return profiles[profileName]
+}
+
+function inspectProjectionSource(skillId, paths) {
+  try {
+    return { resolved: resolveSkillSourceForProjection(skillId, paths), reason: null }
+  } catch (err) {
+    return { resolved: null, reason: governanceReason(err, 'invalid_skill_package') }
+  }
+}
+
+function observeOperationDirectory(dir, expectedId) {
+  const entry = diskEntry(dir)
+  if (!entry) return null
+  const observed = { id: entry.id, changedAt: String(entry.stat.ctimeNs), fingerprint: null }
+  if (!entry.stat.isDirectory() || (expectedId && entry.id !== expectedId)) return observed
+  try {
+    observed.fingerprint = packageFingerprint(inspectPackageTree(dir))
+  } catch (err) {
+    observed.fingerprint = governanceReason(err)
+  }
+  return observed
+}
+
+function buildBotPlan(action, botInfo, paths, skillIds, profileName, options) {
+  const bot = { dir: botInfo.botDir, id: botInfo.dirId }
+  const skills = resolveVerifiedBotSkillsDir(bot.dir)
+  const manifest = readBotManagedManifest(bot.dir)
+  const pending = readBotTransaction(bot.dir)
+  const isClear = action === 'clear_projection'
+  const preservedManualSkills = skills.exists ? fs.readdirSync(skills.dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && SKILL_ID_RE.test(entry.name) &&
+      !hasOwn(manifest.skills, entry.name) && entry.name !== pending?.skillId)
+    .map((entry) => entry.name).sort() : []
+  const observedManual = preservedManualSkills.map((id) => [id, diskEntry(path.join(skills.dir, id))?.id ?? null])
+  const { botId, botName, botDirName } = botInfo
+  const preview = {
+    dryRun: true, botId, botName, botDirName, profileName,
+    manifestRevision: manifest.revision, skillsDirExists: skills.exists,
+    packageHashes: Object.create(null), targetHashes: Object.create(null),
+    toAdd: [], toUpdate: [], toKeep: [], toRemove: [], missing: [],
+    manualConflicts: [], preservedManualSkills, recovery: null
+  }
+  const steps = []
+  const observations = []
+  const removal = (skillId) => ({ skillId, displayPath: `skills/${skillId}` })
+  const conflict = (skillId, reason) => preview.manualConflicts.push({ ...removal(skillId), reason })
+
+  function recordStep(kind, skillId, previous = null, source = null) {
+    steps.push({ kind, skillId, previous, source })
+    if (kind === 'remove') preview.toRemove.push(removal(skillId))
+    else if (kind === 'add') preview.toAdd.push(projectionChange(source))
+    else preview.toUpdate.push(projectionChange(source))
   }
 
-  const diskBotId = typeof parsed.id === 'string' && parsed.id.trim() ? parsed.id.trim() : null
-  if (expectedBotId !== null && diskBotId !== expectedBotId) {
-    throw createStoreError('BOT_IDENTITY_MISMATCH', 'Bot directory bot.json id does not match live active bot id')
+  if (pending) {
+    if (pending.action !== action) throw createStoreError('RECOVERY_PENDING', 'A Bot skill transaction must be retried first')
+    preview.profileName = pending.profileName
+    preview.recovery = { skillId: pending.skillId, kind: pending.kind }
+    const workspace = workspacePath(bot, pending.workspace, { allowMissing: true })
+    const dest = path.join(skills.dir, pending.skillId)
+    const ownedId = pending.targetId ?? pending.previous?.id
+    const occupant = ownedId ? observeOperationDirectory(dest, ownedId) : diskEntry(dest)?.id
+    observations.push(occupant, workspace && observeOperationDirectory(path.join(workspace, 'new')),
+      workspace && observeOperationDirectory(path.join(workspace, 'old')))
+    recordStep(pending.kind, pending.skillId, pending.previous, pending)
+  } else {
+    const selected = isClear ? [] : selectedProjectionIds(skillIds, profileName, options)
+    const wanted = new Set(selected)
+    for (const skillId of selected) {
+      const { resolved, reason } = inspectProjectionSource(skillId, paths)
+      const target = verifyManagedSkillTarget(skills.dir, skillId, manifest)
+      observations.push([skillId, resolved && describePackage(resolved), resolved?.source, resolved?.rootId, resolved?.realPath, target.observed, reason])
+      if (reason) conflict(skillId, reason)
+      else if (!resolved) preview.missing.push(skillId)
+      else if (!target.ok) conflict(skillId, target.reason)
+      else {
+        preview.packageHashes[skillId] = resolved.packageSha256
+        if (target.previous) preview.targetHashes[skillId] = target.packageSha256
+        if (!target.previous) recordStep('add', skillId, null, resolved)
+        else if (target.packageSha256 !== resolved.packageSha256 ||
+                 target.previous.fingerprint !== resolved.fingerprint ||
+                 manifest.skills[skillId].source !== resolved.source) {
+          recordStep('update', skillId, target.previous, resolved)
+        } else preview.toKeep.push(projectionChange(resolved))
+      }
+    }
+    for (const skillId of Object.keys(manifest.skills).sort()) {
+      if (wanted.has(skillId)) continue
+      const target = verifyManagedSkillTarget(skills.dir, skillId, manifest)
+      observations.push([skillId, target.observed])
+      if (!target.ok) conflict(skillId, target.reason)
+      else if (target.previous || !isClear) {
+        if (target.previous) {
+          preview.targetHashes[skillId] = target.packageSha256
+          if (isClear) preview.packageHashes[skillId] = target.packageSha256
+        }
+        recordStep('remove', skillId, target.previous ?? null)
+      }
+    }
   }
 
-  const botName =
-    typeof parsed.name === 'string' && parsed.name.trim()
-      ? parsed.name.trim()
-      : typeof parsed.displayName === 'string' && parsed.displayName.trim()
-        ? parsed.displayName.trim()
-        : validName
+  preview.planHash = sha256Text(JSON.stringify([
+    action, botInfo.identity, skills, manifest,
+    skills.exists ? diskEntry(path.join(skills.dir, MANAGED_MANIFEST_FILENAME))?.id : null,
+    skillIds, profileName, observations, observedManual, pending, preview
+  ]))
+  return { bot, skills, manifest, pending, preview, steps }
+}
 
-  return { botDirName: validName, botDir: botReal, botId: diskBotId, botName }
+function buildProjectionPlan(action, botDirName, skillIds, profileName, options) {
+  const paths = resolveSkillPaths(options)
+  const bot = verifyBotSelection(botDirName, paths, options.expectedBotId)
+  if (profileName !== null && (typeof profileName !== 'string' || !PROFILE_NAME_RE.test(profileName))) {
+    throw createStoreError('INVALID_PARAMS', 'Invalid role profile name')
+  }
+  return { ...buildBotPlan(action, bot, paths, skillIds, profileName, options), botInfo: bot }
 }
 
 export function previewBotProjection(botDirName, skillIds, profileName = null, options = {}) {
-  const paths = resolveSkillPaths(options)
-  const botInfo = resolveBotDirSafe(botDirName, paths, options.expectedBotId ?? null)
-
-  let targetSkillIds
-  if (Array.isArray(skillIds)) {
-    targetSkillIds = Array.from(new Set(skillIds.map((id) => validateSkillId(id, 'skillIds[]'))))
-  } else if (typeof profileName === 'string' && profileName.trim()) {
-    const profiles = loadRoleProfiles(options)
-    const tpl = hasOwn(profiles, profileName.trim()) ? profiles[profileName.trim()] : null
-    if (!tpl) {
-      throw createStoreError('INVALID_PARAMS', 'Unknown role profile')
-    }
-    targetSkillIds = tpl.slice()
-  } else {
-    throw createStoreError('INVALID_PARAMS', 'Either skillIds array or valid profileName must be provided')
-  }
-
-  const targetSet = new Set(targetSkillIds)
-  const managedManifest = readBotManagedManifest(botInfo.botDir)
-  const skillsInfo = resolveVerifiedBotSkillsDir(botInfo.botDir, { createIfMissing: false })
-
-  const toAdd = []
-  const toUpdate = []
-  const toKeep = []
-  const toRemove = []
-  const missing = []
-  const manualConflicts = []
-  const packageHashes = {}
-
-  for (const skillId of targetSkillIds) {
-    let resolved
-    try {
-      resolved = resolveSkillSourceForProjection(skillId, paths)
-    } catch (err) {
-      manualConflicts.push({
-        skillId,
-        reason: err?.code || 'invalid_skill_package',
-        displayPath: `skills/${skillId}`
-      })
-      continue
-    }
-    if (!resolved) {
-      missing.push(skillId)
-      continue
-    }
-
-    if (!skillsInfo.exists) {
-      packageHashes[skillId] = resolved.packageSha256
-      toAdd.push({
-        skillId,
-        source: resolved.source,
-        sha256: resolved.sha256,
-        packageSha256: resolved.packageSha256
-      })
-      continue
-    }
-
-    const targetCheck = verifyManagedSkillTarget(skillsInfo.dir, skillId, managedManifest)
-    if (!targetCheck.ok) {
-      manualConflicts.push({
-        skillId,
-        reason: targetCheck.reason,
-        displayPath: `skills/${skillId}`
-      })
-      continue
-    }
-
-    packageHashes[skillId] = resolved.packageSha256
-
-    if (!targetCheck.exists) {
-      toAdd.push({
-        skillId,
-        source: resolved.source,
-        sha256: resolved.sha256,
-        packageSha256: resolved.packageSha256
-      })
-    } else {
-      const existingManaged = managedManifest.skills[skillId]
-      if (
-        existingManaged.packageSha256 !== resolved.packageSha256 ||
-        existingManaged.source !== resolved.source
-      ) {
-        toUpdate.push({
-          skillId,
-          source: resolved.source,
-          sha256: resolved.sha256,
-          packageSha256: resolved.packageSha256
-        })
-      } else {
-        toKeep.push({
-          skillId,
-          source: resolved.source,
-          sha256: resolved.sha256,
-          packageSha256: resolved.packageSha256
-        })
-      }
-    }
-  }
-
-  for (const managedId of Object.keys(managedManifest.skills)) {
-    if (!targetSet.has(managedId)) {
-      if (skillsInfo.exists) {
-        const targetCheck = verifyManagedSkillTarget(skillsInfo.dir, managedId, managedManifest)
-        if (!targetCheck.ok) {
-          manualConflicts.push({
-            skillId: managedId,
-            reason: targetCheck.reason,
-            displayPath: `skills/${managedId}`
-          })
-          continue
-        }
-      }
-      toRemove.push({ skillId: managedId, displayPath: `skills/${managedId}` })
-    }
-  }
-
-  return {
-    dryRun: true,
-    botId: botInfo.botId,
-    botName: botInfo.botName,
-    botDirName: botInfo.botDirName,
-    profileName: profileName ?? null,
-    manifestRevision: managedManifest.revision,
-    packageHashes,
-    toAdd,
-    toUpdate,
-    toKeep,
-    toRemove,
-    missing,
-    manualConflicts
-  }
-}
-
-export function applyBotProjection(botDirName, skillIds, profileName = null, options = {}) {
-  const paths = resolveSkillPaths(options)
-  const botInfo = resolveBotDirSafe(botDirName, paths, options.expectedBotId ?? null)
-  const skillsInfo = resolveVerifiedBotSkillsDir(botInfo.botDir, { createIfMissing: true })
-  const lockPath = path.join(skillsInfo.dir, BOT_MANAGED_LOCK_FILENAME)
-
-  return withExclusiveLock(lockPath, () => {
-    const managedManifest = readBotManagedManifest(botInfo.botDir)
-    const preview = previewBotProjection(botDirName, skillIds, profileName, options)
-    assertExpectedPreconditions(
-      managedManifest.revision,
-      options.expectedRevision,
-      preview.packageHashes,
-      options.expectedPackageHashes
-    )
-
-    const nextSkills = Object.assign(Object.create(null), managedManifest.skills)
-    const projectedAt = Date.now()
-    const added = []
-    const updated = []
-    const removed = []
-    const manualConflicts = preview.manualConflicts.slice()
-
-    for (const item of [...preview.toAdd, ...preview.toUpdate]) {
-      const targetCheck = verifyManagedSkillTarget(skillsInfo.dir, item.skillId, managedManifest)
-      if (!targetCheck.ok) {
-        manualConflicts.push({
-          skillId: item.skillId,
-          reason: targetCheck.reason,
-          displayPath: `skills/${item.skillId}`
-        })
-        continue
-      }
-
-      const resolved = resolveSkillSourceForProjection(item.skillId, paths)
-      if (!resolved) continue
-
-      const destDir = path.join(skillsInfo.dir, item.skillId)
-      const isAdd = preview.toAdd.some((x) => x.skillId === item.skillId)
-      const staged = stageCopyVerifiedPackage(resolved.realPath, skillsInfo.dir, item.skillId)
-
-      try {
-        if (targetCheck.exists) {
-          fs.rmSync(destDir, { recursive: true, force: false })
-        }
-        publishDirNoOverwrite(staged.stagingDir, destDir)
-      } catch (err) {
-        if (lstatSafe(staged.stagingDir).exists) {
-          fs.rmSync(staged.stagingDir, { recursive: true, force: true })
-        }
-        throw err
-      }
-
-      nextSkills[item.skillId] = {
-        skillId: item.skillId,
-        source: resolved.source,
-        sha256: staged.manifest.skillMdSha256,
-        packageSha256: staged.manifest.packageSha256,
-        profile: preview.profileName,
-        projectedAt
-      }
-      if (isAdd) added.push(item.skillId)
-      else updated.push(item.skillId)
-    }
-
-    for (const item of preview.toRemove) {
-      const targetCheck = verifyManagedSkillTarget(skillsInfo.dir, item.skillId, managedManifest)
-      if (!targetCheck.ok) {
-        manualConflicts.push({
-          skillId: item.skillId,
-          reason: targetCheck.reason,
-          displayPath: `skills/${item.skillId}`
-        })
-        continue
-      }
-      if (targetCheck.exists) {
-        fs.rmSync(path.join(skillsInfo.dir, item.skillId), { recursive: true, force: false })
-      }
-      delete nextSkills[item.skillId]
-      removed.push(item.skillId)
-    }
-
-    const nextRevision = managedManifest.revision + 1
-    atomicWriteJson(path.join(skillsInfo.dir, MANAGED_MANIFEST_FILENAME), {
-      version: 2,
-      revision: nextRevision,
-      profile: preview.profileName,
-      skills: nextSkills
-    })
-
-    return {
-      dryRun: false,
-      botId: botInfo.botId,
-      botName: botInfo.botName,
-      botDirName: preview.botDirName,
-      profileName: preview.profileName,
-      manifestRevision: nextRevision,
-      added,
-      updated,
-      removed,
-      missing: preview.missing,
-      manualConflicts
-    }
-  })
+  return buildProjectionPlan('projection', botDirName, skillIds, profileName, options).preview
 }
 
 export function previewClearBotProjection(botDirName, options = {}) {
-  const paths = resolveSkillPaths(options)
-  const botInfo = resolveBotDirSafe(botDirName, paths, options.expectedBotId ?? null)
-  const managedManifest = readBotManagedManifest(botInfo.botDir)
-  const skillsInfo = resolveVerifiedBotSkillsDir(botInfo.botDir, { createIfMissing: false })
-  const state = scanBotSkillsState(botInfo.botDir)
+  return buildProjectionPlan('clear_projection', botDirName, null, null, options).preview
+}
 
-  const toRemove = []
-  const manualConflicts = []
-  const packageHashes = {}
-
-  for (const managedId of Object.keys(managedManifest.skills).sort()) {
-    if (!skillsInfo.exists) continue
-    const targetCheck = verifyManagedSkillTarget(skillsInfo.dir, managedId, managedManifest)
-    if (!targetCheck.ok) {
-      manualConflicts.push({
-        skillId: managedId,
-        reason: targetCheck.reason,
-        displayPath: `skills/${managedId}`
-      })
-      continue
+function startBotOperation(plan, step, manifest, action, save) {
+  const { bot, skills, botInfo, preview } = plan
+  const { kind, skillId, previous, source } = step
+  const workspace = createWorkspace(bot)
+  let saveAttempted = false
+  try {
+    if (source) {
+      verifyRecordedPackage(source.realPath, source.directoryId, source.fingerprint)
+      stagePackage(source.realPath, bot, workspace, source.fingerprint)
     }
-    if (targetCheck.exists) {
-      packageHashes[managedId] = targetCheck.packageSha256
-      toRemove.push({ skillId: managedId, displayPath: `skills/${managedId}` })
+    const operation = {
+      action, kind, skillId, previous, workspace, skillsId: skills.id, botIdentity: botInfo.identity,
+      profileName: action === 'projection' ? preview.profileName : manifest.profile,
+      baseHash: managedManifestHash(manifest), commitHash: null, targetId: null,
+      source: source?.source ?? null, sha256: source?.sha256 ?? null,
+      packageSha256: source?.packageSha256 ?? null, fingerprint: source?.fingerprint ?? null,
+      projectedAt: Date.now()
     }
-  }
-
-  return {
-    dryRun: true,
-    botId: botInfo.botId,
-    botName: botInfo.botName,
-    botDirName: botInfo.botDirName,
-    manifestRevision: managedManifest.revision,
-    packageHashes,
-    toRemove,
-    manualConflicts,
-    preservedManualSkills: state.manualSkills
+    saveAttempted = true
+    save(operation)
+    return operation
+  } catch (err) {
+    try {
+      if (!saveAttempted || readBotTransaction(bot.dir)?.workspace?.name !== workspace.name) {
+        removeWorkspace(bot, workspace)
+      }
+    } catch {
+      // Keep the private copy if the durable record cannot be checked.
+    }
+    throw err
   }
 }
 
-export function clearBotProjection(botDirName, options = {}) {
-  const paths = resolveSkillPaths(options)
-  const botInfo = resolveBotDirSafe(botDirName, paths, options.expectedBotId ?? null)
-  const skillsInfo = resolveVerifiedBotSkillsDir(botInfo.botDir, { createIfMissing: false })
-  if (!skillsInfo.exists) {
-    return {
-      dryRun: false,
-      botId: botInfo.botId,
-      botName: botInfo.botName,
-      botDirName: botInfo.botDirName,
-      manifestRevision: 0,
-      removed: [],
-      manualConflicts: [],
-      preservedManualSkills: []
+function finishBotOperation(plan, operation, journalPath, save) {
+  const { bot, botInfo } = plan
+  assertDirectory(bot.dir, bot.id)
+  if (operation.botIdentity !== botInfo.identity) {
+    throw createStoreError('RECOVERY_CONFLICT', 'Bot identity has changed since the transaction')
+  }
+  let skills = resolveVerifiedBotSkillsDir(bot.dir)
+  const manifest = readBotManagedManifest(bot.dir)
+  const currentHash = managedManifestHash(manifest)
+  const alreadyCommitted = operation.commitHash === currentHash
+  if (!alreadyCommitted && currentHash !== operation.baseHash) {
+    throw createStoreError('RECOVERY_CONFLICT', 'Managed manifest changed since the transaction')
+  }
+  if (!operation.skillsId) {
+    const workspace = workspacePath(bot, operation.workspace)
+    skills = claimDirectory(skills.dir, workspace, operation.workspace.name)
+    operation.skillsId = skills.id
+    save(operation)
+  }
+  assertDirectory(skills.dir, operation.skillsId)
+  if (!alreadyCommitted) {
+    removeDirectoryClaim(skills.dir, workspacePath(bot, operation.workspace), operation.workspace.name)
+  }
+  const dest = path.join(skills.dir, operation.skillId)
+  let result = manifest
+
+  if (!alreadyCommitted) {
+    if (operation.previous) movePackageToBackup(dest, skills, bot, operation.workspace, operation.previous)
+    const nextSkills = Object.assign(Object.create(null), manifest.skills)
+    if (operation.kind === 'remove') delete nextSkills[operation.skillId]
+    else {
+      publishStagedPackage(skills, bot, operation, dest, () => save(operation))
+      nextSkills[operation.skillId] = {
+        skillId: operation.skillId, source: operation.source, sha256: operation.sha256,
+        packageSha256: operation.packageSha256, fingerprint: operation.fingerprint,
+        directoryId: operation.targetId, profile: operation.profileName, projectedAt: operation.projectedAt
+      }
+    }
+    result = {
+      version: 2, revision: manifest.revision + 1,
+      profile: operation.action === 'clear_projection' && Object.keys(nextSkills).length === 0 ? null : operation.profileName,
+      skills: nextSkills
+    }
+    operation.commitHash = managedManifestHash(result)
+    save(operation)
+    assertDirectory(skills.dir, operation.skillsId)
+    if (managedManifestHash(readBotManagedManifest(bot.dir)) !== currentHash) {
+      throw createStoreError('RECOVERY_CONFLICT', 'Managed manifest changed during the transaction')
+    }
+    atomicWriteJson(path.join(skills.dir, MANAGED_MANIFEST_FILENAME), result)
+  }
+  if (operation.kind !== 'remove') verifyRecordedPackage(dest, operation.targetId, operation.fingerprint)
+  removeWorkspace(bot, operation.workspace)
+  assertDirectory(bot.dir, bot.id)
+  fs.unlinkSync(journalPath)
+  return result
+}
+
+function applyBotPlan(action, botDirName, skillIds, profileName, options) {
+  const recheck = (fn) => {
+    try {
+      return fn()
+    } catch (err) {
+      if (!options.expectedPlanHash) throw err
+      throw createStoreError('PREVIEW_STALE', 'Bot projection plan can no longer be verified')
     }
   }
+  const paths = resolveSkillPaths(options)
+  const beforeLock = recheck(() => verifyBotSelection(botDirName, paths, options.expectedBotId))
+  return withExclusiveLock(path.join(beforeLock.botDir, BOT_MANAGED_LOCK_FILENAME), () => {
+    const plan = recheck(() => {
+      options.verifyBotActive?.()
+      const current = buildProjectionPlan(action, botDirName, skillIds, profileName, options)
+      if (current.botInfo.identity !== beforeLock.identity ||
+          (options.expectedPlanHash && current.preview.planHash !== options.expectedPlanHash)) {
+        throw createStoreError('PREVIEW_STALE', 'Bot projection plan changed since preview')
+      }
+      return current
+    })
+    const { bot, preview, steps, pending } = plan
+    let manifest = plan.manifest
+    assertExpectedPreconditions(manifest.revision, options.expectedRevision, preview.packageHashes, options.expectedPackageHashes)
 
-  const lockPath = path.join(skillsInfo.dir, BOT_MANAGED_LOCK_FILENAME)
-  return withExclusiveLock(lockPath, () => {
-    const managedManifest = readBotManagedManifest(botInfo.botDir)
-    const preview = previewClearBotProjection(botDirName, options)
-    assertExpectedPreconditions(
-      managedManifest.revision,
-      options.expectedRevision,
-      preview.packageHashes,
-      options.expectedPackageHashes
-    )
-
-    const nextSkills = Object.assign(Object.create(null), managedManifest.skills)
-    const removed = []
-    const manualConflicts = preview.manualConflicts.slice()
-
-    for (const item of preview.toRemove) {
-      const targetCheck = verifyManagedSkillTarget(skillsInfo.dir, item.skillId, managedManifest)
-      if (!targetCheck.ok) {
-        manualConflicts.push({
-          skillId: item.skillId,
-          reason: targetCheck.reason,
-          displayPath: `skills/${item.skillId}`
-        })
+    const journalPath = path.join(bot.dir, BOT_TRANSACTION_FILENAME)
+    const save = (operation) => {
+      assertDirectory(bot.dir, bot.id)
+      atomicWriteJson(journalPath, operation)
+    }
+    const items = []
+    const completed = { add: [], update: [], remove: [] }
+    for (const step of steps) {
+      if (items.length && items.at(-1).status !== 'committed') {
+        items.push({ skillId: step.skillId, status: 'skipped', reason: 'previous_item_failed' })
         continue
       }
-      if (targetCheck.exists) {
-        fs.rmSync(path.join(skillsInfo.dir, item.skillId), { recursive: true, force: false })
+      try {
+        assertDirectory(bot.dir, bot.id)
+        const operation = pending ?? startBotOperation(plan, step, manifest, action, save)
+        manifest = finishBotOperation(plan, operation, journalPath, save)
+        plan.skills = assertDirectory(path.join(bot.dir, 'skills'), operation.skillsId)
+        completed[step.kind].push(step.skillId)
+        items.push({ skillId: step.skillId, status: 'committed' })
+      } catch (err) {
+        const retryable = Boolean(readBotTransaction(bot.dir))
+        items.push({ skillId: step.skillId, status: retryable ? 'recoverable_error' : 'conflict', reason: governanceReason(err) })
+        manifest = readBotManagedManifest(bot.dir)
       }
-      delete nextSkills[item.skillId]
-      removed.push(item.skillId)
     }
+    if (!steps.length && preview.toKeep.length && manifest.profile !== preview.profileName) {
+      assertDirectory(plan.skills.dir, plan.skills.id)
+      manifest = { ...manifest, profile: preview.profileName, revision: manifest.revision + 1 }
+      atomicWriteJson(path.join(plan.skills.dir, MANAGED_MANIFEST_FILENAME), manifest)
+    }
+    for (const { skillId, reason } of preview.manualConflicts) items.push({ skillId, status: 'conflict', reason })
+    for (const skillId of preview.missing) items.push({ skillId, status: 'skipped', reason: 'not_found' })
 
-    const nextRevision = managedManifest.revision + 1
-    atomicWriteJson(path.join(skillsInfo.dir, MANAGED_MANIFEST_FILENAME), {
-      version: 2,
-      revision: nextRevision,
-      profile: Object.keys(nextSkills).length === 0 ? null : managedManifest.profile,
-      skills: nextSkills
-    })
-
-    const afterState = scanBotSkillsState(botInfo.botDir)
     return {
       dryRun: false,
-      botId: botInfo.botId,
-      botName: botInfo.botName,
-      botDirName: botInfo.botDirName,
-      manifestRevision: nextRevision,
-      removed,
-      manualConflicts,
-      preservedManualSkills: afterState.manualSkills
+      botId: preview.botId, botName: preview.botName, botDirName: preview.botDirName,
+      profileName: preview.profileName, manifestRevision: manifest.revision,
+      added: completed.add, updated: completed.update, removed: completed.remove,
+      missing: preview.missing, manualConflicts: preview.manualConflicts, items,
+      preservedManualSkills: preview.preservedManualSkills
     }
   })
+}
+
+export function applyBotProjection(botDirName, skillIds, profileName = null, options = {}) {
+  return applyBotPlan('projection', botDirName, skillIds, profileName, options)
+}
+
+export function clearBotProjection(botDirName, options = {}) {
+  return applyBotPlan('clear_projection', botDirName, null, null, options)
 }
 
 /**
@@ -2296,12 +2372,11 @@ export function validateReferencePathInput(rawReferencePath) {
       `Field "reference_path" must be between 1 and ${MAX_REFERENCE_PATH_CHARS} characters`
     )
   }
-  if (rawReferencePath !== rawReferencePath.trim() || rawReferencePath.includes('\0') || rawReferencePath.includes('\\')) {
+  if (rawReferencePath !== rawReferencePath.trim() || /[\x00-\x1f\x7f\\:]/.test(rawReferencePath)) {
     throw createStoreError('INVALID_PARAMS', 'Field "reference_path" must be a normalized POSIX relative path inside references/')
   }
   if (
     rawReferencePath.startsWith('/') ||
-    /^[a-zA-Z]:/.test(rawReferencePath) ||
     rawReferencePath.split('/').some((seg) => seg === '' || seg === '..' || seg === '.')
   ) {
     throw createStoreError('INVALID_PARAMS', 'Field "reference_path" must be a relative path without ".", "..", or absolute prefix')
@@ -2319,9 +2394,12 @@ function resolveReferenceFileSafe(skillRealDir, relInsideRefs) {
   const refsRoot = path.join(skillRealDir, 'references')
   const refsProbe = lstatSafe(refsRoot)
   if (!refsProbe.exists) {
-    throw createStoreError('NOT_FOUND', 'Skill has no references/ directory')
+    throw createStoreError('REFERENCE_NOT_FOUND', 'Skill has no references/ directory')
   }
-  if (refsProbe.lstat.isSymbolicLink() || !refsProbe.lstat.isDirectory()) {
+  if (refsProbe.lstat.isSymbolicLink()) {
+    throw createStoreError('SYMLINK_NOT_ALLOWED', 'Skill references/ must not be a symlink')
+  }
+  if (!refsProbe.lstat.isDirectory()) {
     throw createStoreError('PATH_ESCAPE', 'Skill references/ must be a regular directory')
   }
   const refsRootReal = fs.realpathSync(refsRoot)
@@ -2332,21 +2410,23 @@ function resolveReferenceFileSafe(skillRealDir, relInsideRefs) {
   // Verify every intermediate segment is not a symlink
   const segments = relInsideRefs.split('/')
   let cur = refsRootReal
+  let identity
   for (let i = 0; i < segments.length; i += 1) {
     cur = path.join(cur, segments[i])
-    const segProbe = lstatSafe(cur)
-    if (!segProbe.exists) {
-      throw createStoreError('NOT_FOUND', `Reference file not found: references/${relInsideRefs}`)
+    const segProbe = diskEntry(cur)
+    if (!segProbe) {
+      throw createStoreError('REFERENCE_NOT_FOUND', `Reference file not found: references/${relInsideRefs}`)
     }
-    if (segProbe.lstat.isSymbolicLink()) {
-      throw createStoreError('PATH_ESCAPE', 'Symlink entries inside references/ are forbidden')
+    if (segProbe.stat.isSymbolicLink()) {
+      throw createStoreError('SYMLINK_NOT_ALLOWED', 'Symlink entries inside references/ are forbidden')
     }
-    if (i < segments.length - 1 && !segProbe.lstat.isDirectory()) {
-      throw createStoreError('NOT_FOUND', `Reference path segment is not a directory: references/${relInsideRefs}`)
+    if (i < segments.length - 1 && !segProbe.stat.isDirectory()) {
+      throw createStoreError('REFERENCE_NOT_FOUND', `Reference path segment is not a directory: references/${relInsideRefs}`)
     }
-    if (i === segments.length - 1 && !segProbe.lstat.isFile()) {
-      throw createStoreError('NOT_FOUND', `Reference path is not a regular file: references/${relInsideRefs}`)
+    if (i === segments.length - 1 && !segProbe.stat.isFile()) {
+      throw createStoreError('REFERENCE_NOT_FOUND', `Reference path is not a regular file: references/${relInsideRefs}`)
     }
+    identity = segProbe.id
   }
 
   const candidateReal = fs.realpathSync(cur)
@@ -2356,6 +2436,7 @@ function resolveReferenceFileSafe(skillRealDir, relInsideRefs) {
 
   return {
     filePath: candidateReal,
+    identity,
     displayPath: `references/${relInsideRefs}`
   }
 }
@@ -2399,6 +2480,7 @@ export function searchSkills(params, options = {}) {
   const limit = params.limit === undefined ? 5 : assertSafeIntegerRange(params.limit, 'limit', 1, 10)
 
   const paths = resolveSkillPaths(options)
+  if (source !== 'global') regularDirectory(paths.vaultDir)
   const orcaDigestIds = readOrcaDigestSkillIds(paths.globalSkillsDir)
 
   const candidates = []
@@ -2413,6 +2495,12 @@ export function searchSkills(params, options = {}) {
 
   if (source === 'all' || source === 'vault') {
     addRecords(scanDirectorySkills(paths.vaultSkillsDir, 'vault', orcaDigestIds))
+    const vault = regularDirectory(paths.vaultSkillsDir)
+    if (vault) {
+      for (const id of fs.readdirSync(vault.dir)) {
+        if (SKILL_ID_RE.test(id)) seenIds.add(id)
+      }
+    }
   }
   if (source === 'all' || source === 'global') {
     addRecords(scanDirectorySkills(paths.globalSkillsDir, 'global', orcaDigestIds))
@@ -2552,6 +2640,7 @@ export function getSkillContent(params, options = {}) {
 
   // Disk access begins ONLY after every parameter is validated.
   const paths = resolveSkillPaths(options)
+  if (source !== 'global') regularDirectory(paths.vaultDir)
   const orcaDigestIds = readOrcaDigestSkillIds(paths.globalSkillsDir)
 
   let rec = null
@@ -2568,22 +2657,21 @@ export function getSkillContent(params, options = {}) {
   }
 
   if (!rec) {
-    throw createStoreError('NOT_FOUND', `Skill not found: ${skillId} (source=${source})`, {
-      error_code: 'NOT_FOUND',
+    throw createStoreError('SKILL_NOT_FOUND', `Skill not found: ${skillId} (source=${source})`, {
+      error_code: 'SKILL_NOT_FOUND',
       skill_id: skillId,
       source
     })
   }
 
-  let targetFilePath = rec.skillMdRealPath
+  let content = rec.content
   let displayPath = 'SKILL.md'
   if (relReferencePath !== null) {
     const resolvedRef = resolveReferenceFileSafe(rec.realPath, relReferencePath)
-    targetFilePath = resolvedRef.filePath
+    content = readRegularFile(resolvedRef.filePath, resolvedRef.identity).toString('utf8')
     displayPath = resolvedRef.displayPath
   }
 
-  const content = fs.readFileSync(targetFilePath, 'utf8')
   const sections = parseMarkdownSections(content)
 
   let targetStart = 0
@@ -2680,8 +2768,15 @@ export function getSkillContent(params, options = {}) {
     ? { ...selectedSection, heading: truncateHeadingPreview(selectedSection.heading) }
     : null
   const availableReferences = listRelativeReferenceFiles(rec.realPath)
+    .filter((refPath) => {
+      try {
+        validateReferencePathInput(refPath)
+        return true
+      } catch {
+        return false
+      }
+    })
     .slice(0, 30)
-    .map((refPath) => safeTruncate(refPath, 128))
 
   return {
     skill_id: rec.skillId,

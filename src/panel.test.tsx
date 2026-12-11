@@ -68,6 +68,7 @@ const emptySkillsFixture: SkillGovernanceInventory = {
     botsLabel: '~/.orca/bots'
   },
   vaultManifestRevision: 0,
+  pendingVaultOperations: [],
   tokenEstimateNote: '元数据库存估算口径：Math.round(nonCjk / 4 + cjk)',
   healthyLimit: 12,
   warnLimit: 30,
@@ -384,6 +385,8 @@ test('Round-4: persisted selectedScope v2 migration (all / scope:long9 / __all__
 test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection confirm, and multi-tab fault isolation', async () => {
   const archiveTokens: string[] = []
   const projectionTokens: string[] = []
+  const targetHandles: string[] = []
+  let expiresAt = Date.now() + 300_000
 
   const skillsInv: SkillGovernanceInventory = {
     ...emptySkillsFixture,
@@ -420,10 +423,11 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
     activeBotCheckAvailable: true,
     bots: [
       {
-        botId: 'bot-builder-1',
-        botName: 'Builder-Bot',
+        botHandle: 'bot-fixture-builder',
+        displayName: 'Builder-Bot',
         activeInOrca: true,
         profile: null,
+        pendingAction: null,
         manifestRevision: 0,
         managedSkills: [],
         manualSkills: ['typescript-best-practices']
@@ -521,42 +525,48 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
           removedAliasLabels: ['~/.claude/skills/principle-fix-root-causes'],
           items: [{ skillId: 'principle-fix-root-causes', status: 'committed' as const }],
           conflicts: [],
+          errors: [],
           estimatedSavedTokens: 25
         }
       },
-      'skills.previewProjection': (input: { botId: string; profileName?: string | null }) => ({
-        dryRun: true as const,
-        previewToken: 'tok-proj-1',
-        expiresAt: Date.now() + 300_000,
-        botId: input.botId,
-        botName: 'Builder-Bot',
-        profileName: input.profileName ?? null,
-        manifestRevision: 0,
-        toAdd: [{ skillId: 'tdd', source: 'global' as const, sha256: 'tdd1', packageSha256: 'pkg-tdd1' }],
-        toUpdate: [],
-        toKeep: [],
-        toRemove: [],
-        missing: [],
-        manualConflicts: [
-          {
-            skillId: 'typescript-best-practices',
-            reason: 'manual_skill_conflict',
-            displayPath: 'skills/typescript-best-practices'
-          }
-        ]
-      }),
+      'skills.previewProjection': (input: { botHandle: string; profileName?: string | null }) => {
+        targetHandles.push(input.botHandle)
+        return {
+          dryRun: true as const,
+          previewToken: 'tok-proj-1',
+          expiresAt,
+          botHandle: input.botHandle,
+          displayName: 'Builder-Bot',
+          profileName: input.profileName ?? null,
+          manifestRevision: 0,
+          toAdd: [{ skillId: 'tdd', source: 'global' as const, sha256: 'tdd1', packageSha256: 'pkg-tdd1' }],
+          toUpdate: [],
+          toKeep: [],
+          toRemove: [],
+          missing: [],
+          recovery: null,
+          manualConflicts: [
+            {
+              skillId: 'typescript-best-practices',
+              reason: 'manual_skill_conflict',
+              displayPath: 'skills/typescript-best-practices'
+            }
+          ]
+        }
+      },
       'skills.applyProjection': (input: { previewToken: string }) => {
         projectionTokens.push(input.previewToken)
         return {
           dryRun: false as const,
-          botId: 'bot-builder-1',
-          botName: 'Builder-Bot',
+          botHandle: 'bot-fixture-builder',
+          displayName: 'Builder-Bot',
           profileName: 'builder',
           manifestRevision: 1,
           added: ['tdd'],
           updated: [],
           removed: [],
           missing: [],
+          items: [{ skillId: 'tdd', status: 'committed' as const }],
           manualConflicts: [
             {
               skillId: 'typescript-best-practices',
@@ -586,8 +596,16 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
   await view.press({ text: '预览投影 Diff' })
   assert.equal(projectionTokens.length, 0)
   assert.ok(view.find({ text: /手工技能冲突（拒绝覆盖）：typescript-best-practices/ }))
+  assert.deepEqual(targetHandles, ['bot-fixture-builder'])
+  assert.ok(!JSON.stringify(view.tree()).includes('bot-builder-1'))
   await view.press({ text: '确认应用投影' })
   assert.deepEqual(projectionTokens, ['tok-proj-1'])
+
+  expiresAt = 1
+  await view.press({ text: '预览投影 Diff' })
+  await view.press({ text: '确认应用投影' })
+  assert.deepEqual(projectionTokens, ['tok-proj-1'])
+  assert.ok(view.find({ text: /投影预览已过期/ }))
   await view.unmount()
 
   // 4. Multi-tab fault isolation: skills.inventory failure MUST NOT break Tab 1!

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { after, describe, test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   HARD_MAX_CHARS,
   MAX_SNIPPET_CHARS,
@@ -218,8 +218,8 @@ describe('store.mjs', () => {
   })
 })
 
-function createMcpClient(dbPath, extraEnv = {}) {
-  const child = spawn(process.execPath, [SERVER_PATH], {
+function createMcpClient(dbPath, extraEnv = {}, nodeArgs = []) {
+  const child = spawn(process.execPath, [...nodeArgs, SERVER_PATH], {
     env: { ...process.env, BOTS_CONTEXT_HUB_DB: dbPath, ...extraEnv },
     stdio: ['pipe', 'pipe', 'pipe']
   })
@@ -685,6 +685,261 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
     }
     return dir
   }
+
+  test('Round 3: restore never replaces an empty racing directory and resumes a crashed publication using its owned copy', (t) => {
+    const fx = createIsolatedSkillEnv()
+    const id = 'restore-proof'
+    const target = seedSkill(fx.globalSkillsDir, id, '# Original', { references: { 'note.md': 'reference bytes' } })
+    const source = path.join(fx.vaultDir, 'skills', id)
+    assert.equal(archiveSkills([id], fx.opts).items[0].status, 'committed')
+    const mkdir = fs.mkdirSync
+    const race = t.mock.method(fs, 'mkdirSync', (file, ...args) => {
+      if (file === target && !fs.existsSync(file)) mkdir(file)
+      return mkdir(file, ...args)
+    })
+    try {
+      const res = restoreSkills([id], fx.opts)
+      assert.deepEqual(res.restored, [])
+      assert.equal(res.items[0].status, 'recoverable_error')
+      assert.equal(res.errors[0].reason, 'DESTINATION_EXISTS')
+      assert.deepEqual(fs.readdirSync(target), [])
+      assert.equal(fs.readFileSync(path.join(source, 'SKILL.md'), 'utf8'), '# Original')
+    } finally {
+      race.mock.restore()
+    }
+
+    // Even an independently recreated package with identical bytes is unowned.
+    seedSkill(fx.globalSkillsDir, id, '# Original', { references: { 'note.md': 'reference bytes' } })
+    assert.equal(previewRestoreSkills([id], fx.opts).conflicts[0].reason, 'already_exists_in_global')
+    fs.rmSync(target, { recursive: true })
+
+    const manifestFile = path.join(fx.vaultDir, 'vault-manifest.json')
+    const rename = fs.renameSync
+    const stopReservationWrite = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (to === manifestFile && JSON.parse(fs.readFileSync(from, 'utf8')).archived[id]?.operation?.targetId) {
+        throw Object.assign(new Error('synthetic reservation write failure'), { code: 'EPERM' })
+      }
+      return rename(from, to)
+    })
+    try {
+      assert.equal(restoreSkills([id], fx.opts).items[0].status, 'recoverable_error')
+      assert.equal(fs.existsSync(path.join(target, 'SKILL.md')), false)
+      assert.equal(previewRestoreSkills([id], fx.opts).toRestore.length, 1)
+    } finally {
+      stopReservationWrite.mock.restore()
+    }
+
+    const moduleUrl = new URL('./skills-store.mjs', import.meta.url).href
+    const crash = spawnSync(process.execPath, ['--input-type=module', '--eval', `
+      import fs from 'node:fs'
+      import path from 'node:path'
+      import { restoreSkills } from ${JSON.stringify(moduleUrl)}
+      const link = fs.linkSync
+      fs.linkSync = (from, to) => {
+        link(from, to)
+        if (path.basename(to) === 'note.md') process.exit(41)
+      }
+      restoreSkills(['restore-proof'], JSON.parse(process.argv[1]))
+    `, JSON.stringify(fx.opts)], { timeout: 10000, windowsHide: true })
+    assert.equal(crash.status, 41)
+    assert.equal(fs.existsSync(path.join(target, 'SKILL.md')), false)
+    assert.equal(fs.readFileSync(path.join(target, 'references', 'note.md'), 'utf8'), 'reference bytes')
+
+    const stopFinalize = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (to === manifestFile && !JSON.parse(fs.readFileSync(from, 'utf8')).archived[id]) {
+        throw Object.assign(new Error('synthetic manifest write failure'), { code: 'EPERM' })
+      }
+      return rename(from, to)
+    })
+    try {
+      const res = restoreSkills([id], fx.opts)
+      assert.equal(res.items[0].status, 'recoverable_error')
+      assert.deepEqual(res.restored, [])
+      assert.equal(res.partial.length, 1)
+    } finally {
+      stopFinalize.mock.restore()
+    }
+    assert.equal(fs.existsSync(source), false)
+    assert.equal(previewRestoreSkills('all', fx.opts).toRestore.length, 1)
+    assert.equal(restoreSkills('all', fx.opts).restored[0].status, 'committed')
+    assert.equal(fs.readFileSync(path.join(target, 'SKILL.md'), 'utf8'), '# Original')
+    assert.deepEqual(fs.readdirSync(fx.globalSkillsDir), [id])
+    assert.deepEqual(fs.readdirSync(path.dirname(source)), [])
+  })
+
+  test('Round 3: Bot update and clear recover interrupted writes and preserve old and manual bytes', (t) => {
+    const fx = createIsolatedSkillEnv()
+    const bot = path.join(fx.botsDir, 'fixture-bot')
+    const skills = path.join(bot, 'skills')
+    const source = seedSkill(fx.globalSkillsDir, 'managed', '# Old')
+    seedSkill(fx.globalSkillsDir, 'extra', '# Extra')
+    fs.mkdirSync(bot)
+    const metadata = JSON.stringify({ id: 'synthetic-private-id', name: 'Fixture Bot' })
+    fs.writeFileSync(path.join(bot, 'bot.json'), metadata)
+    assert.deepEqual(applyBotProjection('fixture-bot', ['managed'], null, fx.opts).added, ['managed'])
+    const manual = seedSkill(skills, 'manual', '# Hand written')
+    const entryPoint = path.join(skills, 'managed', 'SKILL.md')
+    fs.writeFileSync(path.join(source, 'SKILL.md'), '# New')
+
+    const link = fs.linkSync
+    const failedPublication = t.mock.method(fs, 'linkSync', (from, to) => {
+      if (to === entryPoint) throw Object.assign(new Error('synthetic file publication failure'), { code: 'EACCES' })
+      return link(from, to)
+    })
+    try {
+      const result = applyBotProjection('fixture-bot', ['managed', 'extra'], null, fx.opts)
+      assert.deepEqual(result.updated, [])
+      assert.deepEqual(result.items.map(({ status }) => status), ['recoverable_error', 'skipped'])
+      const workspace = fs.readdirSync(bot).find((name) => name.startsWith('.orca-skill-txn-'))
+      assert.equal(fs.readFileSync(path.join(bot, workspace, 'old', 'SKILL.md'), 'utf8'), '# Old')
+      assert.equal(fs.existsSync(path.join(skills, 'extra')), false)
+    } finally {
+      failedPublication.mock.restore()
+    }
+
+    const preview = previewBotProjection('fixture-bot', ['managed', 'extra'], null, fx.opts)
+    assert.deepEqual(preview.recovery, { skillId: 'managed', kind: 'update' })
+    assert.throws(() => previewClearBotProjection('fixture-bot', fx.opts), { code: 'RECOVERY_PENDING' })
+    assert.deepEqual(applyBotProjection('fixture-bot', ['managed', 'extra'], null, {
+      ...fx.opts, expectedPlanHash: preview.planHash
+    }).updated, ['managed'])
+    assert.equal(fs.readFileSync(entryPoint, 'utf8'), '# New')
+
+    const manifestFile = path.join(skills, '.orca-skill-managed.json')
+    const rename = fs.renameSync
+    const failedManifest = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (to === manifestFile) throw Object.assign(new Error('synthetic manifest failure'), { code: 'EPERM' })
+      return rename(from, to)
+    })
+    try {
+      const result = clearBotProjection('fixture-bot', fx.opts)
+      assert.deepEqual(result.removed, [])
+      assert.equal(result.items[0].status, 'recoverable_error')
+      assert.equal(fs.existsSync(entryPoint), false)
+    } finally {
+      failedManifest.mock.restore()
+    }
+
+    seedSkill(skills, 'managed', '# Manual replacement')
+    const clear = previewClearBotProjection('fixture-bot', fx.opts)
+    assert.deepEqual(clear.recovery, { skillId: 'managed', kind: 'remove' })
+    const cleared = clearBotProjection('fixture-bot', { ...fx.opts, expectedPlanHash: clear.planHash })
+    assert.deepEqual(cleared.removed, ['managed'])
+    assert.equal(fs.readFileSync(entryPoint, 'utf8'), '# Manual replacement')
+    assert.equal(fs.readFileSync(path.join(manual, 'SKILL.md'), 'utf8'), '# Hand written')
+    assert.equal(fs.readFileSync(path.join(bot, 'bot.json'), 'utf8'), metadata)
+    assert.deepEqual(fs.readdirSync(bot), ['bot.json', 'skills'])
+  })
+
+  test('Round 3: real Stdio preserves all eight tools, error privacy, and cursor progress across both protocols and framings', async () => {
+    const fx = createIsolatedSkillEnv()
+    const body = '# Synthetic section\n🚀治理\n' + '\t'.repeat(32000)
+    const reference = `sub/${'x'.repeat(132)}.md`
+    seedSkill(fx.globalSkillsDir, 'wire-skill', body, { references: { [reference]: '🚀more' } })
+    seedSkill(fx.globalSkillsDir, 'blocked-skill', '# Inaccessible fixture')
+    const preload = path.join(fx.root, 'synthetic-native-failure.mjs')
+    const privateMarker = 'fixture-private-bot-id'
+    fs.writeFileSync(preload, `
+      import fs from 'node:fs'
+      const open = fs.openSync
+      fs.openSync = (file, ...args) => {
+        if (typeof file === 'string' && /blocked-skill[/\\\\]SKILL\\.md$/.test(file)) {
+          throw Object.assign(new Error('native error ${privateMarker} ' + file), {
+            code: 'EACCES', path: file, details: { file_path: file, section: '${privateMarker}' }
+          })
+        }
+        return open(file, ...args)
+      }
+    `)
+
+    let definitions
+    for (const protocolVersion of ['2024-11-05', '2025-06-18']) {
+      for (const framing of ['ndjson', 'content-length']) {
+        const client = createMcpClient(path.join(fx.root, `${protocolVersion}-${framing}.sqlite`), fx.env, ['--import', pathToFileURL(preload).href])
+        const request = (method, params) => client.request(method, params, framing)
+        const tool = async (name, args) => {
+          const { msg, frameBytes } = await request('tools/call', { name, arguments: args })
+          assert.ok(frameBytes <= MAX_RESPONSE_FRAME_BYTES)
+          if (msg.error) return msg
+          const text = JSON.parse(msg.result.content[0].text)
+          if (protocolVersion === '2025-06-18') assert.deepEqual(msg.result.structuredContent, text)
+          else assert.equal('structuredContent' in msg.result, false)
+          return { ...msg, text }
+        }
+
+        try {
+          const init = await request('initialize', { ...VALID_INIT_2025, protocolVersion })
+          assert.equal(init.msg.result.protocolVersion, protocolVersion)
+          const notice = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })
+          client.writeRaw(framing === 'content-length' ? `Content-Length: ${Buffer.byteLength(notice)}\r\n\r\n${notice}` : `${notice}\n`)
+          const { msg } = await request('tools/list', {})
+          const tools = msg.result.tools
+          definitions ??= tools
+          assert.deepEqual(tools, definitions)
+          assert.deepEqual(tools.map(({ name }) => name), [
+            'ctx_put', 'ctx_index', 'ctx_get', 'ctx_search', 'ctx_ssot_get', 'ctx_ssot_patch', 'skill_search', 'skill_get'
+          ])
+          const skillSchema = tools[7].inputSchema.properties
+          assert.equal(skillSchema.offset.maximum, Number.MAX_SAFE_INTEGER)
+          assert.equal(skillSchema.section.oneOf[0].maximum, Number.MAX_SAFE_INTEGER)
+          assert.equal(skillSchema.section.oneOf[1].maxLength, 500)
+          assert.equal(skillSchema.reference_path.maxLength, 256)
+
+          const scope = 'wire-sample'
+          const handle = `ctx://${scope}/document`
+          const put = await tool('ctx_put', { scope, key: 'document', title: 'Synthetic', summary: 'Example', content: '# Context fixture' })
+          assert.equal(put.text.handle, handle)
+          assert.equal((await tool('ctx_index', { scope })).text.entries[0].handle, handle)
+          assert.equal((await tool('ctx_get', { handle })).text.text, '# Context fixture')
+          assert.equal((await tool('ctx_search', { query: 'fixture', scope })).text.hits[0].handle, handle)
+          assert.equal((await tool('ctx_ssot_patch', { scope, expected_version: 0, goal: 'Wire fixture' })).text.version, 1)
+          assert.equal((await tool('ctx_ssot_get', { scope })).text.goal, 'Wire fixture')
+          assert.equal((await tool('ctx_ssot_patch', { scope, expected_version: 0, goal: 'Must not replace' })).text.error_code, 'VERSION_CONFLICT')
+          assert.equal((await tool('skill_search', { query: 'wire-skill', limit: 10 })).text.hits[0].skill_id, 'wire-skill')
+          assert.equal((await tool('skill_search', { query: 'wire-skill', limit: 11 })).error.code, -32602)
+
+          const get = (args) => tool('skill_get', { skill_id: 'wire-skill', ...args })
+          for (const args of [{ section: '𠀀'.repeat(501) }, { section: Number.MAX_SAFE_INTEGER + 1 },
+            { offset: Number.MAX_SAFE_INTEGER + 1 }, { reference_path: 'x'.repeat(254) + '.md' }]) {
+            assert.equal((await get(args)).error.code, -32602)
+          }
+          const referencePath = `references/${reference}`
+          const tiny = await get({ reference_path: referencePath, max_chars: 1 })
+          assert.equal(tiny.text.error_code, 'BUDGET_TOO_SMALL')
+          assert.equal(tiny.text.min_required_chars, 2)
+          const emoji = await get({ reference_path: referencePath, max_chars: 2 })
+          assert.equal(emoji.text.text, '🚀')
+          assert.equal(emoji.text.next_offset, 2)
+
+          let offset = 0
+          let reassembled = ''
+          for (let page = 0; page < 12; page += 1) {
+            const { text } = await get({ offset, max_chars: 16000 })
+            assert.equal(text.offset, offset)
+            assert.ok(!hasLoneSurrogate(text.text))
+            reassembled += text.text
+            if (!text.truncated) {
+              assert.equal(text.next_offset, null)
+              break
+            }
+            assert.ok(text.next_offset > offset)
+            offset = text.next_offset
+          }
+          assert.equal(reassembled, body)
+          assert.ok((await get({ max_chars: 25 })).text.references.includes(referencePath))
+
+          const denied = await tool('skill_get', { skill_id: 'blocked-skill' })
+          assert.equal(denied.result.isError, true)
+          assert.deepEqual(denied.text, { error_code: 'IO_ERROR', message: 'Skill storage read failed.' })
+          assert.ok(!JSON.stringify(denied).includes(privateMarker))
+        } finally {
+          const { code, stderr } = await client.close()
+          assert.equal(code, 0, stderr.replaceAll(fx.root, '<fixture>'))
+          assert.ok(!stderr.includes(privateMarker))
+        }
+      }
+    }
+  })
 
   test('tools/list preserves 6 ctx_* tools + appends skill_search/skill_get in fixed order, and supports CJK search, sectioned get, surrogate BUDGET_TOO_SMALL, reference path traversal guard, and 64KiB wire budget', async () => {
     const fx = createIsolatedSkillEnv()

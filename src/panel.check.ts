@@ -255,6 +255,7 @@ const sampleSkillInventory: SkillGovernanceInventory = {
     botsLabel: '~/.orca/bots'
   },
   vaultManifestRevision: 2,
+  pendingVaultOperations: [],
   tokenEstimateNote: '元数据库存估算口径：Math.round(nonCjk / 4 + cjk)（基于 name + description）',
   healthyLimit: 12,
   warnLimit: 30,
@@ -342,10 +343,11 @@ const sampleSkillInventory: SkillGovernanceInventory = {
   activeBotCheckAvailable: true,
   bots: [
     {
-      botId: 'bot-codex-1',
-      botName: 'Reviewer-Bot',
+      botHandle: 'bot-fixture-reviewer',
+      displayName: 'Reviewer-Bot',
       activeInOrca: true,
       profile: 'reviewer',
+      pendingAction: null,
       manifestRevision: 1,
       managedSkills: [
         {
@@ -371,6 +373,7 @@ const emptySkillInventory: SkillGovernanceInventory = {
     botsLabel: '~/.orca/bots'
   },
   vaultManifestRevision: 0,
+  pendingVaultOperations: [],
   tokenEstimateNote: '元数据库存估算口径：Math.round(nonCjk / 4 + cjk)（基于 name + description）',
   healthyLimit: 12,
   warnLimit: 30,
