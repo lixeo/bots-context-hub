@@ -17,7 +17,9 @@ const ENV_KEYS = [
   'BOTS_CONTEXT_HUB_SKILL_VAULT',
   'BOTS_CONTEXT_HUB_ACTIVE_BOTS',
   'BOTS_CONTEXT_HUB_NOW_ISO',
-  'BOTS_CONTEXT_HUB_NODE_PATH'
+  'BOTS_CONTEXT_HUB_NODE_PATH',
+  'ORCA_CLI_COMMAND',
+  'XDG_CONFIG_HOME'
 ] as const
 
 const savedEnv = new Map<string, string | undefined>()
@@ -34,6 +36,7 @@ function createTempRoot(): string {
 
 afterEach(() => {
   main.resetMcpNodeRuntimeCache()
+  main.resetOrcaCliCache()
   for (const [key, val] of savedEnv.entries()) {
     if (val === undefined) delete process.env[key]
     else process.env[key] = val
@@ -204,8 +207,11 @@ function parsePs51BotToolsAddArgv(cmd: string): string[] {
 }
 
 test('P1-01: cross-platform formatBotToolsAddCommand (linux/darwin/win32) preserves two-layer POSIX & Win32 Orca tokenizer semantics', () => {
-  // 1. Linux & macOS POSIX shell quoting: clean single-quoted inner args without shell divergence
-  for (const plat of ['linux', 'darwin'] as const) {
+  // 1. Linux uses `orca-ide` (avoiding GNOME /usr/bin/orca in external terminals); macOS uses `orca`
+  for (const [plat, expectedCli] of [
+    ['linux', 'orca-ide'],
+    ['darwin', 'orca']
+  ] as const) {
     const posixCmd = main.formatBotToolsAddCommand(
       '/home/user/plugings/bots-context-hub/mcp/server.mjs',
       "O'Neil-Bot",
@@ -214,7 +220,7 @@ test('P1-01: cross-platform formatBotToolsAddCommand (linux/darwin/win32) preser
     )
     assert.equal(
       posixCmd,
-      `orca bot tools add "'/home/user/.nvm/versions/node/v24.21.0/bin/node' '/home/user/plugings/bots-context-hub/mcp/server.mjs'" --name bots-context-hub --bot 'O'\\''Neil-Bot' --environment local`
+      `${expectedCli} bot tools add "'/home/user/.nvm/versions/node/v24.21.0/bin/node' '/home/user/plugings/bots-context-hub/mcp/server.mjs'" --name bots-context-hub --bot 'O'\\''Neil-Bot' --environment local`
     )
   }
 
@@ -228,7 +234,8 @@ test('P1-01: cross-platform formatBotToolsAddCommand (linux/darwin/win32) preser
     ]
     for (const [nodeExe, serverPath, botTarget] of posixCases) {
       const cmd = main.formatBotToolsAddCommand(serverPath, botTarget, nodeExe, 'linux')
-      const argsTail = cmd.slice('orca bot tools add '.length)
+      assert.ok(cmd.startsWith('orca-ide bot tools add '))
+      const argsTail = cmd.slice('orca-ide bot tools add '.length)
       const layer1 = JSON.parse(
         execFileSync(
           '/bin/sh',
@@ -481,6 +488,149 @@ test('resolveMcpNodeRuntime: rejects relative PATH/override, replaces bad overri
     assert.equal(afterInstall.meetsRequirement, true)
     assert.equal(afterInstall.executablePath, dynamicNodeLink)
   }
+})
+
+test('resolveOrcaCliCandidates & queryActiveOrcaBots: Linux prioritizes shim/orca-ide, blocks GNOME /usr/bin/orca & relative PATH, falls back, skips failure cache, and enforces budget', () => {
+  const gnomeHeader = '#!/usr/bin/python3\n# Orca\n# Copyright 2010-2012 The Orca Team\nfrom orca import debug\n'
+  const shimHeader = "#!/usr/bin/env bash\nexec '/opt/Orca/resources/bin/orca-ide' \"$@\"\n"
+  const shimPath = '/home/tester/.config/orca/linux-orca-cli-shim/orca'
+  const electronCli = '/opt/Orca/resources/bin/orca-ide'
+  const usrOrcaIde = '/usr/bin/orca-ide'
+
+  // 1. Linux without ORCA_CLI_COMMAND: prioritizes linux-orca-cli-shim -> execPath-derived orca-ide -> /usr/bin/orca-ide;
+  // strictly skips /usr/bin/orca, /bin/orca, symlinked GNOME screen reader, and relative PATH entries.
+  const checkedPaths: string[] = []
+  const linuxCandidates = main.resolveOrcaCliCandidates({
+    platform: 'linux',
+    execPath: '/opt/Orca/orca-ide',
+    homeDir: '/home/tester',
+    env: { PATH: './evil-bin:relative/dir:/usr/bin:/bin:/opt/custom-gnome' },
+    isExecutable: (p) => {
+      checkedPaths.push(p)
+      return (
+        p === shimPath ||
+        p === electronCli ||
+        p === usrOrcaIde ||
+        p === '/usr/bin/orca' ||
+        p === '/bin/orca' ||
+        p === '/opt/custom-gnome/orca-ide'
+      )
+    },
+    readFileHead: (p) => {
+      if (p === '/usr/bin/orca' || p === '/bin/orca' || p === '/opt/custom-gnome/orca-ide') return gnomeHeader
+      if (p === shimPath) return shimHeader
+      return '#!/bin/sh\nexec orca-ide "$@"\n'
+    },
+    resolveRealPath: (p) => (p === '/bin/orca' ? '/usr/bin/orca' : p)
+  })
+  assert.deepEqual(linuxCandidates, [shimPath, electronCli, usrOrcaIde])
+  assert.ok(!linuxCandidates.includes('/usr/bin/orca'))
+  assert.ok(!linuxCandidates.includes('/bin/orca'))
+  assert.ok(!linuxCandidates.includes('/opt/custom-gnome/orca-ide'))
+  assert.ok(checkedPaths.every((p) => p.startsWith('/')))
+
+  // 2. Linux rejects bare ORCA_CLI_COMMAND=orca pointing to /usr/bin/orca and relative ORCA_CLI_COMMAND=./orca
+  const blockedBareOverride = main.resolveOrcaCliCandidates({
+    platform: 'linux',
+    execPath: '/opt/Orca/orca-ide',
+    homeDir: '/home/tester',
+    env: { ORCA_CLI_COMMAND: 'orca', PATH: '/usr/bin' },
+    isExecutable: (p) => p === '/usr/bin/orca' || p === '/usr/bin/orca-ide',
+    readFileHead: (p) => (p === '/usr/bin/orca' ? gnomeHeader : '#!/bin/sh\n'),
+    resolveRealPath: (p) => p
+  })
+  assert.deepEqual(blockedBareOverride, ['/usr/bin/orca-ide'])
+
+  const blockedRelOverride = main.resolveOrcaCliCandidates({
+    platform: 'linux',
+    execPath: '/opt/Orca/orca-ide',
+    homeDir: '/home/tester',
+    env: { ORCA_CLI_COMMAND: './evil/orca', PATH: '' },
+    isExecutable: () => true,
+    readFileHead: () => '#!/bin/sh\n',
+    resolveRealPath: (p) => p
+  })
+  assert.ok(!blockedRelOverride.includes('./evil/orca'))
+
+  // 3. Multi-candidate fallback: first candidate returns non-JSON, second throws, third returns valid bots JSON
+  const executed: string[] = []
+  const fallbackRes = main.queryActiveOrcaBots({
+    platform: 'linux',
+    execPath: '/opt/Orca/orca-ide',
+    homeDir: '/home/tester',
+    env: { PATH: '/usr/bin' },
+    isExecutable: (p) => p === shimPath || p === electronCli || p === usrOrcaIde,
+    readFileHead: () => shimHeader,
+    resolveRealPath: (p) => p,
+    execCli: (cliPath) => {
+      executed.push(cliPath)
+      if (cliPath === shimPath) return 'not-json-output'
+      if (cliPath === electronCli) throw new Error('ECONNREFUSED')
+      return JSON.stringify({
+        ok: true,
+        result: { bots: [{ id: 'bot-live-1', name: 'Linux-Live-Bot' }] }
+      })
+    }
+  })
+  assert.deepEqual(executed, [shimPath, electronCli, usrOrcaIde])
+  assert.equal(fallbackRes.available, true)
+  assert.equal(fallbackRes.byId.get('bot-live-1')?.name, 'Linux-Live-Bot')
+
+  // 4. Total time budget limits serial attempts and clamps per-candidate timeout
+  let clock = 5000
+  const timeouts: number[] = []
+  const timedOut = main.queryActiveOrcaBots({
+    platform: 'linux',
+    execPath: '/opt/Orca/orca-ide',
+    homeDir: '/home/tester',
+    env: { PATH: '/usr/bin' },
+    totalBudgetMs: 3500,
+    now: () => clock,
+    isExecutable: (p) => p === shimPath || p === electronCli || p === usrOrcaIde,
+    readFileHead: () => shimHeader,
+    resolveRealPath: (p) => p,
+    execCli: (_cliPath, _args, timeoutMs) => {
+      timeouts.push(timeoutMs)
+      clock += 2500
+      throw new Error('ETIMEDOUT')
+    }
+  })
+  assert.equal(timedOut.available, false)
+  assert.deepEqual(timeouts, [2500, 1000])
+
+  // 5. Failed lookup is NOT permanently cached; subsequent success IS cached and tried first on next call
+  main.resetOrcaCliCache()
+  let cliHealthy = false
+  let firstAttemptBad = true
+  const cacheOrder: string[] = []
+  const sharedOpts = {
+    enableCache: true,
+    platform: 'linux' as const,
+    execPath: '/opt/Orca/orca-ide',
+    homeDir: '/home/tester',
+    env: { PATH: '/usr/bin' },
+    isExecutable: (p: string) => p === shimPath || p === electronCli,
+    readFileHead: () => shimHeader,
+    resolveRealPath: (p: string) => p,
+    execCli: (cliPath: string) => {
+      cacheOrder.push(cliPath)
+      if (!cliHealthy) throw new Error('daemon starting')
+      if (firstAttemptBad && cliPath === shimPath) return JSON.stringify({ ok: false })
+      return JSON.stringify({ ok: true, result: { bots: [{ id: 'b-ok', name: 'Recovered-Bot' }] } })
+    }
+  }
+  // Call 1: both fail -> NOT permanently cached
+  assert.equal(main.queryActiveOrcaBots(sharedOpts).available, false)
+  // Call 2: shimPath returns ok:false, electronCli succeeds -> caches electronCli
+  cliHealthy = true
+  const recovered = main.queryActiveOrcaBots(sharedOpts)
+  assert.equal(recovered.available, true)
+  assert.equal(recovered.byId.get('b-ok')?.name, 'Recovered-Bot')
+  // Call 3: cached electronCli is tried FIRST without wasting time on failing shimPath
+  cacheOrder.length = 0
+  firstAttemptBad = true
+  assert.equal(main.queryActiveOrcaBots(sharedOpts).available, true)
+  assert.deepEqual(cacheOrder, [electronCli])
 })
 
 test('P1-01, P1-10, P1-11 & Hardening #5: live ID over stale disk name, CLI fail/empty blocks disk targets, exact Ünicode/topic matching, CommonMark SOUL', async () => {

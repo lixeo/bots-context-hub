@@ -54,6 +54,8 @@ const MIN_MCP_NODE_MAJOR = 24
 const NODE24_PLACEHOLDER = '<node24-absolute-path>'
 const SINGLE_PROBE_TIMEOUT_MS = 1500
 const DEFAULT_TOTAL_PROBE_BUDGET_MS = 3500
+const ORCA_CLI_SINGLE_TIMEOUT_MS = 2500
+const ORCA_CLI_TOTAL_BUDGET_MS = 4000
 
 export interface ResolvedNodeRuntime {
   executablePath: string
@@ -150,7 +152,7 @@ export function resetMcpNodeRuntimeCache(): void {
 }
 
 export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): ResolvedNodeRuntime {
-  const useDefaultCache = options === undefined
+  const useDefaultCache = options === undefined || options.enableCache === true
   const env = options?.env ?? process.env
   const platform = options?.platform ?? process.platform
   const execPath = options?.execPath ?? process.execPath
@@ -378,6 +380,10 @@ function resolveOrcaAppDataDir(): string {
   if (override) return path.resolve(override)
   const appData = process.env.APPDATA?.trim()
   if (appData) return path.join(appData, 'orca')
+  const xdgConfigHome = process.env.XDG_CONFIG_HOME?.trim()
+  if (xdgConfigHome && isStrictAbsolutePath(xdgConfigHome, process.platform)) {
+    return path.join(xdgConfigHome, 'orca')
+  }
   return path.join(os.homedir(), '.config', 'orca')
 }
 
@@ -447,7 +453,9 @@ export function formatBotToolsAddCommand(
   if (platform === 'win32') {
     return `orca bot tools add ${psSingleQuote(escapePsNativeArg(innerCmd))} --name bots-context-hub --bot ${psSingleQuote(escapePsNativeArg(botTarget))} --environment local`
   }
-  return `orca bot tools add ${posixOuterQuote(innerCmd)} --name bots-context-hub --bot ${posixSingleQuote(botTarget)} --environment local`
+  // On Linux, use `orca-ide` so pasting into an external terminal never launches GNOME's /usr/bin/orca screen reader.
+  const cliName = platform === 'linux' ? 'orca-ide' : 'orca'
+  return `${cliName} bot tools add ${posixOuterQuote(innerCmd)} --name bots-context-hub --bot ${posixSingleQuote(botTarget)} --environment local`
 }
 
 function extractMarkdownTitle(filePath: string, fallback: string): string {
@@ -882,7 +890,181 @@ interface ActiveBotEntry {
   name: string
 }
 
-function queryActiveOrcaBots(): {
+export interface OrcaCliDiscoveryOptions {
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+  execPath?: string
+  homeDir?: string
+  isExecutable?: (candidate: string) => boolean
+  readFileHead?: (candidate: string) => string | null
+  resolveRealPath?: (candidate: string) => string | null
+}
+
+export interface QueryActiveOrcaBotsOptions extends OrcaCliDiscoveryOptions {
+  totalBudgetMs?: number
+  now?: () => number
+  enableCache?: boolean
+  execCli?: (cliPath: string, args: string[], timeoutMs: number) => string
+}
+
+const LINUX_GNOME_ORCA_PATHS = new Set(['/usr/bin/orca', '/bin/orca', '/usr/games/orca'])
+const GNOME_ORCA_SIGNATURE_RE = /The Orca Team|Igalia|from orca import|orca\.ax_object|screen reader/i
+
+function defaultReadFileHead(candidate: string): string | null {
+  try {
+    const fd = fs.openSync(candidate, 'r')
+    try {
+      const buf = Buffer.alloc(1024)
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0)
+      return buf.subarray(0, bytesRead).toString('utf8')
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch {
+    return null
+  }
+}
+
+function defaultResolveRealPath(candidate: string): string | null {
+  try {
+    return fs.realpathSync(candidate)
+  } catch {
+    return null
+  }
+}
+
+function defaultExecOrcaCli(cliPath: string, args: string[], timeoutMs: number): string {
+  return execFileSync(cliPath, args, {
+    encoding: 'utf8',
+    timeout: Math.max(1, Math.floor(timeoutMs)),
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true
+  })
+}
+
+function isLinuxGnomeScreenReader(
+  candidate: string,
+  readFileHead: (candidate: string) => string | null,
+  resolveRealPath: (candidate: string) => string | null
+): boolean {
+  const normalized = path.posix.normalize(candidate)
+  if (LINUX_GNOME_ORCA_PATHS.has(normalized)) return true
+  const real = resolveRealPath(normalized)
+  if (real && LINUX_GNOME_ORCA_PATHS.has(path.posix.normalize(real))) return true
+  const head = readFileHead(normalized)
+  if (!head) return false
+  const isPythonScript = /^#!.*\bpython/i.test(head)
+  if (isPythonScript && (path.posix.basename(normalized) === 'orca' || GNOME_ORCA_SIGNATURE_RE.test(head))) {
+    return true
+  }
+  return GNOME_ORCA_SIGNATURE_RE.test(head)
+}
+
+/**
+ * Resolve strictly-absolute, safe Orca CLI candidates in priority order.
+ * Never returns relative paths and on Linux strictly excludes /usr/bin/orca & GNOME Screen Reader scripts.
+ */
+export function resolveOrcaCliCandidates(options?: OrcaCliDiscoveryOptions): string[] {
+  const env = options?.env ?? process.env
+  const platform = options?.platform ?? process.platform
+  const execPath = options?.execPath ?? process.execPath
+  const homeDir = options?.homeDir ?? os.homedir()
+  const isExecutable = options?.isExecutable ?? defaultIsExecutable
+  const readFileHead = options?.readFileHead ?? defaultReadFileHead
+  const resolveRealPath = options?.resolveRealPath ?? defaultResolveRealPath
+
+  const pathApi = platform === 'win32' ? path.win32 : path.posix
+  const pathSep = platform === 'win32' ? ';' : ':'
+  const envPathValue = env.PATH ?? env.Path ?? ''
+
+  const candidates: string[] = []
+  const seen = new Set<string>()
+  const addCandidate = (candidatePath: string): void => {
+    const trimmed = candidatePath.trim()
+    if (!isStrictAbsolutePath(trimmed, platform)) return
+    const normalized = pathApi.normalize(trimmed)
+    const key = platform === 'win32' ? normalized.toLowerCase() : normalized
+    if (seen.has(key)) return
+    if (platform === 'linux' && isLinuxGnomeScreenReader(normalized, readFileHead, resolveRealPath)) {
+      return
+    }
+    if (!isExecutable(normalized)) return
+    seen.add(key)
+    candidates.push(normalized)
+  }
+
+  const addFromStrictPath = (binNames: string[]): void => {
+    for (const dir of envPathValue.split(pathSep)) {
+      const trimmedDir = dir.trim()
+      if (!isStrictAbsolutePath(trimmedDir, platform)) continue
+      for (const binName of binNames) {
+        addCandidate(pathApi.join(trimmedDir, binName))
+      }
+    }
+  }
+
+  // 1. Explicit ORCA_CLI_COMMAND override (strict absolute path, or bare command name resolved only in strict absolute PATH).
+  const rawOverride = env.ORCA_CLI_COMMAND?.trim() ?? ''
+  if (rawOverride) {
+    if (isStrictAbsolutePath(rawOverride, platform)) {
+      addCandidate(rawOverride)
+    } else if (!/[\\/]/.test(rawOverride)) {
+      addFromStrictPath([rawOverride])
+    }
+  }
+
+  // 2. Platform-specific safe candidates.
+  if (platform === 'linux') {
+    const appDataOverride = env.BOTS_CONTEXT_HUB_ORCA_APPDATA?.trim() ?? ''
+    if (isStrictAbsolutePath(appDataOverride, platform)) {
+      addCandidate(path.posix.join(appDataOverride, 'linux-orca-cli-shim', 'orca'))
+    }
+    const xdgConfigHome = env.XDG_CONFIG_HOME?.trim() ?? ''
+    if (isStrictAbsolutePath(xdgConfigHome, platform)) {
+      addCandidate(path.posix.join(xdgConfigHome, 'orca', 'linux-orca-cli-shim', 'orca'))
+    }
+    if (isStrictAbsolutePath(homeDir, platform)) {
+      addCandidate(path.posix.join(homeDir, '.config', 'orca', 'linux-orca-cli-shim', 'orca'))
+    }
+    if (isStrictAbsolutePath(execPath, platform)) {
+      addCandidate(path.posix.join(path.posix.dirname(execPath), 'resources', 'bin', 'orca-ide'))
+    }
+    addCandidate('/opt/Orca/resources/bin/orca-ide')
+    addFromStrictPath(['orca-ide'])
+    addCandidate('/usr/local/bin/orca-ide')
+    addCandidate('/usr/bin/orca-ide')
+  } else if (platform === 'darwin') {
+    addFromStrictPath(['orca', 'orca-ide'])
+    if (isStrictAbsolutePath(execPath, platform)) {
+      const execDir = path.posix.dirname(execPath)
+      addCandidate(path.posix.join(execDir, '..', 'Resources', 'bin', 'orca-ide'))
+      addCandidate(path.posix.join(execDir, '..', 'Resources', 'bin', 'orca'))
+    }
+    addCandidate('/Applications/Orca.app/Contents/Resources/bin/orca-ide')
+    addCandidate('/Applications/Orca.app/Contents/Resources/bin/orca')
+    addCandidate('/opt/homebrew/bin/orca')
+    addCandidate('/usr/local/bin/orca')
+  } else if (platform === 'win32') {
+    addFromStrictPath(['orca.exe', 'orca.cmd', 'orca-ide.exe', 'orca-ide.cmd'])
+    if (isStrictAbsolutePath(execPath, platform)) {
+      const execDir = path.win32.dirname(execPath)
+      addCandidate(path.win32.join(execDir, 'resources', 'bin', 'orca-ide.exe'))
+      addCandidate(path.win32.join(execDir, 'resources', 'bin', 'orca.cmd'))
+    }
+  } else {
+    addFromStrictPath(['orca-ide', 'orca'])
+  }
+
+  return candidates
+}
+
+let cachedVerifiedOrcaCli: { cacheKey: string; cliPath: string } | null = null
+
+export function resetOrcaCliCache(): void {
+  cachedVerifiedOrcaCli = null
+}
+
+export function queryActiveOrcaBots(options?: QueryActiveOrcaBotsOptions): {
   available: boolean
   byName: Map<string, ActiveBotEntry>
   nameCounts: Map<string, number>
@@ -908,7 +1090,18 @@ function queryActiveOrcaBots(): {
     if (id) byId.set(id, rec)
   }
 
-  const envOverride = process.env.BOTS_CONTEXT_HUB_ACTIVE_BOTS?.trim()
+  const useDefaultCache = options === undefined || options.enableCache === true
+  const env = options?.env ?? process.env
+  const platform = options?.platform ?? process.platform
+  const execPath = options?.execPath ?? process.execPath
+  const now = options?.now ?? Date.now
+  const totalBudgetMs =
+    typeof options?.totalBudgetMs === 'number' && Number.isFinite(options.totalBudgetMs) && options.totalBudgetMs > 0
+      ? options.totalBudgetMs
+      : ORCA_CLI_TOTAL_BUDGET_MS
+  const execCli = options?.execCli ?? defaultExecOrcaCli
+
+  const envOverride = env.BOTS_CONTEXT_HUB_ACTIVE_BOTS?.trim()
   if (envOverride) {
     try {
       const parsed = JSON.parse(envOverride) as unknown
@@ -934,37 +1127,70 @@ function queryActiveOrcaBots(): {
     return empty
   }
 
-  if (process.env.BOTS_CONTEXT_HUB_BOTS_DIR?.trim()) {
+  if (env.BOTS_CONTEXT_HUB_BOTS_DIR?.trim()) {
     return empty
   }
 
-  try {
-    const cli = process.env.ORCA_CLI_COMMAND?.trim() || 'orca'
-    const stdout = execFileSync(cli, ['bot', 'list', '--environment', 'local', '--json'], {
-      encoding: 'utf8',
-      timeout: 2500,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true
-    })
-    const parsed = JSON.parse(stdout) as Record<string, unknown>
-    const result = parsed?.result as Record<string, unknown> | undefined
-    const list = Array.isArray(result?.bots) ? result.bots : null
-    if (!list) return empty
+  const cacheKey = [
+    platform,
+    execPath,
+    env.ORCA_CLI_COMMAND ?? '',
+    env.BOTS_CONTEXT_HUB_ORCA_APPDATA ?? '',
+    env.XDG_CONFIG_HOME ?? '',
+    env.PATH ?? env.Path ?? ''
+  ].join('\0')
 
-    const byName = new Map<string, ActiveBotEntry>()
-    const nameCounts = new Map<string, number>()
-    const byId = new Map<string, ActiveBotEntry>()
-    for (const item of list) {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
-      const rec = item as Record<string, unknown>
-      const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : null
-      const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : null
-      if (name) addEntry(byName, nameCounts, byId, name, id)
+  const baseCandidates = resolveOrcaCliCandidates(options)
+  const candidates =
+    useDefaultCache &&
+    cachedVerifiedOrcaCli?.cacheKey === cacheKey &&
+    baseCandidates.includes(cachedVerifiedOrcaCli.cliPath)
+      ? [
+          cachedVerifiedOrcaCli.cliPath,
+          ...baseCandidates.filter((c) => c !== cachedVerifiedOrcaCli!.cliPath)
+        ]
+      : baseCandidates
+
+  const deadline = now() + totalBudgetMs
+  for (const cliPath of candidates) {
+    const remainingMs = deadline - now()
+    if (remainingMs <= 0) break
+    try {
+      const stdout = execCli(
+        cliPath,
+        ['bot', 'list', '--environment', 'local', '--json'],
+        Math.min(ORCA_CLI_SINGLE_TIMEOUT_MS, Math.max(1, remainingMs))
+      )
+      const parsed = JSON.parse(stdout) as Record<string, unknown>
+      if (parsed?.ok === false) continue
+      const result = parsed?.result as Record<string, unknown> | undefined
+      const list = Array.isArray(result?.bots) ? result.bots : null
+      if (!list) continue
+
+      const byName = new Map<string, ActiveBotEntry>()
+      const nameCounts = new Map<string, number>()
+      const byId = new Map<string, ActiveBotEntry>()
+      for (const item of list) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+        const rec = item as Record<string, unknown>
+        const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : null
+        const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : null
+        if (name) addEntry(byName, nameCounts, byId, name, id)
+      }
+      if (useDefaultCache) {
+        cachedVerifiedOrcaCli = { cacheKey, cliPath }
+      }
+      return { available: true, byName, nameCounts, byId }
+    } catch {
+      // Try next safe candidate within remaining time budget.
     }
-    return { available: true, byName, nameCounts, byId }
-  } catch {
-    return empty
   }
+
+  // Never permanently cache failed CLI resolution so newly available shims/CLI work on next refresh.
+  if (useDefaultCache) {
+    cachedVerifiedOrcaCli = null
+  }
+  return empty
 }
 
 export function buildComplianceAudit(): ComplianceAudit {

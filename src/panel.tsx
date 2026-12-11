@@ -1486,6 +1486,11 @@ function renderComplianceTab() {
                     onChange={(val) => set(selectedBotForCmd, val)}
                   />
                   <CodeView code={concreteCommand} language="sh" label="orca bot tools add 命令" wrap />
+                  {concreteCommand.startsWith('orca-ide ') ? (
+                    <Text muted size="xs">
+                      Linux 外部与内置终端均可直接执行 orca-ide，避免误触发系统 /usr/bin/orca 屏幕阅读器。
+                    </Text>
+                  ) : null}
                   {selectableBots.length > 1 ? (
                     <Collapsible title={`全部活跃 Bot 批量接入命令 (${selectableBots.length})`}>
                       <CodeView
