@@ -18,6 +18,16 @@ import {
   MAX_RESPONSE_FRAME_BYTES,
   startStdioServer
 } from './server.mjs'
+import {
+  applyBotProjection,
+  archiveSkills,
+  clearBotProjection,
+  previewArchiveSkills,
+  previewBotProjection,
+  previewRestoreSkills,
+  restoreSkills,
+  scanSkillInventory
+} from './skills-store.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const SERVER_PATH = path.join(__dirname, 'server.mjs')
@@ -206,9 +216,9 @@ describe('store.mjs', () => {
   })
 })
 
-function createMcpClient(dbPath) {
+function createMcpClient(dbPath, extraEnv = {}) {
   const child = spawn(process.execPath, [SERVER_PATH], {
-    env: { ...process.env, BOTS_CONTEXT_HUB_DB: dbPath },
+    env: { ...process.env, BOTS_CONTEXT_HUB_DB: dbPath, ...extraEnv },
     stdio: ['pipe', 'pipe', 'pipe']
   })
 
@@ -369,7 +379,7 @@ describe('server.mjs Round-3 regressions (lifecycle, fail-closed, dynamic wire f
 
       // Verify tools/list & ctx_index succeed now and pre-handshake write never landed in DB
       const readyList = await client.request('tools/list', {})
-      assert.equal(readyList.msg.result.tools.length, 6)
+      assert.equal(readyList.msg.result.tools.length, 8)
       const idx = await client.request('tools/call', { name: 'ctx_index', arguments: {} })
       assert.equal(idx.msg.result.structuredContent.total_count, 0)
     } finally {
@@ -621,5 +631,350 @@ describe('server.mjs Round-3 regressions (lifecycle, fail-closed, dynamic wire f
         assert.equal(stderr, '')
       }
     }
+  })
+})
+
+describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
+  function createIsolatedSkillEnv() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bots-context-hub-skills-'))
+    tempDirs.push(root)
+    const globalSkillsDir = path.join(root, 'global-skills')
+    const aliasClaudeDir = path.join(root, 'alias-claude')
+    const aliasGeminiDir = path.join(root, 'alias-gemini')
+    const vaultDir = path.join(root, 'skill-vault')
+    const botsDir = path.join(root, 'bots')
+    const dbPath = path.join(root, 'context-hub', 'hub.sqlite')
+    fs.mkdirSync(globalSkillsDir, { recursive: true })
+    fs.mkdirSync(aliasClaudeDir, { recursive: true })
+    fs.mkdirSync(aliasGeminiDir, { recursive: true })
+    fs.mkdirSync(botsDir, { recursive: true })
+    const opts = {
+      globalSkillsDir,
+      aliasDirs: [aliasClaudeDir, aliasGeminiDir],
+      vaultDir,
+      botsDir
+    }
+    const env = {
+      BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR: globalSkillsDir,
+      BOTS_CONTEXT_HUB_ALIAS_DIRS: JSON.stringify([aliasClaudeDir, aliasGeminiDir]),
+      BOTS_CONTEXT_HUB_SKILL_VAULT: vaultDir,
+      BOTS_CONTEXT_HUB_BOTS_DIR: botsDir
+    }
+    return { root, dbPath, globalSkillsDir, aliasClaudeDir, aliasGeminiDir, vaultDir, botsDir, opts, env }
+  }
+
+  function seedSkill(rootDir, skillId, content, extras = {}) {
+    const dir = path.join(rootDir, skillId)
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), content, 'utf8')
+    if (extras.references) {
+      for (const [rel, text] of Object.entries(extras.references)) {
+        const refFile = path.join(dir, 'references', rel)
+        fs.mkdirSync(path.dirname(refFile), { recursive: true })
+        fs.writeFileSync(refFile, text, 'utf8')
+      }
+    }
+    if (extras.scripts) {
+      for (const [rel, text] of Object.entries(extras.scripts)) {
+        const scriptFile = path.join(dir, 'scripts', rel)
+        fs.mkdirSync(path.dirname(scriptFile), { recursive: true })
+        fs.writeFileSync(scriptFile, text, 'utf8')
+      }
+    }
+    return dir
+  }
+
+  test('tools/list preserves 6 ctx_* tools + appends skill_search/skill_get in fixed order, and supports CJK search, sectioned get, surrogate BUDGET_TOO_SMALL, reference path traversal guard, and 64KiB wire budget', async () => {
+    const fx = createIsolatedSkillEnv()
+    seedSkill(
+      fx.globalSkillsDir,
+      'principle-fix-root-causes',
+      [
+        '---',
+        'name: principle-fix-root-causes',
+        'description: Apply when debugging root causes. 根因排查原则。',
+        'upstream-version: 1.2.0',
+        '---',
+        '# 根因排查',
+        'SECRET_BODY_SHOULD_NOT_LEAK_IN_SEARCH',
+        '## Emoji Section',
+        '🚀Rocket and details.',
+        '## Wire Budget Section',
+        '\t'.repeat(16000)
+      ].join('\n'),
+      {
+        references: {
+          'guide.md': '# Reference Guide\n\nDetailed reference notes for root cause analysis.'
+        },
+        scripts: {
+          'check.mjs': 'console.log("ok")'
+        }
+      }
+    )
+
+    // Create an external secret file + an escaping symlink inside references/ to test realpathSync guard.
+    const outsideSecret = path.join(fx.root, 'outside-secret.md')
+    fs.writeFileSync(outsideSecret, '# TOP SECRET', 'utf8')
+    const escapeLink = path.join(fx.globalSkillsDir, 'principle-fix-root-causes', 'references', 'escape.md')
+    try {
+      fs.symlinkSync(outsideSecret, escapeLink, 'file')
+    } catch {
+      // On Windows without Developer Mode, file symlinks may fail with EPERM; directory junction test covers symlink escape too.
+    }
+
+    const client = createMcpClient(fx.dbPath, fx.env)
+    try {
+      const init = await client.request('initialize', VALID_INIT_2025)
+      assert.equal(init.msg.result.serverInfo.version, '0.2.0')
+      client.notify('notifications/initialized', {})
+
+      const listRes = await client.request('tools/list', {})
+      const toolNames = listRes.msg.result.tools.map((t) => t.name)
+      assert.deepEqual(toolNames, [
+        'ctx_put',
+        'ctx_index',
+        'ctx_get',
+        'ctx_search',
+        'ctx_ssot_get',
+        'ctx_ssot_patch',
+        'skill_search',
+        'skill_get'
+      ])
+
+      // CJK literal search + category filter + no body leakage
+      const searchRes = await client.request('tools/call', {
+        name: 'skill_search',
+        arguments: { query: '根因排查', category: 'pstack-principle', limit: 5 }
+      })
+      const searchBody = searchRes.msg.result.structuredContent
+      assert.equal(searchBody.count, 1)
+      assert.equal(searchBody.hits[0].skill_id, 'principle-fix-root-causes')
+      assert.equal(searchBody.hits[0].has_references, true)
+      assert.equal(searchBody.hits[0].has_scripts, true)
+      assert.ok(!JSON.stringify(searchBody).includes('SECRET_BODY_SHOULD_NOT_LEAK_IN_SEARCH'))
+
+      // Sectioned get by heading keyword
+      const secRes = await client.request('tools/call', {
+        name: 'skill_get',
+        arguments: { skill_id: 'principle-fix-root-causes', section: 'Emoji Section' }
+      })
+      assert.match(secRes.msg.result.structuredContent.text, /🚀Rocket/)
+
+      // Surrogate pair BUDGET_TOO_SMALL when max_chars=1 lands on 🚀
+      const emojiText = secRes.msg.result.structuredContent.text
+      const rocketOffset = emojiText.indexOf('🚀')
+      const budgetErr = await client.request('tools/call', {
+        name: 'skill_get',
+        arguments: {
+          skill_id: 'principle-fix-root-causes',
+          section: 'Emoji Section',
+          offset: rocketOffset,
+          max_chars: 1
+        }
+      })
+      assert.equal(budgetErr.msg.result.isError, true)
+      assert.equal(budgetErr.msg.result.structuredContent.error_code, 'BUDGET_TOO_SMALL')
+      assert.equal(budgetErr.msg.result.structuredContent.min_required_chars, 2)
+
+      // Read valid references/guide.md
+      const refRes = await client.request('tools/call', {
+        name: 'skill_get',
+        arguments: { skill_id: 'principle-fix-root-causes', reference_path: 'references/guide.md' }
+      })
+      assert.equal(refRes.msg.result.structuredContent.file_path, 'references/guide.md')
+      assert.match(refRes.msg.result.structuredContent.text, /Detailed reference notes/)
+
+      // Block path traversal ../ and absolute paths (-32602 INVALID_PARAMS)
+      const travRes = await client.request('tools/call', {
+        name: 'skill_get',
+        arguments: { skill_id: 'principle-fix-root-causes', reference_path: '../SKILL.md' }
+      })
+      assert.equal(travRes.msg.error?.code, -32602)
+
+      const absRes = await client.request('tools/call', {
+        name: 'skill_get',
+        arguments: { skill_id: 'principle-fix-root-causes', reference_path: outsideSecret }
+      })
+      assert.equal(absRes.msg.error?.code, -32602)
+
+      if (fs.existsSync(escapeLink)) {
+        const escRes = await client.request('tools/call', {
+          name: 'skill_get',
+          arguments: { skill_id: 'principle-fix-root-causes', reference_path: 'references/escape.md' }
+        })
+        assert.equal(escRes.msg.result.isError, true)
+        assert.equal(escRes.msg.result.structuredContent.error_code, 'PATH_ESCAPE')
+      }
+
+      // 64 KiB wire frame budget on 16K tabs inside skill_get
+      const wireRes = await client.request('tools/call', {
+        name: 'skill_get',
+        arguments: { skill_id: 'principle-fix-root-causes', section: 'Wire Budget Section', max_chars: 16000 }
+      })
+      assert.equal(wireRes.msg.error, undefined)
+      assert.ok(wireRes.frameBytes <= MAX_RESPONSE_FRAME_BYTES)
+      assert.equal(wireRes.msg.result.structuredContent.truncated, true)
+      assert.match(wireRes.msg.result.structuredContent.truncation_notice, /skill_get/)
+    } finally {
+      await client.close()
+    }
+  })
+
+  test('archive -> MCP vault search/get -> lossless restore with alias junction preservation and non-matching real alias dir protection', async () => {
+    const fx = createIsolatedSkillEnv()
+    const skillDir = seedSkill(
+      fx.globalSkillsDir,
+      'orca-emulator',
+      '---\nname: orca-emulator\ndescription: iOS Simulator control from inside Orca.\n---\n# iOS Simulator\nFull instructions.',
+      { references: { 'sim.md': '# Sim\nRef content.' } }
+    )
+
+    // Create a valid alias link in aliasClaudeDir pointing to global skill
+    const claudeLink = path.join(fx.aliasClaudeDir, 'orca-emulator')
+    fs.symlinkSync(skillDir, claudeLink, process.platform === 'win32' ? 'junction' : 'dir')
+
+    // Create an UNRELATED real directory with the same name in aliasGeminiDir -> MUST NEVER be deleted!
+    const geminiRealDir = path.join(fx.aliasGeminiDir, 'orca-emulator')
+    fs.mkdirSync(geminiRealDir, { recursive: true })
+    fs.writeFileSync(path.join(geminiRealDir, 'MANUAL.txt'), 'keep me', 'utf8')
+
+    // Dry-run preview must not modify disk
+    const preview = previewArchiveSkills(['orca-emulator'], fx.opts)
+    assert.equal(preview.dryRun, true)
+    assert.equal(preview.toArchive.length, 1)
+    assert.equal(preview.aliasLinksToRemove.length, 1)
+    assert.equal(preview.aliasLinksToRemove[0].linkPath, claudeLink)
+    assert.equal(fs.existsSync(skillDir), true)
+    assert.equal(fs.existsSync(claudeLink), true)
+
+    // Execute archive
+    const archived = archiveSkills(['orca-emulator'], fx.opts)
+    assert.equal(archived.archived.length, 1)
+    assert.equal(archived.removedAliasLinks.length, 1)
+    assert.equal(fs.existsSync(skillDir), false)
+    assert.equal(fs.existsSync(claudeLink), false)
+    // Unrelated real directory in aliasGeminiDir MUST survive untouched!
+    assert.equal(fs.readFileSync(path.join(geminiRealDir, 'MANUAL.txt'), 'utf8'), 'keep me')
+
+    // Verify MCP skill_search & skill_get read directly from vault
+    const client = createMcpClient(fx.dbPath, fx.env)
+    try {
+      await client.request('initialize', VALID_INIT_2025)
+      client.notify('notifications/initialized', {})
+
+      const sRes = await client.request('tools/call', {
+        name: 'skill_search',
+        arguments: { query: 'Simulator', source: 'vault' }
+      })
+      assert.equal(sRes.msg.result.structuredContent.count, 1)
+      assert.equal(sRes.msg.result.structuredContent.hits[0].source, 'vault')
+
+      const gRes = await client.request('tools/call', {
+        name: 'skill_get',
+        arguments: { skill_id: 'orca-emulator', source: 'auto' }
+      })
+      assert.equal(gRes.msg.result.structuredContent.source, 'vault')
+      assert.match(gRes.msg.result.structuredContent.text, /Full instructions/)
+    } finally {
+      await client.close()
+    }
+
+    // Dry-run restore preview -> apply restore
+    const restorePrev = previewRestoreSkills('all', fx.opts)
+    assert.equal(restorePrev.toRestore.length, 1)
+    assert.equal(restorePrev.aliasLinksToRestore.length, 1)
+
+    const restored = restoreSkills('all', fx.opts)
+    assert.equal(restored.restored.length, 1)
+    assert.equal(restored.restoredAliasLinks.length, 1)
+    assert.equal(fs.existsSync(path.join(skillDir, 'SKILL.md')), true)
+    assert.equal(fs.existsSync(path.join(skillDir, 'references', 'sim.md')), true)
+    assert.equal(fs.lstatSync(claudeLink).isSymbolicLink(), true)
+    assert.equal(fs.existsSync(path.join(fx.vaultDir, 'skills', 'orca-emulator')), false)
+  })
+
+  test('role profile projection writes managed real copies, reports missing skills without crashing, and strictly protects unmanaged manual skills', () => {
+    const fx = createIsolatedSkillEnv()
+    seedSkill(
+      fx.globalSkillsDir,
+      'bots-group-context-discipline',
+      '---\nname: bots-group-context-discipline\ndescription: Discipline\n---\n# Discipline\nV1'
+    )
+    seedSkill(
+      fx.globalSkillsDir,
+      'tdd',
+      '---\nname: tdd\ndescription: Test Driven Development\n---\n# TDD\nBody'
+    )
+    seedSkill(
+      fx.globalSkillsDir,
+      'typescript-best-practices',
+      '---\nname: typescript-best-practices\ndescription: TS Best Practices\n---\n# TS\nGlobal version'
+    )
+    // Archive tdd to vault so projection resolves across both global and vault!
+    archiveSkills(['tdd'], fx.opts)
+
+    // Seed a bot with bot.json + a manual skill named typescript-best-practices
+    const botDir = path.join(fx.botsDir, 'builder-bot')
+    fs.mkdirSync(path.join(botDir, 'skills', 'typescript-best-practices'), { recursive: true })
+    const origBotJson = JSON.stringify({ id: 'bot-1', name: 'Builder' })
+    fs.writeFileSync(path.join(botDir, 'bot.json'), origBotJson, 'utf8')
+    fs.writeFileSync(
+      path.join(botDir, 'skills', 'typescript-best-practices', 'SKILL.md'),
+      '# My Manual TS Skill',
+      'utf8'
+    )
+
+    // Preview builder profile (bots-group-context-discipline, typescript-best-practices, tdd) + non-existent skill
+    const prev = previewBotProjection(
+      'builder-bot',
+      ['bots-group-context-discipline', 'typescript-best-practices', 'tdd', 'nonexistent-skill'],
+      'builder',
+      fx.opts
+    )
+    assert.deepEqual(prev.toAdd.map((x) => x.skillId).sort(), ['bots-group-context-discipline', 'tdd'])
+    assert.deepEqual(prev.missing, ['nonexistent-skill'])
+    assert.equal(prev.manualConflicts.length, 1)
+    assert.equal(prev.manualConflicts[0].skillId, 'typescript-best-practices')
+    assert.equal(prev.manualConflicts[0].reason, 'manual_skill_conflict')
+
+    // Apply projection
+    const applied = applyBotProjection(
+      'builder-bot',
+      ['bots-group-context-discipline', 'typescript-best-practices', 'tdd', 'nonexistent-skill'],
+      'builder',
+      fx.opts
+    )
+    assert.deepEqual(applied.added.sort(), ['bots-group-context-discipline', 'tdd'])
+    assert.equal(applied.manualConflicts.length, 1)
+
+    // Verify projected skills are real directory copies (NOT symlinks)
+    const tddDest = path.join(botDir, 'skills', 'tdd')
+    assert.equal(fs.lstatSync(tddDest).isSymbolicLink(), false)
+    assert.equal(fs.lstatSync(tddDest).isDirectory(), true)
+
+    // Verify manual skill and bot.json are completely untouched
+    assert.equal(
+      fs.readFileSync(path.join(botDir, 'skills', 'typescript-best-practices', 'SKILL.md'), 'utf8'),
+      '# My Manual TS Skill'
+    )
+    assert.equal(fs.readFileSync(path.join(botDir, 'bot.json'), 'utf8'), origBotJson)
+    assert.equal(fs.existsSync(path.join(botDir, '.agents')), false)
+
+    // Inventory distinguishes managed vs manual
+    const inv = scanSkillInventory(fx.opts)
+    const botInv = inv.bots.find((b) => b.dirName === 'builder-bot')
+    assert.ok(botInv)
+    assert.deepEqual(botInv.managedSkills.map((s) => s.skillId), ['bots-group-context-discipline', 'tdd'])
+    assert.deepEqual(botInv.manualSkills, ['typescript-best-practices'])
+
+    // Clear projection removes ONLY managed skills and preserves manual skill
+    const cleared = clearBotProjection('builder-bot', fx.opts)
+    assert.deepEqual(cleared.removed.sort(), ['bots-group-context-discipline', 'tdd'])
+    assert.deepEqual(cleared.preservedManualSkills, ['typescript-best-practices'])
+    assert.equal(fs.existsSync(tddDest), false)
+    assert.equal(
+      fs.readFileSync(path.join(botDir, 'skills', 'typescript-best-practices', 'SKILL.md'), 'utf8'),
+      '# My Manual TS Skill'
+    )
   })
 })

@@ -7,6 +7,17 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { openStore, parseMarkdownSections, resolveDbPath, type ContextHubStore } from '../mcp/store.mjs'
+import {
+  applyBotProjection,
+  archiveSkills,
+  clearBotProjection,
+  previewArchiveSkills,
+  previewBotProjection,
+  previewClearBotProjection,
+  previewRestoreSkills,
+  restoreSkills,
+  scanSkillInventory
+} from '../mcp/skills-store.mjs'
 import type {
   BotComplianceItem,
   ComplianceAudit,
@@ -14,6 +25,15 @@ import type {
   HubOverview,
   Phase1ContextFile,
   ProviderUsageSummary,
+  SkillArchiveApply,
+  SkillArchivePreview,
+  SkillClearProjectionApply,
+  SkillClearProjectionPreview,
+  SkillGovernanceInventory,
+  SkillProjectionApply,
+  SkillProjectionPreview,
+  SkillRestoreApply,
+  SkillRestorePreview,
   UsageMetrics
 } from './protocol'
 
@@ -35,6 +55,8 @@ function resolveOrcaAppDataDir(): string {
 }
 
 function resolveSkillsDir(): string {
+  const globalOverride = process.env.BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR?.trim()
+  if (globalOverride) return path.resolve(globalOverride)
   const override = process.env.BOTS_CONTEXT_HUB_SKILLS_DIR?.trim()
   return override ? path.resolve(override) : path.join(os.homedir(), '.agents', 'skills')
 }
@@ -653,9 +675,88 @@ export function buildComplianceAudit(): ComplianceAudit {
   }
 }
 
+export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
+  const inv = scanSkillInventory()
+  const activeLookup = queryActiveOrcaBots()
+
+  const bots = inv.bots.map((bot) => {
+    const matchedLive = activeLookup.available
+      ? (bot.botId ? activeLookup.byId.get(bot.botId) : undefined) ?? activeLookup.byName.get(bot.botName)
+      : undefined
+    return {
+      dirName: bot.dirName,
+      botName: matchedLive?.name ?? bot.botName,
+      botId: matchedLive?.id ?? bot.botId,
+      activeInOrca: Boolean(matchedLive),
+      profile: bot.profile,
+      managedSkills: bot.managedSkills,
+      manualSkills: bot.manualSkills
+    }
+  })
+  bots.sort((a, b) => {
+    if (a.activeInOrca !== b.activeInOrca) return a.activeInOrca ? -1 : 1
+    return a.botName.localeCompare(b.botName)
+  })
+
+  return {
+    ...inv,
+    activeBotCheckAvailable: activeLookup.available,
+    bots
+  }
+}
+
+export function previewArchiveAction(input: { skillIds: string[] }): SkillArchivePreview {
+  return previewArchiveSkills(input.skillIds)
+}
+
+export function applyArchiveAction(input: { skillIds: string[] }): SkillArchiveApply {
+  return archiveSkills(input.skillIds)
+}
+
+export function previewRestoreAction(input: { skillIds: string[] | 'all' }): SkillRestorePreview {
+  return previewRestoreSkills(input.skillIds)
+}
+
+export function applyRestoreAction(input: { skillIds: string[] | 'all' }): SkillRestoreApply {
+  return restoreSkills(input.skillIds)
+}
+
+export function previewProjectionAction(input: {
+  botDirName: string
+  profileName?: string | null
+  skillIds?: string[] | null
+}): SkillProjectionPreview {
+  return previewBotProjection(input.botDirName, input.skillIds ?? null, input.profileName ?? null)
+}
+
+export function applyProjectionAction(input: {
+  botDirName: string
+  profileName?: string | null
+  skillIds?: string[] | null
+}): SkillProjectionApply {
+  return applyBotProjection(input.botDirName, input.skillIds ?? null, input.profileName ?? null)
+}
+
+export function previewClearProjectionAction(input: { botDirName: string }): SkillClearProjectionPreview {
+  return previewClearBotProjection(input.botDirName)
+}
+
+export function applyClearProjectionAction(input: { botDirName: string }): SkillClearProjectionApply {
+  return clearBotProjection(input.botDirName)
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('hub.overview', async (input) => buildHubOverview(input))
   orca.panels.handle('hub.entryDetail', async (input) => readHubEntryDetail(input))
   orca.panels.handle('metrics.usage', async () => buildUsageMetrics())
   orca.panels.handle('compliance.audit', async () => buildComplianceAudit())
+  orca.panels.handle('skills.inventory', async () => buildSkillGovernanceInventory())
+  orca.panels.handle('skills.previewArchive', async (input) => previewArchiveAction(input))
+  orca.panels.handle('skills.archive', async (input) => applyArchiveAction(input))
+  orca.panels.handle('skills.previewRestore', async (input) => previewRestoreAction(input))
+  orca.panels.handle('skills.restore', async (input) => applyRestoreAction(input))
+  orca.panels.handle('skills.previewProjection', async (input) => previewProjectionAction(input))
+  orca.panels.handle('skills.applyProjection', async (input) => applyProjectionAction(input))
+  orca.panels.handle('skills.previewClearProjection', async (input) => previewClearProjectionAction(input))
+  orca.panels.handle('skills.clearProjection', async (input) => applyClearProjectionAction(input))
 }

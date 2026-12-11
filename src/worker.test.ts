@@ -12,6 +12,9 @@ const ENV_KEYS = [
   'BOTS_CONTEXT_HUB_BOTS_DIR',
   'BOTS_CONTEXT_HUB_ORCA_APPDATA',
   'BOTS_CONTEXT_HUB_SKILLS_DIR',
+  'BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR',
+  'BOTS_CONTEXT_HUB_ALIAS_DIRS',
+  'BOTS_CONTEXT_HUB_SKILL_VAULT',
   'BOTS_CONTEXT_HUB_ACTIVE_BOTS',
   'BOTS_CONTEXT_HUB_NOW_ISO'
 ] as const
@@ -196,4 +199,127 @@ test('Round-5: CommonMark 0.31.2 HTML Type-1/Type-6 blocks and code-span inline 
     main.hasRealDisciplineHeading('## `<!--` 群聊上下文与 Token 纪律 `-->`\n'),
     true
   )
+})
+
+test('v0.2.0 Tab 4 worker handlers: read-only inventory, dry-run archive/restore, role projection & manual conflict protection (100% isolated)', async () => {
+  const root = createTempRoot()
+  const globalSkillsDir = path.join(root, 'global-skills')
+  const aliasDir = path.join(root, 'alias-claude')
+  const vaultDir = path.join(root, 'skill-vault')
+  const botsDir = path.join(root, 'bots')
+  const dbPath = path.join(root, 'context-hub', 'hub.sqlite')
+
+  process.env.BOTS_CONTEXT_HUB_DB = dbPath
+  process.env.BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR = globalSkillsDir
+  process.env.BOTS_CONTEXT_HUB_ALIAS_DIRS = JSON.stringify([aliasDir])
+  process.env.BOTS_CONTEXT_HUB_SKILL_VAULT = vaultDir
+  process.env.BOTS_CONTEXT_HUB_BOTS_DIR = botsDir
+  process.env.BOTS_CONTEXT_HUB_ACTIVE_BOTS = JSON.stringify([{ name: 'Builder-Bot', id: 'bot-builder-1' }])
+
+  fs.mkdirSync(path.join(globalSkillsDir, 'principle-fix-root-causes'), { recursive: true })
+  fs.writeFileSync(
+    path.join(globalSkillsDir, 'principle-fix-root-causes', 'SKILL.md'),
+    '---\nname: principle-fix-root-causes\ndescription: Debug root causes\n---\n# Fix Root Causes\nBody',
+    'utf8'
+  )
+  fs.mkdirSync(path.join(globalSkillsDir, 'tdd'), { recursive: true })
+  fs.writeFileSync(
+    path.join(globalSkillsDir, 'tdd', 'SKILL.md'),
+    '---\nname: tdd\ndescription: Test driven workflow\nupstream-version: 1.0.0\n---\n# TDD\nBody',
+    'utf8'
+  )
+  fs.mkdirSync(path.join(globalSkillsDir, 'typescript-best-practices'), { recursive: true })
+  fs.writeFileSync(
+    path.join(globalSkillsDir, 'typescript-best-practices', 'SKILL.md'),
+    '---\nname: typescript-best-practices\ndescription: TS rules\nupstream-version: 1.0.0\n---\n# TS\nGlobal Body',
+    'utf8'
+  )
+  fs.mkdirSync(aliasDir, { recursive: true })
+  fs.symlinkSync(
+    path.join(globalSkillsDir, 'principle-fix-root-causes'),
+    path.join(aliasDir, 'principle-fix-root-causes'),
+    process.platform === 'win32' ? 'junction' : 'dir'
+  )
+
+  const botRoot = path.join(botsDir, 'builder')
+  fs.mkdirSync(path.join(botRoot, 'skills', 'typescript-best-practices'), { recursive: true })
+  fs.writeFileSync(path.join(botRoot, 'bot.json'), JSON.stringify({ id: 'bot-builder-1', name: 'Builder-Bot' }), 'utf8')
+  fs.writeFileSync(
+    path.join(botRoot, 'skills', 'typescript-best-practices', 'SKILL.md'),
+    '# Manual TS Skill',
+    'utf8'
+  )
+
+  const worker = await mountWorker(main)
+  try {
+    // 1. Read-only inventory must NOT create vaultDir or mutate any files
+    const inv = await worker.request('skills.inventory')
+    assert.equal(inv.globalCount, 3)
+    assert.equal(inv.vaultCount, 0)
+    assert.equal(inv.activeBotCheckAvailable, true)
+    assert.equal(inv.bots.length, 1)
+    assert.equal(inv.bots[0].activeInOrca, true)
+    assert.equal(fs.existsSync(vaultDir), false)
+
+    // 2. Dry-run archive preview does not touch disk
+    const archPreview = await worker.request('skills.previewArchive', {
+      skillIds: ['principle-fix-root-causes']
+    })
+    assert.equal(archPreview.dryRun, true)
+    assert.equal(archPreview.toArchive.length, 1)
+    assert.equal(archPreview.aliasLinksToRemove.length, 1)
+    assert.equal(fs.existsSync(vaultDir), false)
+
+    // 3. Apply archive -> moves skill & removes verified alias link
+    const archApply = await worker.request('skills.archive', {
+      skillIds: ['principle-fix-root-causes']
+    })
+    assert.equal(archApply.archived.length, 1)
+    assert.equal(archApply.removedAliasLinks.length, 1)
+    assert.equal(fs.existsSync(path.join(globalSkillsDir, 'principle-fix-root-causes')), false)
+    assert.equal(fs.existsSync(path.join(vaultDir, 'skills', 'principle-fix-root-causes', 'SKILL.md')), true)
+
+    // 4. Preview & apply role projection ('builder' includes tdd & typescript-best-practices)
+    const projPreview = await worker.request('skills.previewProjection', {
+      botDirName: 'builder',
+      profileName: 'builder'
+    })
+    assert.equal(projPreview.dryRun, true)
+    assert.deepEqual(projPreview.toAdd.map((x) => x.skillId), ['tdd'])
+    assert.equal(projPreview.manualConflicts.length, 1)
+    assert.equal(projPreview.manualConflicts[0].skillId, 'typescript-best-practices')
+
+    const projApply = await worker.request('skills.applyProjection', {
+      botDirName: 'builder',
+      profileName: 'builder'
+    })
+    assert.deepEqual(projApply.added, ['tdd'])
+    assert.equal(projApply.manualConflicts.length, 1)
+    assert.equal(
+      fs.readFileSync(path.join(botRoot, 'skills', 'typescript-best-practices', 'SKILL.md'), 'utf8'),
+      '# Manual TS Skill'
+    )
+
+    // 5. Preview & clear projection preserves manual skill
+    const clearPrev = await worker.request('skills.previewClearProjection', { botDirName: 'builder' })
+    assert.deepEqual(clearPrev.toRemove.map((x) => x.skillId), ['tdd'])
+    assert.deepEqual(clearPrev.preservedManualSkills, ['typescript-best-practices'])
+
+    const clearApply = await worker.request('skills.clearProjection', { botDirName: 'builder' })
+    assert.deepEqual(clearApply.removed, ['tdd'])
+    assert.deepEqual(clearApply.preservedManualSkills, ['typescript-best-practices'])
+
+    // 6. Preview & restore all from vault -> lossless rollback including alias junction
+    const restorePrev = await worker.request('skills.previewRestore', { skillIds: 'all' })
+    assert.equal(restorePrev.toRestore.length, 1)
+    const restoreApply = await worker.request('skills.restore', { skillIds: 'all' })
+    assert.equal(restoreApply.restored.length, 1)
+    assert.equal(restoreApply.restoredAliasLinks.length, 1)
+    assert.equal(fs.existsSync(path.join(globalSkillsDir, 'principle-fix-root-causes', 'SKILL.md')), true)
+    assert.equal(fs.lstatSync(path.join(aliasDir, 'principle-fix-root-causes')).isSymbolicLink(), true)
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
 })

@@ -139,6 +139,184 @@ export interface ComplianceAudit {
   refreshedAt: number
 }
 
+export type SkillCategory =
+  | 'pstack-principle'
+  | 'pstack-workflow'
+  | 'orca-bundled'
+  | 'bot-discipline'
+  | 'custom'
+
+export type SkillHealthStatus = 'healthy' | 'warning' | 'over_limit'
+
+export interface GlobalSkillSummary {
+  skillId: string
+  name: string
+  description: string
+  source: 'global'
+  category: SkillCategory
+  sha256: string
+  charCount: number
+  sectionCount: number
+  hasReferences: boolean
+  hasScripts: boolean
+  estimatedMetadataTokens: number
+  aliasLinks: string[]
+  upstreamVersion: string | null
+  upstreamCommit: string | null
+  updatedAt: number
+}
+
+export interface VaultSkillSummary {
+  skillId: string
+  name: string
+  description: string
+  source: 'vault'
+  category: SkillCategory
+  sha256: string
+  charCount: number
+  sectionCount: number
+  hasReferences: boolean
+  hasScripts: boolean
+  estimatedMetadataTokens: number
+  originalPath: string
+  recordedAliasLinks: string[]
+  archivedAt: number
+  upstreamVersion: string | null
+  upstreamCommit: string | null
+  updatedAt: number
+}
+
+export interface ManagedBotSkillInfo {
+  skillId: string
+  source: string
+  sha256: string | null
+  profile: string | null
+  projectedAt: number
+}
+
+export interface SkillGovernanceBotItem {
+  dirName: string
+  botName: string
+  botId: string | null
+  activeInOrca: boolean
+  profile: string | null
+  managedSkills: ManagedBotSkillInfo[]
+  manualSkills: string[]
+}
+
+export interface SkillGovernanceInventory {
+  paths: {
+    globalSkillsDir: string
+    aliasDirs: string[]
+    vaultDir: string
+    botsDir: string
+  }
+  tokenEstimateNote: string
+  healthyLimit: number
+  warnLimit: number
+  healthStatus: SkillHealthStatus
+  globalCount: number
+  vaultCount: number
+  globalEstimatedTokens: number
+  vaultEstimatedTokens: number
+  savedEstimatedTokens: number
+  categoryCounts: Record<SkillCategory, number>
+  globalSkills: GlobalSkillSummary[]
+  vaultSkills: VaultSkillSummary[]
+  profiles: Record<string, string[]>
+  activeBotCheckAvailable: boolean
+  bots: SkillGovernanceBotItem[]
+  refreshedAt: number
+}
+
+export interface SkillConflictDetail {
+  skillId: string
+  reason: string
+  path: string
+  message?: string
+}
+
+export interface SkillArchivePreview {
+  dryRun: true
+  toArchive: Array<{
+    skillId: string
+    name: string
+    category: SkillCategory
+    sourcePath: string
+    vaultPath: string
+    sha256: string
+    estimatedMetadataTokens: number
+    aliasLinks: string[]
+  }>
+  aliasLinksToRemove: Array<{ skillId: string; linkPath: string; aliasDir: string }>
+  conflicts: SkillConflictDetail[]
+  estimatedSavedTokens: number
+}
+
+export interface SkillArchiveApply {
+  dryRun: false
+  archived: Array<{ skillId: string; vaultPath: string; sha256: string; archivedAt: number }>
+  removedAliasLinks: string[]
+  conflicts: SkillConflictDetail[]
+  estimatedSavedTokens: number
+}
+
+export interface SkillRestorePreview {
+  dryRun: true
+  toRestore: Array<{
+    skillId: string
+    vaultPath: string
+    destGlobalPath: string
+    aliasLinks: string[]
+  }>
+  aliasLinksToRestore: Array<{ skillId: string; linkPath: string }>
+  conflicts: SkillConflictDetail[]
+}
+
+export interface SkillRestoreApply {
+  dryRun: false
+  restored: Array<{ skillId: string; destGlobalPath: string; sha256: string }>
+  restoredAliasLinks: string[]
+  conflicts: SkillConflictDetail[]
+}
+
+export interface SkillProjectionPreview {
+  dryRun: true
+  botDirName: string
+  profileName: string | null
+  toAdd: Array<{ skillId: string; source: 'vault' | 'global'; sha256: string; destPath: string }>
+  toUpdate: Array<{ skillId: string; source: 'vault' | 'global'; sha256: string; destPath: string }>
+  toKeep: Array<{ skillId: string; source: 'vault' | 'global'; sha256: string; destPath: string }>
+  toRemove: Array<{ skillId: string; destPath: string }>
+  missing: string[]
+  manualConflicts: SkillConflictDetail[]
+}
+
+export interface SkillProjectionApply {
+  dryRun: false
+  botDirName: string
+  profileName: string | null
+  added: string[]
+  updated: string[]
+  removed: string[]
+  missing: string[]
+  manualConflicts: SkillConflictDetail[]
+}
+
+export interface SkillClearProjectionPreview {
+  dryRun: true
+  botDirName: string
+  toRemove: Array<{ skillId: string; destPath: string }>
+  preservedManualSkills: string[]
+}
+
+export interface SkillClearProjectionApply {
+  dryRun: false
+  botDirName: string
+  removed: string[]
+  preservedManualSkills: string[]
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'hub.overview': {
@@ -151,5 +329,38 @@ declare module 'orca' {
     }
     'metrics.usage': { output: UsageMetrics }
     'compliance.audit': { output: ComplianceAudit }
+    'skills.inventory': { output: SkillGovernanceInventory }
+    'skills.previewArchive': {
+      input: { skillIds: string[] }
+      output: SkillArchivePreview
+    }
+    'skills.archive': {
+      input: { skillIds: string[] }
+      output: SkillArchiveApply
+    }
+    'skills.previewRestore': {
+      input: { skillIds: string[] | 'all' }
+      output: SkillRestorePreview
+    }
+    'skills.restore': {
+      input: { skillIds: string[] | 'all' }
+      output: SkillRestoreApply
+    }
+    'skills.previewProjection': {
+      input: { botDirName: string; profileName?: string | null; skillIds?: string[] | null }
+      output: SkillProjectionPreview
+    }
+    'skills.applyProjection': {
+      input: { botDirName: string; profileName?: string | null; skillIds?: string[] | null }
+      output: SkillProjectionApply
+    }
+    'skills.previewClearProjection': {
+      input: { botDirName: string }
+      output: SkillClearProjectionPreview
+    }
+    'skills.clearProjection': {
+      input: { botDirName: string }
+      output: SkillClearProjectionApply
+    }
   }
 }

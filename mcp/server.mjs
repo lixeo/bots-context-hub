@@ -21,9 +21,16 @@ import {
   safeSliceRange
 } from './store.mjs'
 
+import {
+  getSkillContent,
+  searchSkills,
+  SKILL_CATEGORIES,
+  SKILL_ID_RE
+} from './skills-store.mjs'
+
 export const SERVER_INFO = {
   name: 'bots-context-hub',
-  version: '0.1.0'
+  version: '0.2.0'
 }
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2024-11-05']
@@ -150,6 +157,85 @@ export const TOOLS = [
       required: ['scope', 'expected_version'],
       additionalProperties: false
     }
+  },
+  {
+    name: 'skill_search',
+    description:
+      'Search across archived Vault and Global skills by English keywords, Chinese/CJK literals, or category, returning compact metadata summaries without full SKILL.md bodies.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          minLength: 1,
+          maxLength: MAX_QUERY_CHARS,
+          description: 'Search query (supports English keywords, Chinese/CJK literals, and skill IDs).'
+        },
+        source: {
+          type: 'string',
+          enum: ['all', 'vault', 'global'],
+          description: 'Optional inventory source filter (default "all").'
+        },
+        category: {
+          type: 'string',
+          enum: Array.from(SKILL_CATEGORIES),
+          description: 'Optional skill category filter.'
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 10,
+          description: 'Maximum hits to return (default 5, max 10).'
+        }
+      },
+      required: ['query'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'skill_get',
+    description:
+      'Load a specific skill SKILL.md or references/<rel>.md file on demand from Vault or Global storage by 1-based section integer, heading keyword, or UTF-16 offset with hard output budget truncation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        skill_id: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          pattern: SKILL_ID_RE.source,
+          description: 'Skill directory slug ID (e.g., "principle-fix-root-causes").'
+        },
+        source: {
+          type: 'string',
+          enum: ['auto', 'vault', 'global'],
+          description: 'Where to resolve the skill from (default "auto": vault first, then global).'
+        },
+        section: {
+          oneOf: [{ type: 'integer', minimum: 1 }, { type: 'string', minLength: 1 }],
+          description: 'Optional 1-based section integer or heading keyword string.'
+        },
+        reference_path: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 256,
+          description: 'Optional relative Markdown path inside the skill references/ directory (e.g., "references/guide.md").'
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional UTF-16 character offset within the document or selected section.'
+        },
+        max_chars: {
+          type: 'integer',
+          minimum: 1,
+          maximum: HARD_MAX_CHARS,
+          description: `Maximum characters to return (default ${DEFAULT_MAX_CHARS}, hard cap ${HARD_MAX_CHARS}).`
+        }
+      },
+      required: ['skill_id'],
+      additionalProperties: false
+    }
   }
 ]
 
@@ -171,7 +257,7 @@ function safeFallbackId(id) {
   return isValidMcpRequestId(id) ? id : null
 }
 
-export function callTool(store, name, args) {
+export function callTool(store, name, args, skillOptions = undefined) {
   const safeArgs = args === undefined ? {} : args
   if (!isPlainObject(safeArgs)) {
     throw createStoreError('INVALID_PARAMS', 'Tool arguments must be a JSON object')
@@ -189,6 +275,10 @@ export function callTool(store, name, args) {
       return store.getSsot(safeArgs)
     case 'ctx_ssot_patch':
       return store.patchSsot(safeArgs)
+    case 'skill_search':
+      return searchSkills(safeArgs, skillOptions)
+    case 'skill_get':
+      return getSkillContent(safeArgs, skillOptions)
     default:
       throw createStoreError('UNKNOWN_TOOL', `Unknown tool: ${name}`)
   }
@@ -238,13 +328,18 @@ function fitToolResultToWireBudget(toolName, id, resultObj, useStructured, frami
     return encodeWireFrame(env, framing).length <= maxBytes
   }
 
-  if (toolName === 'ctx_get') {
+  if (toolName === 'ctx_get' || toolName === 'skill_get') {
     const working = { ...resultObj }
-    // First shrink sections/summary if they alone consume too much budget.
+    // First shrink sections/summary/description if they alone consume too much budget.
     if (!fits({ ...working, text: '' })) {
       working.sections = []
       working.sections_truncated = working.total_sections > 0
-      working.summary = ''
+      if (toolName === 'ctx_get') {
+        working.summary = ''
+      } else {
+        working.description = ''
+        working.references = []
+      }
     }
     const origText = String(working.text || '')
     let lo = 0
@@ -259,7 +354,7 @@ function fitToolResultToWireBudget(toolName, id, resultObj, useStructured, frami
         returned_chars: sliced.length,
         truncated: true,
         next_offset: nextOff,
-        truncation_notice: `Truncated to fit wire budget (${sliced.length} of ${working.section_chars} chars shown). Call ctx_get with offset=${nextOff} to continue.`
+        truncation_notice: `Truncated to fit wire budget (${sliced.length} of ${working.section_chars} chars shown). Call ${toolName} with offset=${nextOff} to continue.`
       }
       if (fits(cand)) {
         lo = mid
@@ -275,7 +370,7 @@ function fitToolResultToWireBudget(toolName, id, resultObj, useStructured, frami
       returned_chars: finalText.length,
       truncated: true,
       next_offset: nextOff,
-      truncation_notice: `Truncated to fit wire budget (${finalText.length} of ${working.section_chars} chars shown). Call ctx_get with offset=${nextOff} to continue.`
+      truncation_notice: `Truncated to fit wire budget (${finalText.length} of ${working.section_chars} chars shown). Call ${toolName} with offset=${nextOff} to continue.`
     }
     return buildToolSuccessEnvelope(id, finalObj, useStructured)
   }
@@ -329,7 +424,7 @@ function fitToolResultToWireBudget(toolName, id, resultObj, useStructured, frami
     }
   }
 
-  if (toolName === 'ctx_search') {
+  if (toolName === 'ctx_search' || toolName === 'skill_search') {
     const hits = Array.isArray(resultObj.hits) ? resultObj.hits.slice() : []
     while (hits.length > 1) {
       hits.pop()
@@ -337,7 +432,10 @@ function fitToolResultToWireBudget(toolName, id, resultObj, useStructured, frami
       if (fits(cand)) return buildToolSuccessEnvelope(id, cand, useStructured)
     }
     if (hits.length === 1) {
-      const single = { ...hits[0], snippet: safeSliceRange(String(hits[0].snippet || ''), 0, 120).text }
+      const single =
+        toolName === 'ctx_search'
+          ? { ...hits[0], snippet: safeSliceRange(String(hits[0].snippet || ''), 0, 120).text }
+          : { ...hits[0], description: safeSliceRange(String(hits[0].description || ''), 0, 120).text }
       const cand = { ...resultObj, hits: [single], count: 1, truncated_by_budget: true }
       if (fits(cand)) return buildToolSuccessEnvelope(id, cand, useStructured)
     }
@@ -526,7 +624,7 @@ export function handleJsonRpcMessage(store, message, session = createSessionStat
           }
         }
         try {
-          const result = callTool(store, toolName, toolArgs ?? {})
+          const result = callTool(store, toolName, toolArgs ?? {}, options.skillStoreOptions)
           const useStructured = supportsStructuredContent(session.negotiatedProtocolVersion)
           return fitToolResultToWireBudget(
             toolName,
@@ -712,6 +810,7 @@ export function startStdioServer(options = {}) {
   const input = options.input ?? process.stdin
   const output = options.output ?? process.stdout
   const maxResponseFrameBytes = options.maxResponseFrameBytes ?? MAX_RESPONSE_FRAME_BYTES
+  const skillStoreOptions = options.skillStoreOptions
   const onFatalClose = typeof options.onFatalClose === 'function' ? options.onFatalClose : null
   const store = options.store ?? openStore({ dbPath: options.dbPath })
   const ownsStore = !options.store
@@ -922,7 +1021,7 @@ export function startStdioServer(options = {}) {
 
       const responses = []
       for (const item of parsed) {
-        const res = handleJsonRpcMessage(store, item, session, { framing, maxResponseFrameBytes })
+        const res = handleJsonRpcMessage(store, item, session, { framing, maxResponseFrameBytes, skillStoreOptions })
         if (res !== null) responses.push(res)
       }
       if (responses.length > 0) {
@@ -931,7 +1030,7 @@ export function startStdioServer(options = {}) {
       return
     }
 
-    const response = handleJsonRpcMessage(store, parsed, session, { framing, maxResponseFrameBytes })
+    const response = handleJsonRpcMessage(store, parsed, session, { framing, maxResponseFrameBytes, skillStoreOptions })
     if (response !== null) {
       enqueuePayload(response, framing)
     }

@@ -2,7 +2,13 @@
 // error-state switch-to-all recovery, __all__ scope namespace isolation, and hiding disk bot commands when CLI unavailable/empty.
 import { afterEach, assert, hostError, mockHost, mount, stored, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
-import type { ComplianceAudit, HubEntryDetail, HubOverview, UsageMetrics } from './protocol'
+import type {
+  ComplianceAudit,
+  HubEntryDetail,
+  HubOverview,
+  SkillGovernanceInventory,
+  UsageMetrics
+} from './protocol'
 
 let view: TestPanel | undefined
 afterEach(async () => {
@@ -51,6 +57,40 @@ const usageFixture: UsageMetrics = {
   globalSkillsThreshold: 30,
   globalSkillsWarning: false,
   skillsDir: 'C:/tmp/skills',
+  refreshedAt: 1796890000000
+}
+
+const emptySkillsFixture: SkillGovernanceInventory = {
+  paths: {
+    globalSkillsDir: 'C:/tmp/skills',
+    aliasDirs: [],
+    vaultDir: 'C:/tmp/vault',
+    botsDir: 'C:/tmp/bots'
+  },
+  tokenEstimateNote: '元数据库存估算口径：Math.round(nonCjk / 4 + cjk)',
+  healthyLimit: 12,
+  warnLimit: 30,
+  healthStatus: 'healthy',
+  globalCount: 0,
+  vaultCount: 0,
+  globalEstimatedTokens: 0,
+  vaultEstimatedTokens: 0,
+  savedEstimatedTokens: 0,
+  categoryCounts: {
+    'pstack-principle': 0,
+    'pstack-workflow': 0,
+    'orca-bundled': 0,
+    'bot-discipline': 0,
+    custom: 0
+  },
+  globalSkills: [],
+  vaultSkills: [],
+  profiles: {
+    'group-common': ['bots-group-context-discipline'],
+    builder: ['bots-group-context-discipline', 'typescript-best-practices', 'tdd']
+  },
+  activeBotCheckAvailable: false,
+  bots: [],
   refreshedAt: 1796890000000
 }
 
@@ -187,7 +227,8 @@ test('P1-10: byte-trimmed 9-entry scope shows next page, irregular offset stack 
           mcpServerPath: 'C:/repo/mcp/server.mjs',
           registerCommandExample: "orca bot tools add 'node' --name bots-context-hub --bot '<bot>' --environment local",
           refreshedAt: 1
-        }) satisfies ComplianceAudit
+        }) satisfies ComplianceAudit,
+      'skills.inventory': () => emptySkillsFixture
     }
   })
 
@@ -282,7 +323,8 @@ test('Round-4: persisted selectedScope v2 migration (all / scope:long9 / __all__
             mcpServerPath: 'C:/repo/mcp/server.mjs',
             registerCommandExample: "orca bot tools add 'node' --name bots-context-hub --bot '<bot>' --environment local",
             refreshedAt: 1
-          }) satisfies ComplianceAudit
+          }) satisfies ComplianceAudit,
+        'skills.inventory': () => emptySkillsFixture
       }
     })
 
@@ -333,6 +375,272 @@ test('Round-4: persisted selectedScope v2 migration (all / scope:long9 / __all__
   assert.ok(view.find({ text: '上一批' }))
   await view.press({ text: '回到首批' })
   assert.ok(view.find({ text: 'ctx://all/item-0' }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('v0.2.0 Tab 4: dry-run preview before archive confirm, role projection confirm, and multi-tab fault isolation', async () => {
+  const archiveCalls: string[][] = []
+  const projectionCalls: Array<{ botDirName: string; profileName?: string | null }> = []
+
+  const skillsInv: SkillGovernanceInventory = {
+    ...emptySkillsFixture,
+    healthStatus: 'warning',
+    globalCount: 14,
+    globalEstimatedTokens: 420,
+    categoryCounts: {
+      'pstack-principle': 1,
+      'pstack-workflow': 1,
+      'orca-bundled': 0,
+      'bot-discipline': 0,
+      custom: 0
+    },
+    globalSkills: [
+      {
+        skillId: 'principle-fix-root-causes',
+        name: 'principle-fix-root-causes',
+        description: 'Fix root causes',
+        source: 'global',
+        category: 'pstack-principle',
+        sha256: 'abc',
+        charCount: 400,
+        sectionCount: 2,
+        hasReferences: false,
+        hasScripts: false,
+        estimatedMetadataTokens: 25,
+        aliasLinks: ['C:/tmp/claude/principle-fix-root-causes'],
+        upstreamVersion: '1.0.0',
+        upstreamCommit: null,
+        updatedAt: 1
+      }
+    ],
+    activeBotCheckAvailable: true,
+    bots: [
+      {
+        dirName: 'builder',
+        botName: 'Builder-Bot',
+        botId: 'bot-builder-1',
+        activeInOrca: true,
+        profile: null,
+        managedSkills: [],
+        manualSkills: ['typescript-best-practices']
+      }
+    ]
+  }
+
+  const host = mockHost({
+    requests: {
+      'hub.overview': () =>
+        ({
+          dbPath: 'C:/tmp/hub.sqlite',
+          dbExists: true,
+          scopeFilter: null,
+          scopes: ['demo'],
+          ssots: [],
+          entries: [
+            {
+              handle: 'ctx://demo/item-1',
+              scope: 'demo',
+              key: 'item-1',
+              title: 'Demo Doc',
+              summary: 'Summary',
+              char_count: 100,
+              section_count: 1,
+              author_bot: null,
+              item_ref: null,
+              created_at: 1,
+              updated_at: 1,
+              estimated_saved_chars: 50
+            }
+          ],
+          entriesOffset: 0,
+          entriesLimit: 50,
+          entriesHasMore: false,
+          entriesNextOffset: null,
+          totalEntries: 1,
+          totalChars: 100,
+          estimatedSavedChars: 50,
+          phase1Files: [],
+          refreshedAt: 1
+        }) satisfies HubOverview,
+      'hub.entryDetail': (input: { handle: string }) => makeDetail(input.handle),
+      'metrics.usage': () => usageFixture,
+      'compliance.audit': () =>
+        ({
+          botsDir: 'C:/tmp/bots',
+          botsDirExists: true,
+          activeBotCheckAvailable: true,
+          totalBots: 1,
+          activeBots: 1,
+          compliantBots: 1,
+          bots: [],
+          mcpServerPath: 'C:/repo/mcp/server.mjs',
+          registerCommandExample: "orca bot tools add 'node' --name bots-context-hub --bot 'bot-builder-1' --environment local",
+          refreshedAt: 1
+        }) satisfies ComplianceAudit,
+      'skills.inventory': () => skillsInv,
+      'skills.previewArchive': (input: { skillIds: string[] }) => ({
+        dryRun: true as const,
+        toArchive: input.skillIds.map((skillId) => ({
+          skillId,
+          name: skillId,
+          category: 'pstack-principle' as const,
+          sourcePath: `C:/tmp/skills/${skillId}`,
+          vaultPath: `C:/tmp/vault/skills/${skillId}`,
+          sha256: 'abc',
+          estimatedMetadataTokens: 25,
+          aliasLinks: [`C:/tmp/claude/${skillId}`]
+        })),
+        aliasLinksToRemove: [
+          {
+            skillId: 'principle-fix-root-causes',
+            linkPath: 'C:/tmp/claude/principle-fix-root-causes',
+            aliasDir: 'C:/tmp/claude'
+          }
+        ],
+        conflicts: [],
+        estimatedSavedTokens: 25
+      }),
+      'skills.archive': (input: { skillIds: string[] }) => {
+        archiveCalls.push(input.skillIds)
+        return {
+          dryRun: false as const,
+          archived: input.skillIds.map((skillId) => ({
+            skillId,
+            vaultPath: `C:/tmp/vault/skills/${skillId}`,
+            sha256: 'abc',
+            archivedAt: 2
+          })),
+          removedAliasLinks: ['C:/tmp/claude/principle-fix-root-causes'],
+          conflicts: [],
+          estimatedSavedTokens: 25
+        }
+      },
+      'skills.previewProjection': (input: { botDirName: string; profileName?: string | null }) => ({
+        dryRun: true as const,
+        botDirName: input.botDirName,
+        profileName: input.profileName ?? null,
+        toAdd: [{ skillId: 'tdd', source: 'global' as const, sha256: 'tdd1', destPath: 'C:/tmp/bots/builder/skills/tdd' }],
+        toUpdate: [],
+        toKeep: [],
+        toRemove: [],
+        missing: [],
+        manualConflicts: [
+          {
+            skillId: 'typescript-best-practices',
+            reason: 'manual_skill_conflict',
+            path: 'C:/tmp/bots/builder/skills/typescript-best-practices'
+          }
+        ]
+      }),
+      'skills.applyProjection': (input: { botDirName: string; profileName?: string | null }) => {
+        projectionCalls.push(input)
+        return {
+          dryRun: false as const,
+          botDirName: input.botDirName,
+          profileName: input.profileName ?? null,
+          added: ['tdd'],
+          updated: [],
+          removed: [],
+          missing: [],
+          manualConflicts: [
+            {
+              skillId: 'typescript-best-practices',
+              reason: 'manual_skill_conflict',
+              path: 'C:/tmp/bots/builder/skills/typescript-best-practices'
+            }
+          ]
+        }
+      }
+    }
+  })
+
+  view = await mount(panel, { host, persisted: { plugin: { activeTab: stored('skills', 1) } } })
+
+  // 1. Quick-select principles + Dry-Run preview: MUST NOT call skills.archive yet!
+  await view.press({ text: '全部 principle-*' })
+  await view.press({ text: '预览归档 Diff' })
+  assert.equal(archiveCalls.length, 0)
+  assert.ok(view.find({ text: /Dry-Run 归档预览/ }))
+
+  // 2. Confirm archive -> calls skills.archive with exact IDs
+  await view.press({ text: '确认归档到 Vault' })
+  assert.deepEqual(archiveCalls, [['principle-fix-root-causes']])
+  assert.ok(view.find({ text: /已归档 1 项到 Vault/ }))
+
+  // 3. Role projection Dry-Run preview -> shows manual conflict -> Confirm applies projection
+  await view.press({ text: '预览投影 Diff' })
+  assert.equal(projectionCalls.length, 0)
+  assert.ok(view.find({ text: /手工技能冲突（拒绝覆盖）：typescript-best-practices/ }))
+  await view.press({ text: '确认应用投影' })
+  assert.equal(projectionCalls.length, 1)
+  assert.equal(projectionCalls[0].botDirName, 'builder')
+  await view.unmount()
+
+  // 4. Multi-tab fault isolation: skills.inventory failure MUST NOT break Tab 1!
+  const faultHost = mockHost({
+    requests: {
+      'hub.overview': () =>
+        ({
+          dbPath: 'C:/tmp/hub.sqlite',
+          dbExists: true,
+          scopeFilter: null,
+          scopes: ['demo'],
+          ssots: [],
+          entries: [
+            {
+              handle: 'ctx://demo/item-1',
+              scope: 'demo',
+              key: 'item-1',
+              title: 'Healthy Tab 1 Entry',
+              summary: 'Summary',
+              char_count: 100,
+              section_count: 1,
+              author_bot: null,
+              item_ref: null,
+              created_at: 1,
+              updated_at: 1,
+              estimated_saved_chars: 50
+            }
+          ],
+          entriesOffset: 0,
+          entriesLimit: 50,
+          entriesHasMore: false,
+          entriesNextOffset: null,
+          totalEntries: 1,
+          totalChars: 100,
+          estimatedSavedChars: 50,
+          phase1Files: [],
+          refreshedAt: 1
+        }) satisfies HubOverview,
+      'hub.entryDetail': (input: { handle: string }) => makeDetail(input.handle),
+      'metrics.usage': () => usageFixture,
+      'compliance.audit': () =>
+        ({
+          botsDir: 'C:/tmp/bots',
+          botsDirExists: false,
+          activeBotCheckAvailable: false,
+          totalBots: 0,
+          activeBots: 0,
+          compliantBots: 0,
+          bots: [],
+          mcpServerPath: 'C:/repo/mcp/server.mjs',
+          registerCommandExample: "orca bot tools add 'node' --name bots-context-hub --bot '<bot>' --environment local",
+          refreshedAt: 1
+        }) satisfies ComplianceAudit,
+      'skills.inventory': () => {
+        throw hostError('action_failed', 'Tab 4 isolated boom')
+      }
+    }
+  })
+
+  view = await mount(panel, { host: faultHost, persisted: { plugin: { activeTab: stored('hub', 1) } } })
+  assert.ok(view.find({ text: 'ctx://demo/item-1' }))
+  await view.unmount()
+
+  view = await mount(panel, { host: faultHost, persisted: { plugin: { activeTab: stored('skills', 1) } } })
+  assert.ok(view.find({ text: /Skill 盘点加载失败/ }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])

@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "bots-context-hub",
   "name": "Bots Context Hub",
-  "version": "0.1.0",
-  "description": "L3 Context Hub MCP Server and read-only Orca sidebar panel for shared ctx:// entries, SSOT, token/cache health, and bot L1 compliance.",
+  "version": "0.2.0",
+  "description": "L3 Context Hub MCP Server and Orca sidebar panel for shared ctx:// entries, SSOT, token/cache health, bot L1 compliance, and 3-tier Skill Governance with Vault archive/rollback and role projection.",
   "engines": {
     "orca": ">=1.4.246"
   },

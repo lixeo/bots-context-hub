@@ -1,6 +1,12 @@
 // `orca plugin check` renders the panel across normal, empty, and error states.
 import { defineCheck, hostError } from 'orca/testing'
-import type { ComplianceAudit, HubEntryDetail, HubOverview, UsageMetrics } from './protocol'
+import type {
+  ComplianceAudit,
+  HubEntryDetail,
+  HubOverview,
+  SkillGovernanceInventory,
+  UsageMetrics
+} from './protocol'
 
 const sampleOverview: HubOverview = {
   dbPath: 'C:/Users/demo/.orca/context-hub/hub.sqlite',
@@ -241,20 +247,167 @@ const emptyCompliance: ComplianceAudit = {
   refreshedAt: 1796890000000
 }
 
+const sampleSkillInventory: SkillGovernanceInventory = {
+  paths: {
+    globalSkillsDir: 'C:/Users/demo/.agents/skills',
+    aliasDirs: ['C:/Users/demo/.claude/skills', 'C:/Users/demo/.gemini/config/skills'],
+    vaultDir: 'C:/Users/demo/.orca/skill-vault',
+    botsDir: 'C:/Users/demo/.orca/bots'
+  },
+  tokenEstimateNote: '元数据库存估算口径：Math.round(nonCjk / 4 + cjk)（基于 name + description）',
+  healthyLimit: 12,
+  warnLimit: 30,
+  healthStatus: 'warning',
+  globalCount: 15,
+  vaultCount: 1,
+  globalEstimatedTokens: 640,
+  vaultEstimatedTokens: 48,
+  savedEstimatedTokens: 48,
+  categoryCounts: {
+    'pstack-principle': 8,
+    'pstack-workflow': 3,
+    'orca-bundled': 2,
+    'bot-discipline': 1,
+    custom: 1
+  },
+  globalSkills: [
+    {
+      skillId: 'principle-fix-root-causes',
+      name: 'principle-fix-root-causes',
+      description: 'Apply when debugging. Trace each symptom back to the first place the system went wrong.',
+      source: 'global',
+      category: 'pstack-principle',
+      sha256: 'abc123',
+      charCount: 1200,
+      sectionCount: 3,
+      hasReferences: false,
+      hasScripts: false,
+      estimatedMetadataTokens: 32,
+      aliasLinks: ['C:/Users/demo/.claude/skills/principle-fix-root-causes'],
+      upstreamVersion: '1.0.0',
+      upstreamCommit: null,
+      updatedAt: 1796890000000
+    },
+    {
+      skillId: 'bots-group-context-discipline',
+      name: 'bots-group-context-discipline',
+      description: '群聊上下文与 Token 纪律规范',
+      source: 'global',
+      category: 'bot-discipline',
+      sha256: 'def456',
+      charCount: 1800,
+      sectionCount: 4,
+      hasReferences: true,
+      hasScripts: false,
+      estimatedMetadataTokens: 28,
+      aliasLinks: [],
+      upstreamVersion: null,
+      upstreamCommit: null,
+      updatedAt: 1796890000000
+    }
+  ],
+  vaultSkills: [
+    {
+      skillId: 'orca-emulator',
+      name: 'orca-emulator',
+      description: 'iOS Simulator control from inside Orca.',
+      source: 'vault',
+      category: 'orca-bundled',
+      sha256: 'ghi789',
+      charCount: 2400,
+      sectionCount: 3,
+      hasReferences: false,
+      hasScripts: false,
+      estimatedMetadataTokens: 48,
+      originalPath: 'C:/Users/demo/.agents/skills/orca-emulator',
+      recordedAliasLinks: ['C:/Users/demo/.claude/skills/orca-emulator'],
+      archivedAt: 1796885000000,
+      upstreamVersion: null,
+      upstreamCommit: null,
+      updatedAt: 1796885000000
+    }
+  ],
+  profiles: {
+    'group-common': ['bots-group-context-discipline'],
+    lead: ['bots-group-context-discipline', 'architect', 'plan'],
+    researcher: ['bots-group-context-discipline', 'how', 'why'],
+    builder: ['bots-group-context-discipline', 'typescript-best-practices', 'tdd'],
+    reviewer: ['bots-group-context-discipline', 'interrogate', 'blast-radius'],
+    verifier: ['bots-group-context-discipline', 'tdd', 'benchmark-checklist']
+  },
+  activeBotCheckAvailable: true,
+  bots: [
+    {
+      dirName: 'codex',
+      botName: 'Reviewer-Bot',
+      botId: 'bot-codex-1',
+      activeInOrca: true,
+      profile: 'reviewer',
+      managedSkills: [
+        {
+          skillId: 'bots-group-context-discipline',
+          source: 'global',
+          sha256: 'def456',
+          profile: 'reviewer',
+          projectedAt: 1796889000000
+        }
+      ],
+      manualSkills: ['custom-manual-skill']
+    }
+  ],
+  refreshedAt: 1796890000000
+}
+
+const emptySkillInventory: SkillGovernanceInventory = {
+  paths: {
+    globalSkillsDir: 'C:/Users/demo/.agents/skills',
+    aliasDirs: [],
+    vaultDir: 'C:/Users/demo/.orca/skill-vault',
+    botsDir: 'C:/Users/demo/.orca/bots'
+  },
+  tokenEstimateNote: '元数据库存估算口径：Math.round(nonCjk / 4 + cjk)（基于 name + description）',
+  healthyLimit: 12,
+  warnLimit: 30,
+  healthStatus: 'healthy',
+  globalCount: 0,
+  vaultCount: 0,
+  globalEstimatedTokens: 0,
+  vaultEstimatedTokens: 0,
+  savedEstimatedTokens: 0,
+  categoryCounts: {
+    'pstack-principle': 0,
+    'pstack-workflow': 0,
+    'orca-bundled': 0,
+    'bot-discipline': 0,
+    custom: 0
+  },
+  globalSkills: [],
+  vaultSkills: [],
+  profiles: {
+    'group-common': ['bots-group-context-discipline'],
+    builder: ['bots-group-context-discipline', 'typescript-best-practices', 'tdd']
+  },
+  activeBotCheckAvailable: false,
+  bots: [],
+  refreshedAt: 1796890000000
+}
+
 export default defineCheck({
   loaded: {
     requests: {
       'hub.overview': () => sampleOverview,
       'hub.entryDetail': () => sampleDetail,
       'metrics.usage': () => sampleUsage,
-      'compliance.audit': () => sampleCompliance
+      'compliance.audit': () => sampleCompliance,
+      'skills.inventory': () => sampleSkillInventory
     }
   },
   empty: {
     requests: {
       'hub.overview': () => emptyOverview,
       'metrics.usage': () => emptyUsage,
-      'compliance.audit': () => emptyCompliance
+      'compliance.audit': () => emptyCompliance,
+      'skills.inventory': () => emptySkillInventory
     }
   },
   error: {
@@ -263,7 +416,10 @@ export default defineCheck({
         throw hostError('action_failed', 'Simulated SQLite read failure')
       },
       'metrics.usage': () => sampleUsage,
-      'compliance.audit': () => sampleCompliance
+      'compliance.audit': () => sampleCompliance,
+      'skills.inventory': () => {
+        throw hostError('action_failed', 'Simulated skill inventory read failure')
+      }
     }
   }
 })

@@ -66,12 +66,11 @@ L1 控制群消息膨胀，L2 则保护单次对话与多轮推理的 **Prompt C
 /compact 仅保留当前议题的目标、已拍板决策、SSOT 句柄与关键证据路径以及未闭环阻塞项，丢弃已结束的中间搜索与试错细节。
 ```
 
-### 2.4 全局 Skills 瘦身指引（阈值 ≤ 30）
+### 2.4 三层 Skill 治理与全局瘦身指引（v0.2.0）
 
-全局 `~/.agents/skills/` 中的技能元数据会随会话注入模型上下文，数量过多会拉高每轮固定 Token 基线并稀释触发准确度：
+全局 `~/.agents/skills/` 中的技能元数据会随会话注入模型上下文，数量过多会拉高每轮固定 Token 基线并稀释触发准确度。v0.2.0 引入 **三层 Skill 治理** 与 **MCP 按需懒加载**：
 
-- **体检阈值**：`bots-context-hub` 侧边栏 **Tab 2 · Token 体检** 默认以 **30 个全局 Skill** 作为告警阈值（`> 30` 时给出瘦身提示）。
-- **瘦身动作**：
-  1. 清理长期未调用的实验性或重复技能，归档到独立备份目录而非留在 `~/.agents/skills/`。
-  2. 将仅服务于单个项目的规范下沉为项目级技能，或仅保留给对应 Bot 的 `~/.orca/bots/<bot-name>/skills/`。
-  3. 精简高频技能的 `description` 与入口正文，将大段参考材料拆分至 `references/` 按需读取。
+- **Tier 0 · 全局核心（建议 ≤ 12 项；13–30 提醒；> 30 超标）**：仅保留高频跨项目通用技能，降低每轮系统提示基线。
+- **Tier 1 · Bot 角色受管实副本投影**：在侧边栏 **Tab 4 · Skill 治理** 中按角色模板（`group-common` / `lead` / `researcher` / `builder` / `reviewer` / `verifier`）向活跃 Bot 的 `~/.orca/bots/<bot-name>/skills/<skill-id>/` 写入受管真实目录副本，并由 `.orca-skill-managed.json` 登记托管清单；遇到未登记的同名手工技能严格拒绝覆盖，绝不触碰 `bot.json` 或 Orca 自管链接目录。
+- **Tier 2 · `~/.orca/skill-vault` 归档与一键无损回滚**：将低频技能（如 `principle-*` 或低频平台技能）经 Dry-Run 预览确认后归档至 Vault，自动记录原路径与 `~/.claude/skills`、`~/.gemini/config/skills` 中的已核验别名链接，随时可单条或一键全量无损回滚。
+- **MCP 懒加载兜底**：归档至 Vault 的技能无需常驻全局目录，Bot 可在需要时通过 `skill_search` 检索摘要、再用 `skill_get` 按章节或 `references/<rel>.md` 分段按需加载。

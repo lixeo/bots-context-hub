@@ -4,7 +4,7 @@
 
 - **L1（群聊表达纪律）**：≤ 400 字群内微格式、`SOUL.md` 标准条款与通用协作 Skill（[SKILL.md](skills/bots-group-context-discipline/SKILL.md)）。
 - **L2（会话与缓存护航）**：Prompt Cache 护航、`host-idle-compaction`、里程碑 `/compact` 与全局 Skills 瘦身（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
-- **L3（共享上下文中枢）**：零第三方依赖的 **Stdio MCP Server** + **Orca `worker-panel` 只读侧边栏插件**，基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
+- **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.2.0**（默认只读、Dry-Run 预览确认后写入），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
 
 > 实测数据与已知边界见 [实测验证摘要](docs/validation-summary.md)（单测 9/9、插件测试 14/14；跨 Antigravity / Codex / Claude 三运行时 69K 行 Rust 实战群发压缩率 97.1%，MCP 工具固定开销 1,082 tokens）。
 
@@ -24,12 +24,14 @@ bots-context-hub/
 ├── mcp/
 │   ├── store.mjs                # 共享纯 ESM SQLite 存储层（WAL + busy_timeout + FTS5/字面混合检索 + SSOT 乐观锁 + CommonMark 章节切分）
 │   ├── store.d.mts              # 供 src/worker.ts 复用的 ESM TypeScript 类型声明
-│   ├── server.mjs               # 纯标准库 JSON-RPC 2.0 Stdio MCP Server（支持 2025-06-18 / 2024-11-05，严格 64 KiB 整帧预算与单 drain 背压）
-│   └── server.test.mjs          # store.mjs 单元测试 + server.mjs 端到端 stdio、线帧预算、背压与并发冷启动回归测试
+│   ├── skills-store.mjs         # 三层 Skill 治理存储层（盘点分类、Vault 归档与无损回滚、角色 Profile 受管实副本投影、按需检索与分段读取）
+│   ├── skills-store.d.mts       # skills-store.mjs 的 ESM TypeScript 类型声明
+│   ├── server.mjs               # 纯标准库 JSON-RPC 2.0 Stdio MCP Server（v0.2.0，8 个固定顺序工具，严格 64 KiB 整帧预算与单 drain 背压）
+│   └── server.test.mjs          # store.mjs + skills-store.mjs + server.mjs 端到端全隔离测试
 ├── src/
-│   ├── protocol.ts              # Panel <-> Worker 请求类型契约
-│   ├── worker.ts                # 只读 trusted-worker（复用 mcp/store.mjs，本地日历用量聚合与合规体检）
-│   ├── panel.tsx                # 3 标签 Orca components 侧边栏面板（零构建步骤，分页浏览与各 Tab 独立容错）
+│   ├── protocol.ts              # Panel <-> Worker 请求类型契约（含 Tab 4 Skill 治理 Dry-Run / Apply 协议）
+│   ├── worker.ts                # trusted-worker（复用 mcp/store.mjs 与 mcp/skills-store.mjs，默认只读、确认后写入）
+│   ├── panel.tsx                # 4 标签 Orca components 侧边栏面板（零构建步骤，含 Tab 4 Skill 治理与各 Tab 独立容错）
 │   ├── panel.check.ts           # orca plugin check 场景（loaded / empty / error）
 │   ├── worker.test.ts           # Worker 隔离目录单元测试（含 PowerShell 5.1 真实 argv 验证与本地午夜 7 天边界）
 │   └── panel.test.tsx           # Panel 分页、消失 Scope 回退、失败清旧态与故障隔离测试
@@ -57,13 +59,19 @@ bots-context-hub/
 - `ctx_search`：FTS5 与完整 Han（含扩展区 `𠀀`）/符号字面子串混合检索（按文档去重并优先字面精确命中），原始 UTF-16 偏移定位章节，返回 ≤ 400 字符上下文片段。
 - `ctx_ssot_get`：读取指定 scope 的真理单（支持 `list_offset` / `list_limit` 分页与字节预算裁剪）。
 - `ctx_ssot_patch`：强制要求非负安全整数 `expected_version`（首次创建传 `0`）的乐观锁更新，冲突时返回结构化 `VERSION_CONFLICT`；兼容历史超 100 项旧 SSOT 允许单调缩减清理。
+- `skill_search`（v0.2.0 新增，固定列于工具表末尾）：跨 Vault 与 Global 技能目录执行英文词项 + 中文/CJK 字面混合检索，支持 `source`（`all`/`vault`/`global`）、`category` 与 `limit`（1..10），仅返回紧凑元数据摘要与章节/附件标识，绝不泄露全文。
+- `skill_get`（v0.2.0 新增，固定列于工具表末尾）：按 `skill_id` 从 Vault 或 Global 按需分段读取 `SKILL.md` 或受严格路径与物理 `realpathSync` 边界保护的 `references/<rel>.md`，复用 CommonMark 章节切分与 UTF-16 代理对安全截断（预算不足返回 `BUDGET_TOO_SMALL`）。
 
 ### 2. 侧边栏面板（`src/panel.tsx`）
 
-- **权限说明**：`orca-plugin.json` 使用 `execution: "trusted-worker"`（Worker 进程以当前宿主用户权限只读访问本地 SQLite、用量 JSON 与 Bot 配置文件），未申请任何额外的 `capabilities`（`capabilities: []`）。
+- **权限与安全红线**：`orca-plugin.json`（v0.2.0）保持 `execution: "trusted-worker"` 与 `capabilities: []`、零 npm 运行时依赖；打开或刷新面板**默认只读**，所有归档/还原/投影写操作必须先通过 Dry-Run 预览并由用户点击确认按钮后才执行；绝不修改 `<botDir>/bot.json`、`<botDir>/.agents/skills`、`<botDir>/.claude/skills` 或未托管的手工技能目录。
 - **Tab 1 · 上下文与 SSOT**：支持 Scope 切换、消失 Scope 自动回退全库、条目列表分批翻页（单 Scope >200 条全部可浏览）、章节预览、历史偏移栈无漂移翻页、异步乱序防护，以及切换/失败时立即清空旧态防止复制错句柄。
-- **Tab 2 · Token 体检**：按本机本地日历（与 Orca `usage-calendar-range.ts` 对齐）只读聚合近 7 天 Claude / Codex 用量与缓存指标，拒绝不存在日期（如 `2026-02-30`），Claude 1h 缓存写按子集不重复累加，并检测 `~/.agents/skills` 全局技能数（> 30 给出瘦身提示）。
+- **Tab 2 · Token 体检**：按本机本地日历（与 Orca `usage-calendar-range.ts` 对齐）只读聚合近 7 天 Claude / Codex 用量与缓存指标，拒绝不存在日期（如 `2026-02-30`），Claude 1h 缓存写按子集不重复累加，并检测全局技能数且支持一键跳转至 **Tab 4 · Skill 治理**。
 - **Tab 3 · 规范与接入**：仅扫描含合法对象 `bot.json` 的真实 Bot 目录，结合只读 `orca bot list --json` 区分当前活跃可挂载 Bot 与磁盘遗留目录，校验 `SOUL.md` 非注释/非围栏 Markdown 纪律标题与可读常规 `SKILL.md`，展示接入命令（仅展示，不自动执行）。
+- **Tab 4 · Skill 治理（v0.2.0 新增）**：
+  - **三层治理模型**：Tier 0 全局核心（≤12 健康 / 13–30 提醒 / >30 超标）、Tier 1 Bot 角色受管实目录副本投影（`<botDir>/skills/<skill-id>/` + `.orca-skill-managed.json`，兼容 Windows Antigravity `agy`）、Tier 2 `~/.orca/skill-vault` 归档与一键无损回滚（含 `vault-manifest.json` 别名链接重建）。
+  - **角色 Profile 模板**：内置 `group-common`、`lead`、`researcher`、`builder`、`reviewer`、`verifier`（支持 `<vault>/profiles.json` 覆盖），遇到未托管同名手工技能自动拒绝覆盖并报告冲突。
+  - **隔离环境变量**：支持 `BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR`、`BOTS_CONTEXT_HUB_ALIAS_DIRS`、`BOTS_CONTEXT_HUB_SKILL_VAULT`、`BOTS_CONTEXT_HUB_BOTS_DIR` 覆盖全部路径。
 
 ---
 
