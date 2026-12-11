@@ -37,6 +37,8 @@ import type {
   SkillCategory,
   SkillClearProjectionPreview,
   SkillGovernanceInventory,
+  SkillMaintenanceInput,
+  SkillMaintenancePreview,
   SkillOperationItem,
   SkillProjectionPreview,
   SkillRestorePreview,
@@ -139,6 +141,7 @@ const selectedProjectionBotHandle = atom<string>('')
 const selectedProjectionProfile = atom<string>('builder')
 const pendingProjectionPreview = atom<SkillProjectionPreview | null>(null)
 const pendingClearPreview = atom<SkillClearProjectionPreview | null>(null)
+const pendingMaintenance = atom<SkillMaintenancePreview | null>(null)
 
 const overviewAtom = atom<HubOverview | null>(null)
 const detailAtom = atom<HubEntryDetail | null>(null)
@@ -331,6 +334,24 @@ function invalidatePendingSkillPreviews(): void {
   set(pendingRestorePreview, null)
   set(pendingProjectionPreview, null)
   set(pendingClearPreview, null)
+  set(pendingMaintenance, null)
+}
+
+const SKILL_BLOCKERS: Record<string, string> = {
+  LEGACY_MANIFEST: '缺少可信的历史整树指纹或事务归属证据，原内容已保留',
+  manual_skill_conflict: '存在同名手工技能',
+  MANUAL_MODIFICATION_CONFLICT: '受管技能有手工改动或归属无法核验',
+  RECOVERY_CONFLICT: '历史目录树或事务归属与当前内容不一致',
+  SOURCE_CHANGED: '已确认的投影来源发生变化',
+  MIGRATION_SOURCE_UNVERIFIED: '缺少与历史摘要一致的独立全局对照包',
+  NO_PENDING_OPERATION: '没有可退出的未完成事务',
+  PUBLISH_UNSUPPORTED: '文件系统或宿主缺少独占移动能力',
+  PUBLISH_CROSS_VOLUME: '目录与事务工作区位于不同的卷',
+  PUBLISH_PATH_UNAVAILABLE: '操作所需目录不可写'
+}
+
+function describeSkillBlocker(reason: string): string {
+  return Object.hasOwn(SKILL_BLOCKERS, reason) ? SKILL_BLOCKERS[reason] : reason
 }
 
 function isPreviewExpired(expiresAt: number): boolean {
@@ -643,6 +664,47 @@ async function confirmClearProjection(): Promise<void> {
     void loadComplianceAudit()
   } catch (err) {
     set(skillsActionError, `清理投影失败: ${toErrorMessage(err)}`)
+  } finally {
+    set(skillsWriting, false)
+    void loadSkillInventory()
+  }
+}
+
+async function requestMaintenancePreview(input: SkillMaintenanceInput): Promise<void> {
+  if (skillActionsUnavailable()) return
+  invalidatePendingSkillPreviews()
+  const seq = ++skillsPreviewSeq
+  set(skillsPreviewBusy, true)
+  set(skillsActionError, null)
+  set(skillsActionNotice, null)
+  try {
+    const preview = await plugin.request('skills.previewMaintenance', input)
+    if (seq === skillsPreviewSeq) set(pendingMaintenance, preview)
+  } catch (err) {
+    if (seq === skillsPreviewSeq) set(skillsActionError, toErrorMessage(err))
+  } finally {
+    if (seq === skillsPreviewSeq) set(skillsPreviewBusy, false)
+  }
+}
+
+async function confirmMaintenance(): Promise<void> {
+  const preview = read(pendingMaintenance)
+  if (skillActionsUnavailable() || !preview?.previewToken || preview.expiresAt === null) return
+  if (isPreviewExpired(preview.expiresAt)) {
+    invalidatePendingSkillPreviews()
+    set(skillsActionError, '维护预览已过期，请重新预览后再确认。')
+    return
+  }
+  invalidatePendingSkillPreviews()
+  set(skillsWriting, true)
+  try {
+    const result = await plugin.request('skills.applyMaintenance', { previewToken: preview.previewToken })
+    const message = result.mode === 'migrate' ? `已为 ${result.skillId} 登记整树指纹。`
+      : result.mode === 'restore_original' ? `已恢复 ${result.skillId} 的可信原副本并退出事务。`
+        : `已退出 ${result.skillId} 的未完成事务。`
+    set(skillsActionNotice, { message: result.retained ? `${message} 已登记保留的副本或公开内容。` : message, warning: result.retained })
+  } catch (err) {
+    set(skillsActionError, toErrorMessage(err))
   } finally {
     set(skillsWriting, false)
     void loadSkillInventory()
@@ -1353,6 +1415,7 @@ function renderSkillGovernanceTab() {
   const projProfile = read(selectedProjectionProfile)
   const projPreview = read(pendingProjectionPreview)
   const clearPreview = read(pendingClearPreview)
+  const maintenance = read(pendingMaintenance)
 
   const activeBots =
     inv && inv.activeBotCheckAvailable ? inv.bots.filter((b) => b.activeInOrca) : []
@@ -1402,6 +1465,24 @@ function renderSkillGovernanceTab() {
       {actionNotice ? (
         <Callout tone={actionNotice.warning ? 'warning' : 'success'} title={actionNotice.warning ? '有操作待处理' : '操作回执'}>
           <Text size="xs">{actionNotice.message}</Text>
+        </Callout>
+      ) : null}
+
+      {maintenance ? (
+        <Callout tone={maintenance.reason ? 'danger' : 'warning'} title={`维护预览 · ${maintenance.displayName ?? maintenance.skillId}`}>
+          <Stack gap="xs">
+            <Text size="xs">
+              {maintenance.reason ? describeSkillBlocker(maintenance.reason) : maintenance.mode === 'migrate'
+                ? '仅更新 Vault 整树指纹。请确认全局对照包来自可信的独立副本。'
+                : maintenance.mode === 'restore_original'
+                  ? '将可信原副本无覆盖地移回原位，保留现有公开包和别名。'
+                  : '退出未完成事务，保留现有公开包、别名及归属无法核验的内容。'}
+            </Text>
+            <Row gap="xs">
+              <Button size="xs" disabled={busy || !maintenance.previewToken} onPress={() => void confirmMaintenance()}>确认维护</Button>
+              <Button size="xs" variant="ghost" onPress={invalidatePendingSkillPreviews}>取消</Button>
+            </Row>
+          </Stack>
         </Callout>
       ) : null}
 
@@ -1529,7 +1610,7 @@ function renderSkillGovernanceTab() {
                     ) : null}
                     {archivePreview.conflicts.length > 0 ? (
                       <Text size="xs">
-                        {`冲突跳过 (${archivePreview.conflicts.length})：${archivePreview.conflicts.map((c) => `${c.skillId}(${c.reason})`).join(', ')}`}
+                        {`冲突跳过 (${archivePreview.conflicts.length})：${archivePreview.conflicts.map((c) => `${c.skillId}（${describeSkillBlocker(c.reason)}）`).join('、')}`}
                       </Text>
                     ) : null}
                     <Row gap="xs" wrap>
@@ -1552,17 +1633,22 @@ function renderSkillGovernanceTab() {
               {inv.pendingVaultOperations.length ? (
                 <Callout tone="warning" title="Vault 有待恢复的操作">
                   <Stack gap="xs">
-                    {inv.pendingVaultOperations.map(({ skillId, action, phase }) => phase === 'legacy' ? (
-                      <Text key={`${action}-${skillId}`} size="xs">{`${skillId} 的旧记录缺少归属证据，文件已保留待人工核对。`}</Text>
-                    ) : (
-                      <Button key={`${action}-${skillId}`} size="xs" variant="outline" disabled={busy}
-                        onPress={() => void (action === 'archive' ? requestArchivePreview([skillId]) : requestRestorePreview([skillId]))}>
-                        {`预览${phase === 'cleanup' ? '清扫私有副本' : action === 'archive' ? '续做归档' : '续做还原'} · ${skillId}`}
-                      </Button>
+                    {inv.pendingVaultOperations.map(({ skillId, action, phase, canExit }) => (
+                      <Row gap="xs" wrap key={`${action}-${skillId}`}>
+                        {phase === 'legacy' ? <Text size="xs">{`${skillId} 的旧记录待核验。`}</Text> : (
+                          <Button size="xs" variant="outline" disabled={busy}
+                            onPress={() => void (action === 'archive' ? requestArchivePreview([skillId]) : requestRestorePreview([skillId]))}>
+                            {`预览${phase === 'cleanup' ? '清扫私有副本' : action === 'archive' ? '续做归档' : '续做还原'} · ${skillId}`}
+                          </Button>
+                        )}
+                        {canExit ? <Button size="xs" variant="ghost" disabled={busy}
+                          onPress={() => void requestMaintenancePreview({ kind: 'vault_recovery', skillId })}>预览退出事务</Button> : null}
+                      </Row>
                     ))}
                   </Stack>
                 </Callout>
               ) : null}
+              {inv.retainedVaultSkills.length ? <Text size="xs" muted>{`Vault 保留记录 · ${inv.retainedVaultSkills.join('、')}`}</Text> : null}
 
               <Separator />
 
@@ -1591,7 +1677,7 @@ function renderSkillGovernanceTab() {
                       key={skill.skillId}
                       icon="file-text"
                       title={skill.skillId}
-                      description={`${CATEGORY_LABELS[skill.category]} · ~${skill.estimatedMetadataTokens} tok · 记录 ${skill.recordedAliasCount} 个别名链接${skill.manifestState === 'legacy' ? ' · 旧记录待核对' : ''}`}
+                      description={`${CATEGORY_LABELS[skill.category]} · ~${skill.estimatedMetadataTokens} tok · 记录 ${skill.recordedAliasCount} 个别名链接${skill.manifestState === 'legacy' || skill.manifestState === 'retained_recovery' ? ' · 历史指纹待核对' : ''}`}
                     >
                       <Button
                         size="xs"
@@ -1601,6 +1687,10 @@ function renderSkillGovernanceTab() {
                       >
                         预览还原
                       </Button>
+                      {skill.manifestState === 'legacy' || skill.manifestState === 'retained_recovery' ? (
+                        <Button size="xs" variant="ghost" disabled={busy}
+                          onPress={() => void requestMaintenancePreview({ kind: 'migration', skillId: skill.skillId })}>预览指纹迁移</Button>
+                      ) : null}
                     </ListItem>
                   ))}
                 </List>
@@ -1619,7 +1709,7 @@ function renderSkillGovernanceTab() {
                     ) : null}
                     {restorePreview.conflicts.length > 0 ? (
                       <Text size="xs">
-                        {`冲突跳过 (${restorePreview.conflicts.length})：${restorePreview.conflicts.map((c) => `${c.skillId}(${c.reason})`).join(', ')}`}
+                        {`冲突跳过 (${restorePreview.conflicts.length})：${restorePreview.conflicts.map((c) => `${c.skillId}（${describeSkillBlocker(c.reason)}）`).join('、')}`}
                       </Text>
                     ) : null}
                     <Row gap="xs" wrap>
@@ -1728,7 +1818,10 @@ function renderSkillGovernanceTab() {
                     >
                       {selectedBotObj?.pendingAction === 'clear_projection' ? '预览续做清理' : '预览清理受管投影'}
                     </Button>
+                    {selectedBotObj?.canExitPending ? <Button size="xs" variant="ghost" disabled={busy}
+                      onPress={() => void requestMaintenancePreview({ kind: 'bot_recovery', botHandle: effectiveBotHandle })}>预览退出事务</Button> : null}
                   </Row>
+                  {selectedBotObj?.retainedSkills.length ? <Text size="xs" muted>{`保留记录 · ${selectedBotObj.retainedSkills.join('、')}`}</Text> : null}
 
                   {projPreview ? (
                     <Callout
@@ -1746,11 +1839,14 @@ function renderSkillGovernanceTab() {
                         ) : null}
                         {projPreview.manualConflicts.length > 0 ? (
                           <Text size="xs">
-                            {`手工技能冲突（拒绝覆盖）：${projPreview.manualConflicts.map((c) => `${c.skillId}(${c.reason})`).join(', ')}`}
+                            {`投影阻塞：${projPreview.manualConflicts.map((c) => `${c.skillId}（${describeSkillBlocker(c.reason)}）`).join('、')}`}
                           </Text>
                         ) : null}
                         <Row gap="xs" wrap>
-                          <Button size="xs" variant="outline" disabled={busy || projPreview.recovery?.kind === 'legacy'} onPress={() => void confirmProjection()}>
+                          <Button size="xs" variant="outline"
+                            disabled={busy || (!projPreview.toAdd.length && !projPreview.toUpdate.length && !projPreview.toKeep.length &&
+                              !projPreview.toRemove.length && projPreview.recovery?.kind !== 'cleanup')}
+                            onPress={() => void confirmProjection()}>
                             确认应用投影
                           </Button>
                           <Button
@@ -1775,7 +1871,7 @@ function renderSkillGovernanceTab() {
                         </Text>
                         {clearPreview.manualConflicts.length > 0 ? (
                           <Text size="xs">
-                            {`手工修改冲突（拒绝删除）：${clearPreview.manualConflicts.map((c) => c.skillId).join(', ')}`}
+                            {`清理阻塞：${clearPreview.manualConflicts.map((c) => `${c.skillId}（${describeSkillBlocker(c.reason)}）`).join('、')}`}
                           </Text>
                         ) : null}
                         <Row gap="xs" wrap>

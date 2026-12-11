@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import {
+  codePointLength,
   createStoreError,
   DEFAULT_MAX_CHARS,
   HARD_MAX_CHARS,
@@ -18,6 +19,7 @@ import {
   MAX_SUMMARY_CHARS,
   MAX_TITLE_CHARS,
   openStore,
+  parseHandle,
   safeSliceRange
 } from './store.mjs'
 
@@ -292,6 +294,26 @@ const CONTEXT_TOOL_ERRORS = Object.freeze({
   VERSION_CONFLICT: 'SSOT version conflict.'
 })
 
+function safeContextLabel(value, maxChars) {
+  return typeof value === 'string' && value.length > 0 && value === value.trim() &&
+    codePointLength(value) <= maxChars && !/[\\\x00-\x1f\x7f]/.test(value) &&
+    !/(?:^|[\s"'`([{=])(?:~?\/(?:\S|$)|[a-z]:\/|file:\/)/i.test(value)
+}
+
+function safeContextScope(value) {
+  return safeContextLabel(value, MAX_SCOPE_CHARS) && !value.includes('/') && !/^[a-z]:$/i.test(value)
+}
+
+function safeContextHandle(value) {
+  try {
+    const { scope, key } = parseHandle(value)
+    return value === `ctx://${scope}/${key}` && safeContextScope(scope) && safeContextLabel(key, MAX_KEY_CHARS) &&
+      !key.split('/').some((part) => !part || part === '.' || part === '..' || /^[a-z]:$/i.test(part))
+  } catch {
+    return false
+  }
+}
+
 function buildSanitizedContextToolError(toolErr) {
   const code = toolErr?.code
   if (!Object.hasOwn(CONTEXT_TOOL_ERRORS, code)) {
@@ -300,10 +322,11 @@ function buildSanitizedContextToolError(toolErr) {
   const payload = { error_code: code, message: CONTEXT_TOOL_ERRORS[code] }
   const details = toolErr.details
   if (!isPlainObject(details)) return payload
-  if (typeof details.handle === 'string' && /^ctx:\/\/[^/\\:\x00-\x1f]+\/[^/\\:\x00-\x1f][^\\:\x00-\x1f]*$/.test(details.handle)) {
-    payload.handle = details.handle
+  if (safeContextHandle(details.handle)) payload.handle = details.handle
+  if (safeContextScope(details.scope)) payload.scope = details.scope
+  if (code === 'SECTION_NOT_FOUND' && safeContextLabel(details.section, MAX_QUERY_CHARS)) {
+    payload.section = details.section
   }
-  if (typeof details.scope === 'string' && /^[^/\\:\x00-\x1f]+$/.test(details.scope)) payload.scope = details.scope
   for (const key of [...SKILL_TOOL_NUMERIC_DETAILS, 'expected_version', 'current_version']) {
     if (Number.isSafeInteger(details[key]) && details[key] >= 0) payload[key] = details[key]
   }

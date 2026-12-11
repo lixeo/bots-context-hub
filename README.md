@@ -71,7 +71,8 @@ bots-context-hub/
 - **Tab 3 · 规范与接入**：仅扫描含合法对象 `bot.json` 的真实 Bot 目录，结合只读 `orca bot list --json` 区分当前活跃可挂载 Bot 与磁盘遗留目录，校验 `SOUL.md` 非注释/非围栏 Markdown 纪律标题与可读常规 `SKILL.md`，展示接入命令（仅展示，不自动执行）。
 - **Tab 4 · Skill 治理（v0.2.0 新增）**：
   - **三层治理模型**：Tier 0 全局核心（≤12 健康 / 13–30 提醒 / >30 超标）、Tier 1 Bot 角色受管实目录副本投影（`<botDir>/skills/<skill-id>/` + `.orca-skill-managed.json`，兼容 Windows Antigravity `agy`）、Tier 2 `~/.orca/skill-vault` 归档和预览后还原。还原核验文件相对路径、字节与完整目录树，包括空目录，并重建已登记且可核验的别名。权限、ACL、所有者和时间戳不在指纹范围内。
-  - **恢复与旧记录**：面板提供续做预览和已提交操作的私有副本清扫。旧记录具备可核验的提交和归属证据时可续做清扫。缺少目录树指纹或操作归属证据的旧记录保留现有数据并显示待人工核对。磁盘操作失败和进程中断可重试，断电耐久未承诺。
+  - **Vault 来源准入**：还原和 Bot 投影都要求归档时保存的带版本整树指纹。缺少历史指纹的条目会在写入预览中显示阻塞。只有能用可信的独立全局对照包核验历史摘要和现有整树时，才可预览并确认迁移。
+  - **恢复与旧记录**：面板可预览续做、清扫已提交操作的私有副本，或退出无法继续的事务。退出时只在原位空闲且归属和整树指纹均可核验时恢复原副本，并保留公开包、别名和待人工核对的记录。磁盘操作失败和进程中断可重试，断电耐久未承诺。
   - **角色 Profile 模板**：内置 `group-common`、`lead`、`researcher`、`builder`、`reviewer`、`verifier`（支持 `<vault>/profiles.json` 覆盖），遇到未托管同名手工技能自动拒绝覆盖并报告冲突。
   - **隔离环境变量**：支持 `BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR`、`BOTS_CONTEXT_HUB_ALIAS_DIRS`、`BOTS_CONTEXT_HUB_SKILL_VAULT`、`BOTS_CONTEXT_HUB_BOTS_DIR` 覆盖全部路径。
 

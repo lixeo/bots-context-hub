@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
 import path from 'node:path'
 import { createStoreError } from './store.mjs'
 
@@ -6,6 +7,14 @@ import { createStoreError } from './store.mjs'
 // An unavailable primitive fails closed rather than falling back to overwriting rename.
 const windowsMove = `
 try {
+  if ($env:BCH_MOVE_PROBE -eq '1') {
+    $root = [System.IO.Path]::GetPathRoot($env:BCH_MOVE_SOURCE)
+    if ($root.Length -eq 3 -and $root[1] -eq ':') {
+      $format = [System.IO.DriveInfo]::new($root).DriveFormat
+      if ($format -in @('FAT', 'FAT32', 'exFAT', 'CDFS', 'UDF')) { exit 12 }
+    }
+    exit 0
+  }
   [System.IO.Directory]::Move($env:BCH_MOVE_SOURCE, $env:BCH_MOVE_DESTINATION)
 } catch {
   $cause = $_.Exception
@@ -56,15 +65,41 @@ function moveCommand(platform) {
   return null
 }
 
-export function moveDirectoryNoReplace(source, destination) {
+function runnableMove() {
   const command = moveCommand(process.platform)
-  if (!command) throw createStoreError('PUBLISH_UNSUPPORTED', 'Exclusive directory moves are unavailable')
+  if (command) {
+    try {
+      fs.accessSync(command[0], fs.constants.X_OK)
+      return command
+    } catch {
+      // Report the missing capability without disclosing the helper location.
+    }
+  }
+  throw createStoreError('PUBLISH_UNSUPPORTED', 'Exclusive directory moves are unavailable')
+}
+
+export function checkMoveHelper() {
+  runnableMove()
+}
+
+export function probeDirectoryMove(directory) {
+  // On POSIX this is either a no-op or an exclusive-move refusal on an existing name.
+  runMove(directory, directory, true)
+}
+
+export function moveDirectoryNoReplace(source, destination) {
+  runMove(source, destination, false)
+}
+
+function runMove(source, destination, probe) {
+  const command = runnableMove()
   const [executable, args] = command
   const result = spawnSync(executable, args, {
-    env: { ...process.env, BCH_MOVE_SOURCE: source, BCH_MOVE_DESTINATION: destination, RUBYOPT: '', RUBYLIB: '' },
+    env: { ...process.env, BCH_MOVE_SOURCE: source, BCH_MOVE_DESTINATION: destination,
+      BCH_MOVE_PROBE: probe ? '1' : '0', RUBYOPT: '', RUBYLIB: '' },
     stdio: 'ignore', windowsHide: true, timeout: 10000
   })
-  if (result.status === 0) return
+  if (result.status === 0 || (probe && result.status === 10)) return
   if (result.status === 10) throw createStoreError('DESTINATION_EXISTS', 'Skill destination is occupied')
   if (result.status === 11) throw createStoreError('PUBLISH_CROSS_VOLUME', 'Directory move requires the same filesystem')
   if (result.status === 12 || result.error?.code === 'ENOENT') {

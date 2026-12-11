@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { moveDirectoryNoReplace } from './skill-publish.mjs'
+import { checkMoveHelper, moveDirectoryNoReplace, probeDirectoryMove } from './skill-publish.mjs'
 import {
   clampMaxChars,
   codePointLength,
@@ -28,6 +28,7 @@ export const PROFILES_FILENAME = 'profiles.json'
 export const VAULT_LOCK_FILENAME = '.vault.lock'
 export const BOT_MANAGED_LOCK_FILENAME = '.orca-skill-managed.lock'
 const BOT_TRANSACTION_FILENAME = '.orca-skill-transaction.json'
+const RETAINED_OPERATIONS_FILENAME = '.orca-skill-retained.json'
 const TREE_FINGERPRINT_VERSION = 1
 const TRANSACTION_VERSION = 2
 const SHA256_RE = /^[a-f0-9]{64}$/
@@ -37,7 +38,8 @@ const PROFILE_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}$/u
 const GOVERNANCE_ERROR_CODES = new Set([
   'ALIAS_PENDING', 'COPY_VERIFY_FAILED', 'DESTINATION_EXISTS', 'INVALID_SKILL_PACKAGE', 'IO_ERROR',
   'LEGACY_MANIFEST', 'MANIFEST_CORRUPT', 'PATH_ESCAPE', 'RECOVERY_CONFLICT', 'RECOVERY_PENDING',
-  'PUBLISH_UNSUPPORTED', 'PUBLISH_CROSS_VOLUME',
+  'PUBLISH_UNSUPPORTED', 'PUBLISH_CROSS_VOLUME', 'PUBLISH_PATH_UNAVAILABLE',
+  'MIGRATION_SOURCE_UNVERIFIED',
   'SOURCE_CHANGED', 'SYMLINK_NOT_ALLOWED'
 ])
 export const MAX_REFERENCE_PATH_CHARS = 256
@@ -326,6 +328,40 @@ function assertDirectory(dir, expectedId) {
     throw createStoreError('PATH_ESCAPE', 'Verified directory identity changed')
   }
   return current
+}
+
+function writableDirectory(dir) {
+  const existing = regularDirectory(dir)
+  if (!existing && path.dirname(dir) !== dir) return writableDirectory(path.dirname(dir))
+  try {
+    if (existing) {
+      fs.accessSync(existing.dir, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK)
+      return existing
+    }
+  } catch {
+    // Report only the operation requirement, never the native path.
+  }
+  throw createStoreError('PUBLISH_PATH_UNAVAILABLE', 'A writable skill directory is unavailable')
+}
+
+function requireSameVolume(source, parent) {
+  const sourceEntry = diskEntry(source)
+  if (sourceEntry && sourceEntry.stat.dev !== diskEntry(parent.dir)?.stat.dev) {
+    throw createStoreError('PUBLISH_CROSS_VOLUME', 'Directory move requires the same filesystem')
+  }
+}
+
+function checkPublishRoots(directories, checkedVolumes) {
+  checkMoveHelper()
+  for (const dir of directories) {
+    const root = writableDirectory(dir)
+    if (checkedVolumes) {
+      const volume = diskEntry(root.dir).stat.dev
+      if (checkedVolumes.has(volume)) continue
+      probeDirectoryMove(root.dir)
+      checkedVolumes.add(volume)
+    }
+  }
 }
 
 function isPidAlive(pid) {
@@ -949,6 +985,34 @@ function cleanWorkspace(parent, reservation, children) {
   return retained
 }
 
+function readRetainedOperations(parent) {
+  if (!parent) return Object.create(null)
+  const file = path.join(parent.dir, RETAINED_OPERATIONS_FILENAME)
+  const entry = diskEntry(file)
+  if (!entry) return Object.create(null)
+  try {
+    if (entry.stat.isFile()) {
+      const data = JSON.parse(readRegularFile(file, entry.id).toString('utf8'))
+      if (data?.version === 1 && isPlainObject(data.operations)) return data.operations
+    }
+  } catch {
+    // Existing retention evidence must not be overwritten if it cannot be read.
+  }
+  throw createStoreError('MANIFEST_CORRUPT', 'Retained operation records could not be read')
+}
+
+function retainOperation(parent, skillId, operation, roots) {
+  assertDirectory(parent.dir, parent.id)
+  const operations = readRetainedOperations(parent)
+  operations[operation.workspace.name] = { skillId, action: operation.action, roots, operation }
+  atomicWriteJson(path.join(parent.dir, RETAINED_OPERATIONS_FILENAME), { version: 1, operations })
+}
+
+function retainedSkillIds(parent) {
+  return [...new Set(Object.values(readRetainedOperations(parent))
+    .map((record) => record?.skillId).filter((id) => typeof id === 'string' && SKILL_ID_RE.test(id)))].sort()
+}
+
 function hasNonEmptyRegularSubdir(skillRealDir, subName) {
   const subPath = path.join(skillRealDir, subName)
   const probe = lstatSafe(subPath)
@@ -1188,7 +1252,7 @@ export function readVaultManifest(options = {}) {
     const entry = parsed.archived[key]
     if (!SKILL_ID_RE.test(key) || !isPlainObject(entry) || entry.skillId !== key ||
         !SHA256_RE.test(entry.sha256) || (entry.packageSha256 !== undefined && !SHA256_RE.test(entry.packageSha256)) ||
-        (entry.state !== undefined && !['committed', 'pending_cleanup', 'pending_alias_restore', 'restored_cleanup'].includes(entry.state)) ||
+        (entry.state !== undefined && !['committed', 'pending_cleanup', 'pending_alias_restore', 'restored_cleanup', 'retained_recovery'].includes(entry.state)) ||
         ((entry.fingerprintVersion !== undefined || entry.treeFingerprint !== undefined) &&
           !validFingerprint(entry.fingerprintVersion, entry.treeFingerprint)) ||
         (entry.originalGlobalRootId !== undefined && !DISK_ID_RE.test(entry.originalGlobalRootId)) ||
@@ -1337,7 +1401,7 @@ function verifyManagedSkillTarget(botSkillsReal, skillId, managedManifest) {
     const pkg = computePackageManifestAndHash(destDir)
     const fingerprint = packageFingerprint(pkg)
     observed.fingerprint = fingerprint
-    if (pkg.packageSha256 !== expected.packageSha256 ||
+    if (pkg.skillMdSha256 !== expected.sha256 ||
         packageFingerprint(pkg, expected.fingerprintVersion ?? 0) !== expected.fingerprint) {
       return conflict
     }
@@ -1349,7 +1413,14 @@ function verifyManagedSkillTarget(botSkillsReal, skillId, managedManifest) {
 
 function scanBotSkillsState(botRealDir) {
   const pending = readBotTransaction(botRealDir)
-  const { manifest: managedManifest, skills: skillsInfo } = readBotPlanState(botRealDir, pending)
+  let state
+  try {
+    state = readBotPlanState(botRealDir, pending)
+  } catch (err) {
+    if (!pending) throw err
+    state = { manifest: { revision: 0, profile: null, skills: {} }, skills: { exists: false } }
+  }
+  const { manifest: managedManifest, skills: skillsInfo } = state
 
   const managedSkills = []
   const manualSkills = []
@@ -1385,6 +1456,8 @@ function scanBotSkillsState(botRealDir) {
     revision: managedManifest.revision,
     profile: managedManifest.profile,
     pendingAction: pending?.action ?? null,
+    canExitPending: Boolean(pending && !isBotCleanup(pending, managedManifest)),
+    retainedSkills: retainedSkillIds(regularDirectory(botRealDir)),
     registeredManagedCount: Object.keys(managedManifest.skills).length,
     managedSkills,
     manualSkills
@@ -1513,6 +1586,8 @@ export function scanSkillInventory(options = {}) {
         botId,
         profile: state.profile,
         pendingAction: state.pendingAction,
+        canExitPending: state.canExitPending,
+        retainedSkills: state.retainedSkills,
         registeredManagedCount: state.registeredManagedCount,
         manifestRevision: state.revision,
         managedSkills: state.managedSkills,
@@ -1538,13 +1613,14 @@ export function scanSkillInventory(options = {}) {
       botsLabel: '~/.orca/bots'
     },
     vaultManifestRevision: vaultManifest.revision,
+    retainedVaultSkills: retainedSkillIds(regularDirectory(paths.vaultDir)),
     pendingVaultOperations: Object.entries(vaultManifest.archived)
       .flatMap(([skillId, entry]) => {
         const operation = entry.operation ? validateVaultOperation(entry.operation) : null
-        if (operation) return [{ skillId, action: operation.action,
+        if (operation) return [{ skillId, action: operation.action, canExit: !isVaultCleanup(operation),
           phase: isVaultCleanup(operation) ? 'cleanup' : operation.version ? 'retry' : 'legacy' }]
-        if (entry.state === 'pending_cleanup') return [{ skillId, action: 'archive', phase: 'legacy' }]
-        if (entry.state === 'pending_alias_restore') return [{ skillId, action: 'restore', phase: 'legacy' }]
+        if (entry.state === 'pending_cleanup') return [{ skillId, action: 'archive', phase: 'legacy', canExit: false }]
+        if (entry.state === 'pending_alias_restore') return [{ skillId, action: 'restore', phase: 'legacy', canExit: false }]
         return []
       }),
     tokenEstimateNote: '元数据库存估算口径：Math.round(nonCjk / 4 + cjk)（基于 name + description）',
@@ -1669,10 +1745,25 @@ function cleanupRoot(dir) {
 
 function matchesVaultTree(entry, rec) {
   const fingerprint = entry.fingerprintVersion === 0 ? rec.legacyFingerprint : rec.fingerprint
-  return entry.sha256 === rec.sha256 && entry.packageSha256 === rec.packageSha256 && entry.treeFingerprint === fingerprint
+  return entry.sha256 === rec.sha256 && entry.treeFingerprint === fingerprint
 }
 
-function buildVaultPreview(action, selection, options) {
+function hasTrustedVaultTree(entry) {
+  return Boolean(entry && (entry.state ?? 'committed') === 'committed' &&
+    (!entry.operation || (entry.operation.action === 'archive' && isVaultCleanup(entry.operation))) &&
+    validFingerprint(entry.fingerprintVersion, entry.treeFingerprint))
+}
+
+function requireVaultTree(entry, rec) {
+  if (!hasTrustedVaultTree(entry)) {
+    throw createStoreError('LEGACY_MANIFEST', 'Vault package lacks a verified historical directory tree')
+  }
+  if (!rec || !matchesVaultTree(entry, rec)) {
+    throw createStoreError('RECOVERY_CONFLICT', 'Archived skill tree differs from the registered package')
+  }
+}
+
+function buildVaultPreview(action, selection, options, checkedVolumes = null) {
   const isArchive = action === 'archive'
   const paths = resolveSkillPaths(options)
   const manifest = readVaultManifest(options)
@@ -1716,9 +1807,7 @@ function buildVaultPreview(action, selection, options) {
       plans.push({ skillId, entry, operation, cleanupOnly: true, aliasStates: [] })
       continue
     }
-    if ((operation && operation.version === undefined) ||
-        (!operation && entry && (['pending_cleanup', 'pending_alias_restore'].includes(entry.state) ||
-          (!isArchive && !validFingerprint(entry.fingerprintVersion, entry.treeFingerprint))))) {
+    if ((operation && operation.version === undefined) || (!operation && entry && !hasTrustedVaultTree(entry))) {
       fail('LEGACY_MANIFEST')
       continue
     }
@@ -1769,10 +1858,7 @@ function buildVaultPreview(action, selection, options) {
             fail('global_root_changed', destDisplay)
             continue
           }
-          if (!matchesVaultTree(entry, rec)) {
-            fail('RECOVERY_CONFLICT')
-            continue
-          }
+          requireVaultTree(entry, rec)
         }
       }
       const aliasStates = operation?.phase === 'retire' ? [] : checkVaultAliases(
@@ -1782,6 +1868,16 @@ function buildVaultPreview(action, selection, options) {
       if (blocked.length) {
         for (const { reason, displayLabel } of blocked) fail(reason, displayLabel)
         continue
+      }
+      const aliasParents = aliasStates.filter((state) => state.linkPath && (isArchive ? state.occupantId : !state.alreadyRestored))
+        .map((state) => path.dirname(state.linkPath))
+      const publicSource = path.join(sourceRoot.dir, skillId)
+      writableDirectory(paths.vaultDir)
+      writableDirectory(path.dirname(paths.vaultLockPath))
+      for (const parent of aliasParents) writableDirectory(parent)
+      if (!oldMoved) {
+        requireSameVolume(publicSource, sourceRoot)
+        checkPublishRoots([sourceRoot.dir, targetRoot?.dir ?? targetDir], checkedVolumes)
       }
       for (const state of aliasStates) {
         if (!state.alreadyRestored && (!isArchive || state.occupantId)) {
@@ -1913,13 +2009,15 @@ function commitVaultData(entry, paths, globalRoot, vaultSkills, save, aliasLabel
   return 0
 }
 
-function cleanVaultOperation(entry, manifest, globalRoot, vaultSkills, save) {
+function cleanVaultOperation(entry, manifest, globalRoot, vaultRoot, vaultSkills, save) {
   const { skillId, operation } = entry
   const isArchive = operation.action === 'archive'
   const target = isArchive ? vaultSkills : globalRoot
   const source = isArchive ? globalRoot : vaultSkills
   const retainedTarget = cleanWorkspace(target, operation.workspace, [operation.staging])
   const retainedSource = cleanWorkspace(source, operation.backupWorkspace, [{ name: 'old', id: operation.previous.id }])
+  if (retainedTarget || retainedSource) retainOperation(vaultRoot, skillId, operation,
+    { global: globalRoot?.dir, vaultSkills: vaultSkills?.dir })
   if (isArchive) {
     if (operation.phase === 'finalizing') {
       // The former finalizing phase followed package and alias verification and source retirement.
@@ -1938,11 +2036,13 @@ function cleanVaultOperation(entry, manifest, globalRoot, vaultSkills, save) {
 function applyVaultOperation(action, selection, options) {
   const isArchive = action === 'archive'
   const paths = resolveSkillPaths(options)
-  const run = () => {
-    const preview = buildVaultPreview(action, selection, options)
+  const assertApproved = (preview) => {
+    assertExpectedPreconditions(preview.manifest.revision, options.expectedRevision, preview.packageHashes, options.expectedPackageHashes)
+    assertExpectedPreconditions(preview.manifest.revision, undefined, preview.planHashes, options.expectedVaultPlans)
+  }
+  const run = (preview) => {
+    assertApproved(preview)
     let { manifest, globalRoot, vaultRoot, vaultSkills } = preview
-    assertExpectedPreconditions(manifest.revision, options.expectedRevision, preview.packageHashes, options.expectedPackageHashes)
-    assertExpectedPreconditions(manifest.revision, undefined, preview.planHashes, options.expectedVaultPlans)
 
     const items = []
     const completed = []
@@ -1981,7 +2081,7 @@ function applyVaultOperation(action, selection, options) {
           pendingAliasCount = commitVaultData(entry, paths, globalRoot, vaultSkills, save, aliasLabels)
           if (pendingAliasCount) throw createStoreError('ALIAS_PENDING', 'One or more aliases require attention')
         }
-        const retained = cleanVaultOperation(entry, manifest, globalRoot, vaultSkills, save)
+        const retained = cleanVaultOperation(entry, manifest, globalRoot, vaultRoot, vaultSkills, save)
         recordCommit(entry, retained ? 'UNVERIFIED_SCRATCH_RETAINED' : null)
       } catch (err) {
         manifest = readVaultManifest(options)
@@ -2006,10 +2106,16 @@ function applyVaultOperation(action, selection, options) {
           estimatedSavedTokens: archivePreview(preview).estimatedSavedTokens }
       : { ...common, restored: completed, partial, errors, restoredAliasLabels: aliasLabels }
   }
-  const lockParent = path.dirname(paths.vaultLockPath)
-  const parent = regularDirectory(lockParent) ?? (isArchive ? ensureRegularDirectory(lockParent) : null)
-  if (!parent) return run()
-  return withExclusiveLock(path.join(parent.dir, path.basename(paths.vaultLockPath)), run)
+  const initial = buildVaultPreview(action, selection, options)
+  if (!initial.plans.length) return run(initial)
+  // Check from the existing filesystem before creating a missing ledger root or lock parent.
+  const checkedVolumes = new Set()
+  const preflight = buildVaultPreview(action, selection, options, checkedVolumes)
+  if (!preflight.plans.length) return run(preflight)
+  assertApproved(preflight)
+  const parent = ensureRegularDirectory(path.dirname(paths.vaultLockPath))
+  return withExclusiveLock(path.join(parent.dir, path.basename(paths.vaultLockPath)),
+    () => run(buildVaultPreview(action, selection, options, checkedVolumes)))
 }
 
 export function archiveSkills(skillIds, options = {}) {
@@ -2023,12 +2129,10 @@ export function restoreSkills(skillIdsOrAll, options = {}) {
 function resolveSkillSourceForProjection(skillId, paths) {
   const orcaDigestIds = readOrcaDigestSkillIds(paths.globalSkillsDir)
   const { archived } = readVaultManifest(paths)
+  const entry = archived[skillId]
   const vault = inspectSkillPackageStrict(skillId, paths.vaultSkillsDir, 'vault', orcaDigestIds, { includePackageHash: true })
-  if (vault) {
-    const entry = archived[skillId]
-    if (entry && validFingerprint(entry.fingerprintVersion, entry.treeFingerprint) && !matchesVaultTree(entry, vault)) {
-      throw createStoreError('RECOVERY_CONFLICT', 'Archived skill tree differs from the registered package')
-    }
+  if (entry || vault) {
+    requireVaultTree(entry, vault)
     return vault
   }
   return inspectSkillPackageStrict(skillId, paths.globalSkillsDir, 'global', orcaDigestIds, { includePackageHash: true })
@@ -2114,7 +2218,8 @@ function readBotTransaction(botDir) {
     throw createStoreError('MANIFEST_CORRUPT', 'Bot transaction could not be read')
   }
   if (!isPlainObject(operation) || !['projection', 'clear_projection'].includes(operation.action) ||
-      !['add', 'update', 'remove'].includes(operation.kind) || !SKILL_ID_RE.test(operation.skillId) ||
+      !['add', 'update', 'remove'].includes(operation.kind) ||
+      typeof operation.skillId !== 'string' || !SKILL_ID_RE.test(operation.skillId) ||
       !SHA256_RE.test(operation.botIdentity) || !SHA256_RE.test(operation.baseHash) ||
       (operation.commitHash !== null && !SHA256_RE.test(operation.commitHash)) ||
       (operation.skillsId !== null && !DISK_ID_RE.test(operation.skillsId)) ||
@@ -2197,6 +2302,27 @@ function observeOperationDirectory(dir, expectedId) {
   return observed
 }
 
+function checkBotStep(bot, skills, skillId, kind, previous, checkedVolumes) {
+  writableDirectory(bot.dir)
+  writableDirectory(skills.dir)
+  if (kind === 'remove' && !previous) return
+  if (skills.exists) {
+    requireSameVolume(skills.dir, bot)
+    const dest = path.join(skills.dir, skillId)
+    if (previous && diskEntry(dest)?.id === previous.id) requireSameVolume(dest, bot)
+  }
+  checkPublishRoots([bot.dir, skills.dir], checkedVolumes)
+}
+
+function resolveApprovedBotSource(operation, paths) {
+  const source = resolveSkillSourceForProjection(operation.skillId, paths)
+  if (source?.source !== operation.source || source?.rootId !== operation.sourceRootId ||
+      source?.directoryId !== operation.sourceId || source?.fingerprint !== operation.fingerprint) {
+    throw createStoreError('SOURCE_CHANGED', 'Approved projection source changed')
+  }
+  return source
+}
+
 function buildBotPlan(action, botInfo, paths, skillIds, profileName, options) {
   const bot = { dir: botInfo.botDir, id: botInfo.dirId }
   const pending = readBotTransaction(bot.dir)
@@ -2222,6 +2348,12 @@ function buildBotPlan(action, botInfo, paths, skillIds, profileName, options) {
   const conflict = (skillId, reason) => preview.manualConflicts.push({ ...removal(skillId), reason })
 
   function recordStep(kind, skillId, previous = null, source = null) {
+    try {
+      checkBotStep(bot, skills, skillId, kind, previous)
+    } catch (err) {
+      conflict(skillId, governanceReason(err))
+      return
+    }
     steps.push({ kind, skillId, previous, source })
     if (kind === 'remove') preview.toRemove.push({ ...removal(skillId), registryOnly: !previous })
     else if (kind === 'add') preview.toAdd.push(projectionChange(source))
@@ -2245,7 +2377,12 @@ function buildBotPlan(action, botInfo, paths, skillIds, profileName, options) {
       const occupant = ownedId ? observeOperationDirectory(dest, ownedId) : diskEntry(dest)?.id
       observations.push(occupant, workspace, workspace?.owned && observeOperationDirectory(path.join(workspace.dir, 'old')),
         workspace?.owned && pending.staging && observeOperationDirectory(path.join(workspace.dir, pending.staging.name)))
-      recordStep(pending.kind, pending.skillId, pending.previous, pending)
+      try {
+        if (pending.kind !== 'remove') resolveApprovedBotSource(pending, paths)
+        recordStep(pending.kind, pending.skillId, pending.previous, pending)
+      } catch (err) {
+        conflict(pending.skillId, governanceReason(err))
+      }
     }
   } else {
     const selected = isClear ? [] : selectedProjectionIds(skillIds, profileName, options)
@@ -2261,8 +2398,7 @@ function buildBotPlan(action, botInfo, paths, skillIds, profileName, options) {
         preview.packageHashes[skillId] = resolved.packageSha256
         if (target.previous) preview.targetHashes[skillId] = target.packageSha256
         if (!target.previous) recordStep('add', skillId, null, resolved)
-        else if (target.packageSha256 !== resolved.packageSha256 ||
-                 target.previous.fingerprint !== resolved.fingerprint ||
+        else if (target.previous.fingerprint !== resolved.fingerprint ||
                  manifest.skills[skillId].source !== resolved.source) {
           recordStep('update', skillId, target.previous, resolved)
         } else preview.toKeep.push(projectionChange(resolved))
@@ -2358,17 +2494,9 @@ function commitBotData(plan, operation, manifest, save) {
   if (operation.botIdentity !== botInfo.identity || operation.baseHash !== managedManifestHash(manifest)) {
     throw createStoreError('RECOVERY_CONFLICT', 'Bot or managed manifest changed since the transaction')
   }
-  const currentSkills = resolveVerifiedBotSkillsDir(bot.dir)
-  if (currentSkills.exists && diskEntry(currentSkills.dir).stat.dev !== diskEntry(bot.dir).stat.dev) {
-    throw createStoreError('PUBLISH_CROSS_VOLUME', 'Bot transaction and skills directory require the same filesystem')
-  }
+  const source = operation.kind !== 'remove' ? resolveApprovedBotSource(operation, paths) : null
   const workspace = reservePrivateDirectory(bot, operation.workspace, () => save(operation))
-  if (operation.kind !== 'remove' && !operation.targetId) {
-    const source = resolveSkillSourceForProjection(operation.skillId, paths)
-    if (source?.source !== operation.source || source?.rootId !== operation.sourceRootId ||
-        source?.directoryId !== operation.sourceId || source?.fingerprint !== operation.fingerprint) {
-      throw createStoreError('SOURCE_CHANGED', 'Approved projection source changed')
-    }
+  if (source && !operation.targetId) {
     preparePackage(source.realPath, operation.sourceId, workspace, operation, () => save(operation))
   }
   const skills = ensureBotSkills(bot, workspace, operation, save)
@@ -2411,6 +2539,7 @@ function cleanBotOperation(bot, operation, manifest, journalPath, save) {
   const retained = cleanWorkspace(bot, operation.workspace, [
     operation.staging, operation.skillsSeed, operation.previous && { name: 'old', id: operation.previous.id }
   ])
+  if (retained) retainOperation(bot, operation.skillId, operation, { bot: bot.dir })
   assertDirectory(bot.dir, bot.id)
   fs.unlinkSync(journalPath)
   return retained
@@ -2449,6 +2578,7 @@ function applyBotPlan(action, botDirName, skillIds, profileName, options) {
     const items = []
     const cleanupPending = []
     const completed = { add: [], update: [], remove: [] }
+    const checkedVolumes = new Set()
     let blocked = false
     for (const step of steps) {
       if (blocked) {
@@ -2457,6 +2587,7 @@ function applyBotPlan(action, botDirName, skillIds, profileName, options) {
       }
       try {
         assertDirectory(bot.dir, bot.id)
+        if (!cleanupOnly) checkBotStep(bot, plan.skills, step.skillId, step.kind, step.previous, checkedVolumes)
         const operation = pending ?? startBotOperation(plan, step, manifest, action, save)
         if (!cleanupOnly) manifest = commitBotData(plan, operation, manifest, save)
         const retained = cleanBotOperation(bot, operation, manifest, journalPath, save)
@@ -2504,6 +2635,250 @@ export function applyBotProjection(botDirName, skillIds, profileName = null, opt
 
 export function clearBotProjection(botDirName, options = {}) {
   return applyBotPlan('clear_projection', botDirName, null, null, options)
+}
+
+function migrationPreview(skillId, paths, entry) {
+  if (!entry || entry.operation || hasTrustedVaultTree(entry) ||
+      !['committed', 'retained_recovery'].includes(entry.state ?? 'committed') ||
+      !SHA256_RE.test(entry.packageSha256)) {
+    throw createStoreError('MIGRATION_SOURCE_UNVERIFIED', 'A registered historical file digest is required for migration')
+  }
+  const globalRoot = regularDirectory(paths.globalSkillsDir)
+  if (!globalRoot || typeof entry.originalGlobalRoot !== 'string' ||
+      normalizeForCompare(entry.originalGlobalRoot) !== normalizeForCompare(globalRoot.dir) ||
+      (entry.originalGlobalRootId && globalRoot.id !== entry.originalGlobalRootId)) {
+    throw createStoreError('MIGRATION_SOURCE_UNVERIFIED', 'The original Global directory is unavailable')
+  }
+  const digest = new Set()
+  const vault = inspectSkillPackageStrict(skillId, paths.vaultSkillsDir, 'vault', digest, { includePackageHash: true })
+  const trusted = inspectSkillPackageStrict(skillId, globalRoot.dir, 'global', digest, { includePackageHash: true })
+  if (!vault || !trusted || vault.directoryId === trusted.directoryId ||
+      vault.fingerprint !== trusted.fingerprint || vault.sha256 !== entry.sha256 ||
+      vault.packageSha256 !== entry.packageSha256) {
+    throw createStoreError('MIGRATION_SOURCE_UNVERIFIED', 'Independent package and historical file digests must agree')
+  }
+  const tree = computePackageManifestAndHash(vault.realPath)
+  for (const relPath of [...tree.directories, ...tree.files.map((file) => file.relPath)]) {
+    const archivedEntry = diskEntry(path.join(vault.realPath, relPath))
+    const trustedEntry = diskEntry(path.join(trusted.realPath, relPath))
+    if (!archivedEntry || !trustedEntry || archivedEntry.id === trustedEntry.id) {
+      throw createStoreError('MIGRATION_SOURCE_UNVERIFIED', 'The corroborating package must have independent entries')
+    }
+  }
+  return {
+    mode: 'migrate', fingerprint: vault.fingerprint, globalRoot,
+    observed: [describePackage(vault), describePackage(trusted), globalRoot.id]
+  }
+}
+
+function verifiedPrevious(pathname, previous, operation) {
+  if (!pathname || !previous || diskEntry(pathname)?.id !== previous.id) return false
+  try {
+    verifyRecordedPackage(pathname, previous.id, previous.fingerprint,
+      operation.version === undefined ? 0 : TREE_FINGERPRINT_VERSION)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function inspectAbandonment(skillId, operation, originalRoot, backupParent, reservation, mayRestore) {
+  const original = originalRoot && path.join(originalRoot.dir, skillId)
+  const occupant = original && diskEntry(original)
+  const workspace = workspaceSnapshot(backupParent, reservation)
+  const backup = workspace?.owned ? path.join(workspace.dir, 'old') : null
+  const trustedOriginal = verifiedPrevious(original, operation.previous, operation)
+  const trustedBackup = verifiedPrevious(backup, operation.previous, operation)
+  let restoreOriginal = Boolean(mayRestore && trustedBackup && originalRoot && !occupant)
+  if (restoreOriginal) {
+    try {
+      requireSameVolume(backup, originalRoot)
+      checkPublishRoots([workspace.dir, originalRoot.dir], new Set())
+    } catch {
+      restoreOriginal = false
+    }
+  }
+  return {
+    mode: restoreOriginal ? 'restore_original' : 'release',
+    original, originalRoot, backup, workspace, trustedOriginal,
+    observed: [originalRoot, occupant?.id ?? null, workspace, trustedOriginal, trustedBackup]
+  }
+}
+
+function recoverOriginal(plan, operation) {
+  if (plan.mode !== 'restore_original') return plan.trustedOriginal
+  assertDirectory(plan.originalRoot.dir, plan.originalRoot.id)
+  assertDirectory(plan.workspace.dir, plan.workspace.id)
+  const version = operation.version === undefined ? 0 : TREE_FINGERPRINT_VERSION
+  verifyRecordedPackage(plan.backup, operation.previous.id, operation.previous.fingerprint, version)
+  moveDirectoryNoReplace(plan.backup, plan.original)
+  verifyRecordedPackage(plan.original, operation.previous.id, operation.previous.fingerprint, version)
+  return true
+}
+
+function cleanAbandonedWorkspace(parent, operation) {
+  try {
+    const workspace = workspaceSnapshot(parent, operation.workspace)
+    const children = []
+    if (workspace?.owned && operation.staging && operation.targetId === operation.staging.id &&
+        verifiedPrevious(path.join(workspace.dir, operation.staging.name),
+          { id: operation.targetId, fingerprint: operation.fingerprint }, operation)) {
+      children.push(operation.staging)
+    }
+    if (workspace?.owned && operation.skillsSeed?.id) {
+      const seed = path.join(workspace.dir, operation.skillsSeed.name)
+      const current = diskEntry(seed)
+      if (current?.stat.isDirectory() && current.id === operation.skillsSeed.id && !fs.readdirSync(seed).length) {
+        children.push(operation.skillsSeed)
+      }
+    }
+    return cleanWorkspace(parent, operation.workspace, children)
+  } catch {
+    return true
+  }
+}
+
+function retainAbandonedBackup(parent, reservation) {
+  try { return cleanWorkspace(parent, reservation, []) } catch { return true }
+}
+
+function maintenanceResult(skillId, subject, mode, observations, reason = null) {
+  return {
+    skillId, subject, mode, reason,
+    planHash: sha256Text(JSON.stringify([skillId, subject, mode, observations, reason]))
+  }
+}
+
+function checkMaintenanceApproval(preview, expectedPlanHash) {
+  if (!expectedPlanHash || preview.planHash !== expectedPlanHash) {
+    throw createStoreError('PREVIEW_STALE', 'The maintenance plan changed or was not approved')
+  }
+  if (preview.reason) throw createStoreError(preview.reason, 'The maintenance plan cannot be executed')
+}
+
+function buildVaultMaintenance(skillId, action, options) {
+  validateSkillId(skillId)
+  const paths = resolveSkillPaths(options)
+  const vaultRoot = regularDirectory(paths.vaultDir)
+  const manifest = readVaultManifest(options)
+  const entry = manifest.archived[skillId]
+  const result = (mode, observed, reason) =>
+    maintenanceResult(skillId, 'vault', mode, [action, vaultRoot, manifest.revision, entry, observed], reason)
+  if (action === 'migrate') {
+    try {
+      const migration = migrationPreview(skillId, paths, entry)
+      return { preview: result(migration.mode, migration.observed), paths, vaultRoot, manifest, entry, migration }
+    } catch (err) {
+      return { preview: result('migrate', null, governanceReason(err, 'MIGRATION_SOURCE_UNVERIFIED')) }
+    }
+  }
+  const operation = entry?.operation && validateVaultOperation(entry.operation)
+  if (!operation || isVaultCleanup(operation)) return { preview: result('release', null, 'NO_PENDING_OPERATION') }
+  const globalRoot = cleanupRoot(paths.globalSkillsDir)
+  const vaultSkills = cleanupRoot(paths.vaultSkillsDir)
+  const global = globalRoot?.id === operation.globalId ? globalRoot : null
+  const vault = vaultSkills?.id === operation.vaultSkillsId ? vaultSkills : null
+  const isArchive = operation.action === 'archive'
+  const originalRoot = isArchive ? global : vault
+  const target = isArchive ? vault : global
+  const dest = target ? diskEntry(path.join(target.dir, skillId)) : null
+  const abandonment = inspectAbandonment(skillId, operation, originalRoot, originalRoot, operation.backupWorkspace, true)
+  return {
+    preview: result(abandonment.mode, [global, vault, dest?.id, abandonment.observed]),
+    paths, vaultRoot, manifest, entry, operation, abandonment, global, vault, dest
+  }
+}
+
+export function previewVaultMaintenance(skillId, action, options = {}) {
+  return buildVaultMaintenance(skillId, action, options).preview
+}
+
+export function applyVaultMaintenance(skillId, action, options = {}) {
+  const initial = buildVaultMaintenance(skillId, action, options)
+  checkMaintenanceApproval(initial.preview, options.expectedPlanHash)
+  return withExclusiveLock(initial.paths.vaultLockPath, () => {
+    const plan = buildVaultMaintenance(skillId, action, options)
+    checkMaintenanceApproval(plan.preview, options.expectedPlanHash)
+    const { manifest, vaultRoot, entry, migration } = plan
+    assertDirectory(vaultRoot.dir, vaultRoot.id)
+    let retained = false
+    if (migration) {
+      entry.state = 'committed'
+      entry.treeFingerprint = migration.fingerprint
+      entry.fingerprintVersion = TREE_FINGERPRINT_VERSION
+      entry.originalGlobalRootId = migration.globalRoot.id
+    } else {
+      const { operation, abandonment, global, vault } = plan
+      const restored = recoverOriginal(abandonment, operation)
+      const isArchive = operation.action === 'archive'
+      const source = isArchive ? global : vault
+      const target = isArchive ? vault : global
+      // Never remove a public package or change aliases while releasing an unfinished operation.
+      const targetRetained = cleanAbandonedWorkspace(target, operation)
+      const backupRetained = retainAbandonedBackup(source, operation.backupWorkspace)
+      retained = targetRetained || backupRetained || Boolean(plan.dest) || !restored
+      if (retained) retainOperation(vaultRoot, skillId, operation,
+        { global: global?.dir ?? plan.paths.globalSkillsDir, vaultSkills: vault?.dir ?? plan.paths.vaultSkillsDir })
+      if (isArchive && !plan.dest && target) delete manifest.archived[skillId]
+      else {
+        delete entry.operation
+        entry.state = !isArchive && restored ? 'committed' : 'retained_recovery'
+      }
+    }
+    manifest.revision += 1
+    atomicWriteJson(path.join(vaultRoot.dir, VAULT_MANIFEST_FILENAME), manifest)
+    return { skillId, mode: plan.preview.mode, retained }
+  })
+}
+
+function buildBotRecovery(botDirName, options) {
+  const paths = resolveSkillPaths(options)
+  const botInfo = verifyBotSelection(botDirName, paths, options.expectedBotId)
+  const bot = { dir: botInfo.botDir, id: botInfo.dirId }
+  const operation = readBotTransaction(bot.dir)
+  const result = (mode, observed, reason) => maintenanceResult(operation?.skillId ?? '', 'bot', mode,
+    [botInfo.identity, operation, observed], reason)
+  if (!operation || operation.phase === 'cleanup') return { preview: result('release', null, 'NO_PENDING_OPERATION') }
+  let manifest
+  try {
+    manifest = readBotManagedManifest(bot.dir)
+  } catch {
+    // Without the public manifest, release can preserve every piece of data but cannot restore a backup.
+  }
+  if (manifest && isBotCleanup(operation, manifest)) return { preview: result('release', null, 'NO_PENDING_OPERATION') }
+  const currentSkills = cleanupRoot(path.join(bot.dir, 'skills'))
+  const skills = currentSkills?.id === operation.skillsId ? currentSkills : null
+  const verifiedBot = bot.id === (operation.botDirId ?? operation.workspace.parentId)
+  const mayRestore = verifiedBot && operation.botIdentity === botInfo.identity && manifest &&
+    managedManifestHash(manifest) === operation.baseHash
+  const abandonment = inspectAbandonment(operation.skillId, operation, skills, verifiedBot ? bot : null, operation.workspace, mayRestore)
+  const observed = [manifest && managedManifestHash(manifest), abandonment.observed, verifiedBot]
+  return {
+    preview: result(abandonment.mode, observed), bot, operation, abandonment, verifiedBot, manifest
+  }
+}
+
+export function previewBotRecovery(botDirName, options = {}) {
+  return buildBotRecovery(botDirName, options).preview
+}
+
+export function applyBotRecovery(botDirName, options = {}) {
+  const initial = buildBotRecovery(botDirName, options)
+  checkMaintenanceApproval(initial.preview, options.expectedPlanHash)
+  return withExclusiveLock(path.join(initial.bot.dir, BOT_MANAGED_LOCK_FILENAME), () => {
+    options.verifyBotActive?.()
+    const plan = buildBotRecovery(botDirName, options)
+    checkMaintenanceApproval(plan.preview, options.expectedPlanHash)
+    const { bot, operation, abandonment } = plan
+    const restored = recoverOriginal(abandonment, operation)
+    const unverified = !plan.manifest || managedManifestHash(plan.manifest) !== operation.baseHash ||
+      !plan.verifiedBot || (operation.previous && !restored) || Boolean(operation.targetId)
+    const retained = cleanAbandonedWorkspace(plan.verifiedBot ? bot : null, operation) || Boolean(unverified)
+    if (retained) retainOperation(bot, operation.skillId, operation, { bot: bot.dir })
+    assertDirectory(bot.dir, bot.id)
+    fs.unlinkSync(path.join(bot.dir, BOT_TRANSACTION_FILENAME))
+    return { skillId: operation.skillId, mode: plan.preview.mode, retained }
+  })
 }
 
 /**

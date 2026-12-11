@@ -346,6 +346,33 @@ test('v0.2.0 Tab 4 worker handlers: read-only inventory, dry-run archive/restore
     assert.deepEqual(clearApply.removed, ['tdd'])
     assert.deepEqual(clearApply.preservedManualSkills, ['typescript-best-practices'])
 
+    const legacyId = 'principle-fix-root-causes'
+    const manifestFile = path.join(vaultDir, 'vault-manifest.json')
+    const legacyManifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'))
+    delete legacyManifest.archived[legacyId].treeFingerprint
+    delete legacyManifest.archived[legacyId].fingerprintVersion
+    fs.writeFileSync(manifestFile, JSON.stringify(legacyManifest), 'utf8')
+    const blockedRestore = await worker.request('skills.previewRestore', { skillIds: [legacyId] })
+    const blockedProjection = await worker.request('skills.previewProjection', { botHandle, skillIds: [legacyId] })
+    assert.equal(blockedRestore.conflicts[0].reason, 'LEGACY_MANIFEST')
+    assert.equal(blockedProjection.manualConflicts[0].reason, 'LEGACY_MANIFEST')
+    const missingReference = await worker.request('skills.previewMaintenance', { kind: 'migration', skillId: legacyId })
+    assert.equal(missingReference.reason, 'MIGRATION_SOURCE_UNVERIFIED')
+    assert.equal(missingReference.previewToken, null)
+
+    const referenceDir = path.join(globalSkillsDir, legacyId)
+    fs.mkdirSync(referenceDir)
+    fs.copyFileSync(path.join(vaultDir, 'skills', legacyId, 'SKILL.md'), path.join(referenceDir, 'SKILL.md'))
+    const migration = await worker.request('skills.previewMaintenance', { kind: 'migration', skillId: legacyId })
+    assert.equal(migration.mode, 'migrate')
+    assert.ok(migration.previewToken)
+    const migrationInput = { previewToken: migration.previewToken }
+    assert.equal(JSON.stringify(migration).includes(root), false)
+    assert.equal((await worker.request('skills.applyMaintenance', migrationInput)).mode, 'migrate')
+    await assert.rejects(() => worker.request('skills.applyMaintenance', migrationInput), /PREVIEW_STALE/)
+    fs.unlinkSync(path.join(referenceDir, 'SKILL.md'))
+    fs.rmdirSync(referenceDir)
+
     // 8. Preview & restore all from vault (expanded to concrete skillIds in previewToken) -> lossless rollback including alias junction
     const restoreBeforeOccupation = await worker.request('skills.previewRestore', { skillIds: 'all' })
     const aliasDestination = path.join(aliasDir, 'principle-fix-root-causes')

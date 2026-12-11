@@ -10,12 +10,16 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { openStore, parseMarkdownSections, resolveDbPath, type ContextHubStore } from '../mcp/store.mjs'
 import {
   applyBotProjection,
+  applyBotRecovery,
+  applyVaultMaintenance,
   archiveSkills,
   clearBotProjection,
   previewArchiveSkills,
   previewBotProjection,
+  previewBotRecovery,
   previewClearBotProjection,
   previewRestoreSkills,
+  previewVaultMaintenance,
   resolveSkillPaths,
   resolveUniqueBotDir,
   restoreSkills,
@@ -33,6 +37,9 @@ import type {
   SkillClearProjectionApply,
   SkillClearProjectionPreview,
   SkillGovernanceInventory,
+  SkillMaintenanceInput,
+  SkillMaintenancePreview,
+  SkillMaintenanceReceipt,
   SkillProjectionApply,
   SkillProjectionPreview,
   SkillRestoreApply,
@@ -720,11 +727,17 @@ interface BotPreviewIntent {
   planHash: string
 }
 
+type MaintenanceIntent = (
+  | { kind: 'bot_recovery'; target: BotPreviewIntent['target'] }
+  | { kind: 'vault_recovery' | 'migration'; skillId: string }
+) & { planHash: string }
+
 type PreviewIntents = {
   archive: VaultPreviewIntent
   restore: VaultPreviewIntent
   projection: BotPreviewIntent
   clear_projection: BotPreviewIntent
+  maintenance: MaintenanceIntent
 }
 
 type PreviewTokenRecord = { [A in keyof PreviewIntents]: { action: A; expiresAt: number; intent: PreviewIntents[A] } }[keyof PreviewIntents]
@@ -775,8 +788,14 @@ const SANITIZED_SKILL_ERROR_MESSAGES: Record<string, string> = {
   BOT_NOT_ACTIVE: '目标 Bot 未在当前 Orca 实时注册表中处于活跃状态。',
   BOT_IDENTITY_MISMATCH: '目标 Bot 目录的 bot.json 身份与实时注册表不一致。',
   BOT_ID_AMBIGUOUS: '检测到多个本地 Bot 目录使用相同身份标识，已拒绝写入以防误操作。',
-  RECOVERY_PENDING: '该 Bot 有待恢复的操作，请重新预览并确认原操作。',
+  RECOVERY_PENDING: '存在未完成的操作，可预览续做或退出。',
   RECOVERY_CONFLICT: '待恢复操作的文件归属或内容已变化，已保留现有文件。',
+  LEGACY_MANIFEST: '历史整树指纹或事务归属证据缺失，已保留原内容。',
+  MIGRATION_SOURCE_UNVERIFIED: '需要与历史摘要一致的独立全局对照包。',
+  NO_PENDING_OPERATION: '当前没有可退出的未完成操作。',
+  PUBLISH_UNSUPPORTED: '当前卷或系统缺少独占目录移动能力。',
+  PUBLISH_CROSS_VOLUME: '待移动目录与事务工作目录需要位于同一卷。',
+  PUBLISH_PATH_UNAVAILABLE: '技能或工作目录不可写。',
   MANUAL_MODIFICATION_CONFLICT: '受管技能目录已被手工修改，已拒绝覆盖或删除。',
   DESTINATION_EXISTS: '目标位置已存在同名条目，已拒绝覆盖。',
   PATH_ESCAPE: '检测到符号链接越界或非普通目录/文件，已拦截操作。',
@@ -861,6 +880,8 @@ export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
           activeInOrca: Boolean(matchedLive) && isUnique,
           profile: bot.profile,
           pendingAction: bot.pendingAction,
+          canExitPending: bot.canExitPending,
+          retainedSkills: bot.retainedSkills,
           registeredManagedCount: bot.registeredManagedCount,
           manifestRevision: bot.manifestRevision,
           managedSkills: bot.managedSkills,
@@ -878,6 +899,7 @@ export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
       paths: inv.paths,
       vaultManifestRevision: inv.vaultManifestRevision,
       pendingVaultOperations: inv.pendingVaultOperations,
+      retainedVaultSkills: inv.retainedVaultSkills,
       tokenEstimateNote: inv.tokenEstimateNote,
       healthyLimit: inv.healthyLimit,
       warnLimit: inv.warnLimit,
@@ -1091,6 +1113,46 @@ export function applyClearProjectionAction(input: { previewToken: string }): Ski
   })
 }
 
+export function previewMaintenanceAction(input: SkillMaintenanceInput): SkillMaintenancePreview {
+  return runSanitizedSkillOp(() => {
+    let displayName: string | null = null
+    let intent: MaintenanceIntent
+    let preview
+    if (input?.kind === 'bot_recovery') {
+      const target = resolveActiveBotByHandle(input.botHandle)
+      preview = previewBotRecovery(target.dirName, { expectedBotId: target.botId })
+      displayName = target.displayName
+      intent = { kind: input.kind, target, planHash: preview.planHash }
+    } else if (input?.kind === 'vault_recovery' || input?.kind === 'migration') {
+      preview = previewVaultMaintenance(input.skillId, input.kind === 'migration' ? 'migrate' : 'recover')
+      intent = { kind: input.kind, skillId: input.skillId, planHash: preview.planHash }
+    } else {
+      throw Object.assign(new Error('Unknown maintenance action'), { code: 'INVALID_PARAMS' })
+    }
+    const issued = preview.reason ? null : issuePreviewToken('maintenance', intent)
+    return {
+      skillId: preview.skillId, displayName, mode: preview.mode, reason: preview.reason,
+      previewToken: issued?.token ?? null, expiresAt: issued?.expiresAt ?? null
+    }
+  })
+}
+
+export function applyMaintenanceAction(input: { previewToken: string }): SkillMaintenanceReceipt {
+  return runSanitizedSkillOp(() => {
+    const approved = consumePreviewToken(input?.previewToken, 'maintenance')
+    if (approved.kind === 'bot_recovery') {
+      const { target, planHash } = approved
+      return applyBotRecovery(target.dirName, {
+        expectedBotId: target.botId, expectedPlanHash: planHash,
+        verifyBotActive: () => assertBotStillActive(target)
+      })
+    }
+    return applyVaultMaintenance(approved.skillId, approved.kind === 'migration' ? 'migrate' : 'recover', {
+      expectedPlanHash: approved.planHash
+    })
+  })
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('hub.overview', async (input) => buildHubOverview(input))
   orca.panels.handle('hub.entryDetail', async (input) => readHubEntryDetail(input))
@@ -1105,4 +1167,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('skills.applyProjection', async (input) => applyProjectionAction(input))
   orca.panels.handle('skills.previewClearProjection', async (input) => previewClearProjectionAction(input))
   orca.panels.handle('skills.clearProjection', async (input) => applyClearProjectionAction(input))
+  orca.panels.handle('skills.previewMaintenance', async (input) => previewMaintenanceAction(input))
+  orca.panels.handle('skills.applyMaintenance', async (input) => applyMaintenanceAction(input))
 }

@@ -112,6 +112,8 @@ export interface BotSkillInventoryItem {
   botId: string | null
   profile: string | null
   pendingAction: 'projection' | 'clear_projection' | null
+  canExitPending: boolean
+  retainedSkills: string[]
   registeredManagedCount: number
   manifestRevision: number
   managedSkills: ManagedBotSkillEntry[]
@@ -126,7 +128,8 @@ export interface SkillInventorySnapshot {
     botsLabel: string
   }
   vaultManifestRevision: number
-  pendingVaultOperations: Array<{ skillId: string; action: 'archive' | 'restore'; phase: 'retry' | 'cleanup' | 'legacy' }>
+  pendingVaultOperations: Array<{ skillId: string; action: 'archive' | 'restore'; phase: 'retry' | 'cleanup' | 'legacy'; canExit: boolean }>
+  retainedVaultSkills: string[]
   tokenEstimateNote: string
   healthyLimit: number
   warnLimit: number
@@ -384,6 +387,22 @@ export function previewArchiveSkills(skillIds: string[], options?: SkillStoreOpt
 export function archiveSkills(skillIds: string[], options?: SkillStoreOptions): ArchiveApplyResult
 export function previewRestoreSkills(skillIdsOrAll: string[] | 'all', options?: SkillStoreOptions): RestorePreviewResult
 export function restoreSkills(skillIdsOrAll: string[] | 'all', options?: SkillStoreOptions): RestoreApplyResult
+export interface SkillMaintenancePlan {
+  skillId: string
+  subject: 'vault' | 'bot'
+  mode: 'migrate' | 'release' | 'restore_original'
+  reason: string | null
+  planHash: string
+}
+export interface SkillMaintenanceResult {
+  skillId: string
+  mode: SkillMaintenancePlan['mode']
+  retained: boolean
+}
+export function previewVaultMaintenance(skillId: string, action: 'migrate' | 'recover', options?: SkillStoreOptions): SkillMaintenancePlan
+export function applyVaultMaintenance(skillId: string, action: 'migrate' | 'recover', options?: SkillStoreOptions): SkillMaintenanceResult
+export function previewBotRecovery(botDirName: string, options?: SkillStoreOptions): SkillMaintenancePlan
+export function applyBotRecovery(botDirName: string, options?: SkillStoreOptions): SkillMaintenanceResult
 export function previewBotProjection(
   botDirName: string,
   skillIds: string[] | null,

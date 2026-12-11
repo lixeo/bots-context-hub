@@ -23,13 +23,17 @@ import {
 } from './server.mjs'
 import {
   applyBotProjection,
+  applyBotRecovery,
+  applyVaultMaintenance,
   archiveSkills,
   clearBotProjection,
   computePackageManifestAndHash,
   previewArchiveSkills,
   previewBotProjection,
+  previewBotRecovery,
   previewClearBotProjection,
   previewRestoreSkills,
+  previewVaultMaintenance,
   readVaultManifest,
   restoreSkills,
   scanSkillInventory
@@ -996,8 +1000,8 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
     const originalManifest = fs.readFileSync(manifestFile)
     const inventory = scanSkillInventory(fx.opts)
     assert.deepEqual(inventory.pendingVaultOperations, [
-      { skillId: 'legacy-pending-archive', action: 'archive', phase: 'legacy' },
-      { skillId: 'legacy-pending-restore', action: 'restore', phase: 'legacy' }
+      { skillId: 'legacy-pending-archive', action: 'archive', phase: 'legacy', canExit: false },
+      { skillId: 'legacy-pending-restore', action: 'restore', phase: 'legacy', canExit: false }
     ])
     assert.equal(inventory.vaultSkills.find(({ skillId }) => skillId === 'legacy-v1').manifestState, 'legacy')
     assert.ok(previewRestoreSkills('all', fx.opts).conflicts.every(({ reason }) => reason === 'LEGACY_MANIFEST'))
@@ -1050,8 +1054,220 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
     assert.equal(upgraded.treeFingerprint, digest)
     assert.equal(upgraded.operation, undefined)
     assert.equal(fs.readFileSync(path.join(unknown, 'manual.txt'), 'utf8'), 'unverified legacy scratch')
+    assert.deepEqual(scanSkillInventory(fx.opts).retainedVaultSkills, [id])
     assert.equal(restoreSkills([id], fx.opts).restored[0].status, 'committed')
     assert.deepEqual(fs.readdirSync(path.join(original, 'empty')), [])
+  })
+
+
+  test('Round 5: publish preflight rejects unsupported storage and a cross-volume Bot before creating records', (t) => {
+    const fx = createIsolatedSkillEnv()
+    const source = seedSkill(fx.globalSkillsDir, 'fixture-volume', '# Original')
+    const original = childProcess.spawnSync
+    const unsupported = t.mock.method(childProcess, 'spawnSync', (...args) => {
+      if (args[2]?.env?.BCH_MOVE_PROBE === '1') return { status: 12 }
+      return original(...args)
+    })
+    syncBuiltinESMExports()
+    const before = fs.readdirSync(fx.root).sort()
+    try {
+      const result = archiveSkills(['fixture-volume'], fx.opts)
+      assert.equal(result.items[0].reason, 'PUBLISH_UNSUPPORTED')
+      assert.deepEqual(result.archived, [])
+      assert.deepEqual(fs.readdirSync(fx.root).sort(), before)
+      assert.equal(fs.readFileSync(path.join(source, 'SKILL.md'), 'utf8'), '# Original')
+    } finally {
+      unsupported.mock.restore()
+      syncBuiltinESMExports()
+    }
+
+    const bot = path.join(fx.botsDir, 'volume-bot')
+    const skills = path.join(bot, 'skills')
+    fs.mkdirSync(skills, { recursive: true })
+    fs.writeFileSync(path.join(bot, 'bot.json'), '{}')
+    const manual = seedSkill(skills, 'manual', '# Hand written')
+    const stat = fs.lstatSync
+    const junctionVolume = t.mock.method(fs, 'lstatSync', (file, options) => {
+      const entry = stat(file, options)
+      if (file === skills && options?.bigint) entry.dev += 1n
+      return entry
+    })
+    try {
+      const preview = previewBotProjection('volume-bot', ['fixture-volume'], null, fx.opts)
+      assert.deepEqual(preview.toAdd, [])
+      assert.equal(preview.manualConflicts[0].reason, 'PUBLISH_CROSS_VOLUME')
+      const applied = applyBotProjection('volume-bot', ['fixture-volume'], null, fx.opts)
+      assert.equal(applied.items[0].reason, 'PUBLISH_CROSS_VOLUME')
+    } finally {
+      junctionVolume.mock.restore()
+    }
+    assert.deepEqual(fs.readdirSync(bot).sort(), ['bot.json', 'skills'])
+    assert.deepEqual(fs.readdirSync(skills), ['manual'])
+    assert.equal(fs.readFileSync(path.join(manual, 'SKILL.md'), 'utf8'), '# Hand written')
+
+    const opts = { ...fx.opts, vaultDir: path.join(fx.root, 'absent-lock-parent', 'vault') }
+    seedSkill(fx.globalSkillsDir, 'second-package', '# Approved')
+    const approved = previewArchiveSkills(['fixture-volume', 'second-package'], opts)
+    fs.writeFileSync(path.join(source, 'SKILL.md'), '# Edited after approval')
+    assert.throws(() => archiveSkills(['fixture-volume', 'second-package'], {
+      ...opts, expectedRevision: approved.manifestRevision, expectedVaultPlans: approved.planHashes
+    }), { code: 'PREVIEW_STALE' })
+    assert.equal(fs.existsSync(path.dirname(opts.vaultDir)), false)
+  })
+
+  test('Round 5: an unfinished Bot update can recover its proven prior copy without deleting a manual occupant', (t) => {
+    const fx = createIsolatedSkillEnv()
+    const bot = path.join(fx.botsDir, 'exit-bot')
+    const source = seedSkill(fx.globalSkillsDir, 'managed-exit', '# Previous')
+    fs.mkdirSync(bot)
+    fs.writeFileSync(path.join(bot, 'bot.json'), '{}')
+    assert.deepEqual(applyBotProjection('exit-bot', ['managed-exit'], null, fx.opts).added, ['managed-exit'])
+    const skills = path.join(bot, 'skills')
+    const target = path.join(skills, 'managed-exit')
+    fs.writeFileSync(path.join(source, 'SKILL.md'), '# New')
+    const stop = interceptNativeMove(t, target, () => ({ status: 12 }))
+    try {
+      const attempt = applyBotProjection('exit-bot', ['managed-exit'], null, fx.opts)
+      assert.equal(attempt.items[0].status, 'recoverable_error')
+      assert.equal(attempt.items[0].reason, 'PUBLISH_UNSUPPORTED')
+    } finally {
+      stop()
+    }
+    fs.writeFileSync(path.join(source, 'SKILL.md'), '# Later source edit')
+    const blockedRetry = previewBotProjection('exit-bot', ['managed-exit'], null, fx.opts)
+    assert.equal(blockedRetry.manualConflicts[0].reason, 'SOURCE_CHANGED')
+    assert.deepEqual(blockedRetry.toUpdate, [])
+    const oldPreview = previewBotRecovery('exit-bot', fx.opts)
+    assert.equal(oldPreview.mode, 'restore_original')
+    seedSkill(skills, 'managed-exit', '# Manual blocking recovery')
+    assert.throws(() => applyBotRecovery('exit-bot', { ...fx.opts, expectedPlanHash: oldPreview.planHash }), { code: 'PREVIEW_STALE' })
+    assert.equal(fs.readFileSync(path.join(target, 'SKILL.md'), 'utf8'), '# Manual blocking recovery')
+    assert.equal(previewBotRecovery('exit-bot', fx.opts).mode, 'release')
+    fs.rmSync(target, { recursive: true })
+
+    const recovery = previewBotRecovery('exit-bot', fx.opts)
+    const done = applyBotRecovery('exit-bot', { ...fx.opts, expectedPlanHash: recovery.planHash })
+    assert.equal(done.mode, 'restore_original')
+    assert.equal(fs.readFileSync(path.join(target, 'SKILL.md'), 'utf8'), '# Previous')
+    assert.equal(fs.readFileSync(path.join(source, 'SKILL.md'), 'utf8'), '# Later source edit')
+    assert.equal(fs.existsSync(path.join(bot, '.orca-skill-transaction.json')), false)
+    assert.throws(() => applyBotRecovery('exit-bot', { ...fx.opts, expectedPlanHash: recovery.planHash }), { code: 'PREVIEW_STALE' })
+    assert.deepEqual(previewClearBotProjection('exit-bot', fx.opts).toRemove.map((row) => row.skillId), ['managed-exit'])
+  })
+
+  test('Round 5: published and committed packages survive explicit Vault transaction exit', (t) => {
+    const fx = createIsolatedSkillEnv()
+    const target = seedSkill(fx.globalSkillsDir, 'vault-exit', '# Original')
+    const alias = path.join(fx.aliasClaudeDir, 'vault-exit')
+    fs.symlinkSync(target, alias, process.platform === 'win32' ? 'junction' : 'dir')
+    assert.equal(archiveSkills(['vault-exit'], fx.opts).items[0].status, 'committed')
+
+    const beforeRestore = previewVaultMaintenance('vault-exit', 'recover', fx.opts)
+    assert.equal(beforeRestore.reason, 'NO_PENDING_OPERATION')
+    assert.throws(() => applyVaultMaintenance('vault-exit', 'recover', { ...fx.opts, expectedPlanHash: beforeRestore.planHash }),
+      { code: 'NO_PENDING_OPERATION' })
+
+    const symlink = fs.symlinkSync
+    const stopLink = t.mock.method(fs, 'symlinkSync', (from, to, type) => {
+      if (to === alias) throw Object.assign(new Error('fixture link unavailable'), { code: 'EPERM' })
+      return symlink(from, to, type)
+    })
+    try {
+      assert.equal(restoreSkills(['vault-exit'], fx.opts).items[0].reason, 'ALIAS_PENDING')
+    } finally {
+      stopLink.mock.restore()
+    }
+    fs.writeFileSync(path.join(target, 'SKILL.md'), '# Public package manually edited')
+    fs.writeFileSync(alias, 'manual alias')
+    const recovery = previewVaultMaintenance('vault-exit', 'recover', fx.opts)
+    assert.equal(recovery.mode, 'release')
+    assert.equal(applyVaultMaintenance('vault-exit', 'recover', { ...fx.opts, expectedPlanHash: recovery.planHash }).retained, true)
+    assert.equal(readVaultManifest(fx.opts).archived['vault-exit'].state, 'committed')
+    assert.equal(readVaultManifest(fx.opts).archived['vault-exit'].operation, undefined)
+    assert.equal(fs.readFileSync(path.join(fx.vaultDir, 'skills', 'vault-exit', 'SKILL.md'), 'utf8'), '# Original')
+    assert.equal(fs.readFileSync(path.join(target, 'SKILL.md'), 'utf8'), '# Public package manually edited')
+    assert.equal(fs.readFileSync(alias, 'utf8'), 'manual alias')
+    assert.deepEqual(scanSkillInventory(fx.opts).retainedVaultSkills, ['vault-exit'])
+    assert.throws(() => applyVaultMaintenance('vault-exit', 'recover', { ...fx.opts, expectedPlanHash: recovery.planHash }),
+      { code: 'PREVIEW_STALE' })
+  })
+
+  test('Round 5: Vault migration requires historically corroborated independent bytes and a matching directory tree', () => {
+    const fx = createIsolatedSkillEnv()
+    const id = 'legacy-move'
+    const source = seedSkill(fx.globalSkillsDir, id, '# Legacy', { references: { 'é.md': 'history' } })
+    fs.mkdirSync(path.join(source, 'empty'))
+    assert.equal(archiveSkills([id], fx.opts).items[0].status, 'committed')
+    const manifestFile = path.join(fx.vaultDir, 'vault-manifest.json')
+    const manifest = readVaultManifest(fx.opts)
+    const entry = manifest.archived[id]
+    delete entry.treeFingerprint
+    delete entry.fingerprintVersion
+    fs.writeFileSync(manifestFile, JSON.stringify(manifest))
+
+    const bot = path.join(fx.botsDir, 'migration-bot')
+    fs.mkdirSync(bot)
+    fs.writeFileSync(path.join(bot, 'bot.json'), '{}')
+    const initialManifest = fs.readFileSync(manifestFile)
+    assert.equal(previewRestoreSkills([id], fx.opts).conflicts[0].reason, 'LEGACY_MANIFEST')
+    assert.equal(previewBotProjection('migration-bot', [id], null, fx.opts).manualConflicts[0].reason, 'LEGACY_MANIFEST')
+    assert.deepEqual(applyBotProjection('migration-bot', [id], null, fx.opts).added, [])
+    assert.deepEqual(fs.readFileSync(manifestFile), initialManifest)
+    assert.equal(previewVaultMaintenance(id, 'migrate', fx.opts).reason, 'MIGRATION_SOURCE_UNVERIFIED')
+
+    seedSkill(fx.globalSkillsDir, id, '# Legacy', { references: { 'é.md': 'history' } })
+    assert.equal(previewArchiveSkills([id], fx.opts).conflicts[0].reason, 'LEGACY_MANIFEST')
+    const archived = path.join(fx.vaultDir, 'skills', id)
+    const absent = path.join(fx.vaultDir, 'fixture-relocated')
+    fs.renameSync(archived, absent)
+    assert.equal(previewBotProjection('migration-bot', [id], null, fx.opts).manualConflicts[0].reason, 'LEGACY_MANIFEST')
+    fs.renameSync(absent, archived)
+    assert.equal(previewVaultMaintenance(id, 'migrate', fx.opts).reason, 'MIGRATION_SOURCE_UNVERIFIED')
+    fs.mkdirSync(path.join(source, 'empty'))
+    const reference = path.join(source, 'references', 'é.md')
+    fs.unlinkSync(reference)
+    fs.linkSync(path.join(archived, 'references', 'é.md'), reference)
+    assert.equal(previewVaultMaintenance(id, 'migrate', fx.opts).reason, 'MIGRATION_SOURCE_UNVERIFIED')
+    fs.unlinkSync(reference)
+    fs.writeFileSync(reference, 'history')
+    const approved = previewVaultMaintenance(id, 'migrate', fx.opts)
+    assert.equal(approved.reason, null)
+    fs.writeFileSync(reference, 'edited')
+    assert.throws(() => applyVaultMaintenance(id, 'migrate', { ...fx.opts, expectedPlanHash: approved.planHash }),
+      { code: 'PREVIEW_STALE' })
+    fs.writeFileSync(reference, 'history')
+    const fresh = previewVaultMaintenance(id, 'migrate', fx.opts)
+    assert.equal(applyVaultMaintenance(id, 'migrate', { ...fx.opts, expectedPlanHash: fresh.planHash }).mode, 'migrate')
+    assert.equal(readVaultManifest(fx.opts).archived[id].fingerprintVersion, 1)
+    assert.equal(previewBotProjection('migration-bot', [id], null, fx.opts).toAdd[0].source, 'vault')
+    assert.equal(previewRestoreSkills([id], fx.opts).conflicts[0].reason, 'already_exists_in_global')
+    assert.equal(fs.readFileSync(path.join(source, 'SKILL.md'), 'utf8'), '# Legacy')
+  })
+
+  test('Round 5: a different locale file order does not invalidate a versioned tree fingerprint', (t) => {
+    const fx = createIsolatedSkillEnv()
+    const id = 'sort-proof'
+    seedSkill(fx.globalSkillsDir, id, '# Same contents', { references: { 'a.md': 'a', 'ä.md': 'umlaut', 'z.md': 'z' } })
+    assert.equal(archiveSkills([id], fx.opts).archived.length, 1)
+    const bot = path.join(fx.botsDir, 'sort-bot')
+    fs.mkdirSync(bot)
+    fs.writeFileSync(path.join(bot, 'bot.json'), '{}')
+    assert.deepEqual(applyBotProjection('sort-bot', [id], null, fx.opts).added, [id])
+    const stored = path.join(fx.vaultDir, 'skills', id)
+    const previousDigest = computePackageManifestAndHash(stored).packageSha256
+    const compare = String.prototype.localeCompare
+    const reordered = t.mock.method(String.prototype, 'localeCompare', function (other, ...args) {
+      return -compare.call(this, other, ...args)
+    })
+    try {
+      assert.notEqual(computePackageManifestAndHash(stored).packageSha256, previousDigest)
+      assert.equal(previewRestoreSkills([id], fx.opts).toRestore.length, 1)
+      const projection = previewBotProjection('sort-bot', [id], null, fx.opts)
+      assert.equal(projection.toKeep.length, 1)
+      assert.deepEqual(projection.manualConflicts, [])
+    } finally {
+      reordered.mock.restore()
+    }
   })
 
   test('Round 3: real Stdio preserves all eight tools, error privacy, and cursor progress across both protocols and framings', async () => {
@@ -1108,9 +1324,10 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
           assert.equal(skillSchema.section.oneOf[1].maxLength, 500)
           assert.equal(skillSchema.reference_path.maxLength, 256)
 
-          const scope = 'wire-sample'
-          const handle = `ctx://${scope}/document`
-          const put = await tool('ctx_put', { scope, key: 'document', title: 'Synthetic', summary: 'Example', content: '# Context fixture' })
+          const scope = 'wire:sample'
+          const key = 'guide/document:notes'
+          const handle = `ctx://${scope}/${key}`
+          const put = await tool('ctx_put', { scope, key, title: 'Synthetic', summary: 'Example', content: '# Context fixture' })
           assert.equal(put.text.handle, handle)
           assert.equal((await tool('ctx_index', { scope })).text.entries[0].handle, handle)
           assert.equal((await tool('ctx_get', { handle })).text.text, '# Context fixture')
@@ -1120,13 +1337,17 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
           const conflict = (await tool('ctx_ssot_patch', { scope, expected_version: 0, goal: 'Must not replace' })).text
           assert.equal(conflict.error_code, 'VERSION_CONFLICT')
           assert.deepEqual([conflict.scope, conflict.expected_version, conflict.current_version], [scope, 0, 1])
-          assert.equal((await tool('ctx_get', { handle: 'ctx://wire-sample/missing' })).text.handle, 'ctx://wire-sample/missing')
-          const contextError = await tool('ctx_get', { handle, section: privateMarker })
+          assert.equal((await tool('ctx_get', { handle: 'ctx://wire:sample/missing' })).text.handle, 'ctx://wire:sample/missing')
+          const noSection = await tool('ctx_get', { handle, section: 'Heading: 示例' })
+          assert.equal(noSection.text.section, 'Heading: 示例')
+          const contextError = await tool('ctx_get', { handle, section: 'Heading (C:/secret/' + privateMarker + ')' })
           assert.equal(contextError.text.error_code, 'SECTION_NOT_FOUND')
           assert.equal(contextError.text.handle, handle)
+          const pathLikeHandle = await tool('ctx_get', { handle: 'ctx://wire:sample/nested/C:/secret/' + privateMarker })
+          assert.equal(pathLikeHandle.text.error_code, 'NOT_FOUND')
           const invalidHandle = await tool('ctx_get', { handle: 'C:/secret/' + privateMarker })
           const invalidKey = await tool('ctx_index', { [privateMarker]: 'caller bytes' })
-          for (const reply of [contextError, invalidHandle, invalidKey]) {
+          for (const reply of [contextError, pathLikeHandle, invalidHandle, invalidKey]) {
             assert.ok(!JSON.stringify(reply).includes(privateMarker))
           }
           assert.equal(invalidHandle.error.code, -32602)

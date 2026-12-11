@@ -204,6 +204,8 @@ export interface SkillGovernanceBotItem {
   activeInOrca: boolean
   profile: string | null
   pendingAction: 'projection' | 'clear_projection' | null
+  canExitPending: boolean
+  retainedSkills: string[]
   registeredManagedCount: number
   manifestRevision: number
   managedSkills: ManagedBotSkillInfo[]
@@ -218,7 +220,8 @@ export interface SkillGovernanceInventory {
     botsLabel: string
   }
   vaultManifestRevision: number
-  pendingVaultOperations: Array<{ skillId: string; action: 'archive' | 'restore'; phase: 'retry' | 'cleanup' | 'legacy' }>
+  pendingVaultOperations: Array<{ skillId: string; action: 'archive' | 'restore'; phase: 'retry' | 'cleanup' | 'legacy'; canExit: boolean }>
+  retainedVaultSkills: string[]
   tokenEstimateNote: string
   healthyLimit: number
   warnLimit: number
@@ -380,6 +383,25 @@ export interface SkillClearProjectionApply {
   cleanupPending: string[]
 }
 
+export type SkillMaintenanceInput =
+  | { kind: 'bot_recovery'; botHandle: string }
+  | { kind: 'vault_recovery' | 'migration'; skillId: string }
+
+export interface SkillMaintenancePreview {
+  skillId: string
+  displayName: string | null
+  mode: 'migrate' | 'release' | 'restore_original'
+  reason: string | null
+  previewToken: string | null
+  expiresAt: number | null
+}
+
+export interface SkillMaintenanceReceipt {
+  skillId: string
+  mode: SkillMaintenancePreview['mode']
+  retained: boolean
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'hub.overview': {
@@ -424,6 +446,14 @@ declare module 'orca' {
     'skills.clearProjection': {
       input: { previewToken: string }
       output: SkillClearProjectionApply
+    }
+    'skills.previewMaintenance': {
+      input: SkillMaintenanceInput
+      output: SkillMaintenancePreview
+    }
+    'skills.applyMaintenance': {
+      input: { previewToken: string }
+      output: SkillMaintenanceReceipt
     }
   }
 }
