@@ -631,6 +631,78 @@ test('resolveOrcaCliCandidates & queryActiveOrcaBots: Linux prioritizes shim/orc
   firstAttemptBad = true
   assert.equal(main.queryActiveOrcaBots(sharedOpts).available, true)
   assert.deepEqual(cacheOrder, [electronCli])
+
+  // 6. Lazy stop: when highest-priority candidate succeeds, lower-priority candidates are NEVER probed or stat'd
+  const lazyChecked: string[] = []
+  const lazyExecuted: string[] = []
+  const lazyRes = main.queryActiveOrcaBots({
+    platform: 'linux',
+    execPath: '/opt/Orca/orca-ide',
+    homeDir: '/home/tester',
+    env: { PATH: '/usr/bin' },
+    isExecutable: (p) => {
+      lazyChecked.push(p)
+      return p === shimPath || p === electronCli || p === usrOrcaIde
+    },
+    readFileHead: () => shimHeader,
+    resolveRealPath: (p) => p,
+    execCli: (cliPath, _args, _timeout, childEnv) => {
+      lazyExecuted.push(cliPath)
+      assert.equal(childEnv.ORCA_CLI_COMMAND, undefined)
+      assert.equal(childEnv.ORCA_CLI_HANDOFF, undefined)
+      return JSON.stringify({ ok: true, result: { bots: [{ id: 'lazy-1', name: 'Lazy-Bot' }] } })
+    }
+  })
+  assert.equal(lazyRes.available, true)
+  assert.deepEqual(lazyChecked, [shimPath])
+  assert.deepEqual(lazyExecuted, [shimPath])
+
+  // 7. Subprocess env strips poisoned ORCA_CLI_COMMAND & ORCA_CLI_HANDOFF (verified with a REAL spawned fallback CLI)
+  // and POSIX mkfifo (FIFO with no writer) never blocks candidate discovery or execution.
+  if (process.platform !== 'win32') {
+    const root = createTempRoot()
+    const fifoDir = path.join(root, 'xdg', 'orca', 'linux-orca-cli-shim')
+    fs.mkdirSync(fifoDir, { recursive: true })
+    const fifoPath = path.join(fifoDir, 'orca')
+    execFileSync('mkfifo', [fifoPath], { timeout: 3000 })
+    fs.chmodSync(fifoPath, 0o755)
+
+    const fallbackBinDir = path.join(root, 'fake-orca', 'resources', 'bin')
+    fs.mkdirSync(fallbackBinDir, { recursive: true })
+    const fallbackCli = path.join(fallbackBinDir, 'orca-ide')
+    fs.writeFileSync(
+      fallbackCli,
+      `#!${process.execPath}\nconsole.log(JSON.stringify({ ok: true, result: { bots: [{ id: 'env-proof', name: process.env.ORCA_CLI_COMMAND || process.env.ORCA_CLI_HANDOFF || 'CLEAN_ENV' }] } }))\n`,
+      { mode: 0o755 }
+    )
+
+    const t0 = Date.now()
+    const realRes = main.queryActiveOrcaBots({
+      platform: 'linux',
+      execPath: path.join(root, 'fake-orca', 'orca-ide'),
+      homeDir: path.join(root, 'empty-home'),
+      env: {
+        ORCA_CLI_COMMAND: '/usr/bin/orca',
+        ORCA_CLI_HANDOFF: '/usr/bin/orca',
+        XDG_CONFIG_HOME: path.join(root, 'xdg'),
+        PATH: ''
+      }
+    })
+    const elapsedMs = Date.now() - t0
+    assert.ok(elapsedMs < 3000, `FIFO check or fallback CLI unexpectedly blocked (${elapsedMs}ms)`)
+    assert.equal(realRes.available, true)
+    assert.equal(realRes.byId.get('env-proof')?.name, 'CLEAN_ENV')
+
+    // Also verify non-blocking readFileHead directly against FIFO even if isExecutable were forced true
+    const fifoBypassRes = main.resolveOrcaCliCandidates({
+      platform: 'linux',
+      execPath: path.join(root, 'fake-orca', 'orca-ide'),
+      homeDir: path.join(root, 'empty-home'),
+      env: { XDG_CONFIG_HOME: path.join(root, 'xdg'), PATH: '' },
+      isExecutable: (p) => p === fifoPath || p === fallbackCli
+    })
+    assert.ok(fifoBypassRes.includes(fallbackCli))
+  }
 })
 
 test('P1-01, P1-10, P1-11 & Hardening #5: live ID over stale disk name, CLI fail/empty blocks disk targets, exact Ünicode/topic matching, CommonMark SOUL', async () => {

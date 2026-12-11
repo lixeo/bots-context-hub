@@ -89,18 +89,26 @@ bots-context-hub/
 
 ### 2. 安装与更新 Orca 侧边栏插件（Monorepo 本地路径）
 
-本插件位于 `plugings` monorepo 的子目录 `bots-context-hub/` 中。Orca 当前不支持直接安装 GitHub 子目录 URL（如 `orca plugin install https://github.com/lixeo/plugings/tree/main/bots-context-hub` 会把子目录路径解析为分支名而失败）。请克隆仓库后按本地子目录安装与更新（无需构建步骤）：
+本插件位于 `plugings` monorepo 的子目录 `bots-context-hub/` 中。Orca 当前不支持直接安装 GitHub 子目录 URL（例如把 `/tree/main/bots-context-hub` 传入 `plugin install` 会将子目录路径误解析为分支名而失败）。请克隆仓库后按本地子目录安装与更新（无需构建步骤）。
+
+> Linux 外部终端请使用 `orca-ide`（避免误触发系统 `/usr/bin/orca` GNOME 屏幕阅读器；Orca 内置终端亦可用 `orca`）；macOS / Windows 使用 `orca`。
+
+#### Linux
+
+```bash
+git clone https://github.com/lixeo/plugings.git <local-plugings-dir>
+orca-ide plugin install <local-plugings-dir>/bots-context-hub
+# 后续更新：
+git -C <local-plugings-dir> pull && orca-ide plugin install <local-plugings-dir>/bots-context-hub
+```
+
+#### macOS / Windows
 
 ```sh
 git clone https://github.com/lixeo/plugings.git <local-plugings-dir>
 orca plugin install <local-plugings-dir>/bots-context-hub
-```
-
-后续更新：
-
-```sh
-git -C <local-plugings-dir> pull
-orca plugin install <local-plugings-dir>/bots-context-hub
+# 后续更新：
+git -C <local-plugings-dir> pull && orca plugin install <local-plugings-dir>/bots-context-hub
 ```
 
 首次安装带 `trusted-worker` 的插件时，Orca 会返回审批指纹并提示附带 `--approve <fingerprint>` 重跑同一条安装命令。
@@ -109,7 +117,11 @@ orca plugin install <local-plugings-dir>/bots-context-hub
 
 先查询当前活跃 Bot ID 或名称（也可直接在侧边栏 **Tab 3 · 规范与接入** 复制单 Bot 或全部活跃 Bot 的批量命令）：
 
-```sh
+```bash
+# Linux（外部终端与 Orca 内置终端均可用）
+orca-ide bot list --environment local --json
+
+# macOS / Windows
 orca bot list --environment local --json
 ```
 
@@ -152,7 +164,7 @@ orca bot tools add '''<node24-absolute-path>'' ''<local-plugings-dir>\bots-conte
 
 ## 开发与门禁验证命令
 
-在仓库根目录执行：
+在仓库根目录执行（Linux 外部终端将 `orca` 替换为 `orca-ide`）：
 
 ```sh
 node --test --test-timeout=15000 bots-context-hub/mcp/server.test.mjs
