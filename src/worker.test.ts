@@ -46,60 +46,164 @@ afterEach(() => {
 })
 
 /**
- * Strict POSIX command tokenizer mirror (checks Orca-style Layer-2 shell-divergence rule:
- * double-quoted `$` or backtick diverges from POSIX shell and is rejected).
+ * Mirrors Orca's `tokenizeCustomCommandTemplate(template, backslash)` rules for both
+ * POSIX ('escape') and Windows ('literal') modes, verifying exact tokens and `divergesFromShell === false`.
  */
-function tokenizePosixMcpCommand(input: string): { tokens: string[]; divergesFromShell: boolean } {
+function tokenizeOrcaCommand(
+  template: string,
+  backslash: 'escape' | 'literal'
+): { ok: boolean; tokens: string[]; divergesFromShell: boolean; unquotedShellSyntax: boolean } {
+  const backslashEscapes = backslash === 'escape'
+  const shellSyntaxRe = /[|&;<>(){}[\]*?!]/
   const tokens: string[] = []
-  let cur = ''
-  let hasToken = false
-  let inSingle = false
-  let inDouble = false
+  let current = ''
+  let inToken = false
   let divergesFromShell = false
+  let unquotedShellSyntax = false
+  let anyDiverges = false
+  let anyUnquotedShell = false
+  let quote: '"' | "'" | null = null
 
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i]
-    if (inSingle) {
-      if (ch === "'") inSingle = false
-      else cur += ch
+  for (let i = 0; i < template.length; ) {
+    const ch = template[i]
+    if (quote) {
+      if (backslashEscapes && ch === '\\' && quote === '"' && i + 1 < template.length) {
+        divergesFromShell ||= !'$`"\\'.includes(template[i + 1])
+        current += template[i + 1]
+        i += 2
+        continue
+      }
+      divergesFromShell ||=
+        quote === '"' && (ch === '`' || (ch === '$' && '({'.includes(template[i + 1] ?? '\0')))
+      if (ch === quote) {
+        quote = null
+        inToken = true
+        i += 1
+        continue
+      }
+      current += ch
+      i += 1
       continue
     }
-    if (inDouble) {
-      if (ch === '"') {
-        inDouble = false
-      } else if (ch === '\\' && i + 1 < input.length) {
-        cur += input[++i]
-      } else {
-        if (ch === '$' || ch === '`') divergesFromShell = true
-        cur += ch
-      }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      inToken = true
+      i += 1
+      continue
+    }
+    if (backslashEscapes && ch === '\\' && i + 1 < template.length) {
+      divergesFromShell ||= template[i + 1] === '\n'
+      current += template[i + 1]
+      inToken = true
+      i += 2
       continue
     }
     if (/\s/.test(ch)) {
-      if (hasToken) {
-        tokens.push(cur)
-        cur = ''
-        hasToken = false
+      if (inToken) {
+        tokens.push(current)
+        anyDiverges ||= divergesFromShell
+        anyUnquotedShell ||= unquotedShellSyntax
+        current = ''
+        inToken = false
+        divergesFromShell = false
+        unquotedShellSyntax = false
       }
+      i += 1
       continue
     }
-    hasToken = true
-    if (ch === "'") {
-      inSingle = true
-    } else if (ch === '"') {
-      inDouble = true
-    } else if (ch === '\\' && i + 1 < input.length) {
-      cur += input[++i]
-    } else {
-      if (ch === '$' || ch === '`') divergesFromShell = true
-      cur += ch
-    }
+    divergesFromShell ||= backslashEscapes && ch === '\\' && i + 1 >= template.length
+    divergesFromShell ||=
+      ';&|<>`'.includes(ch) ||
+      (ch === '#' && !inToken) ||
+      (ch === '$' && '({\'"'.includes(template[i + 1] ?? '\0'))
+    unquotedShellSyntax ||= shellSyntaxRe.test(ch)
+    current += ch
+    inToken = true
+    i += 1
   }
-  if (hasToken) tokens.push(cur)
-  return { tokens, divergesFromShell }
+  if (quote) {
+    return { ok: false, tokens: [], divergesFromShell: true, unquotedShellSyntax: true }
+  }
+  if (inToken) {
+    tokens.push(current)
+    anyDiverges ||= divergesFromShell
+    anyUnquotedShell ||= unquotedShellSyntax
+  }
+  return { ok: true, tokens, divergesFromShell: anyDiverges, unquotedShellSyntax: anyUnquotedShell }
 }
 
-test('P1-01: cross-platform formatBotToolsAddCommand (linux/darwin/win32) preserves two-layer POSIX & Win32 argv semantics', () => {
+/**
+ * Mirrors Windows PowerShell 5.1 single-quoted argument passing to a native Win32 process (CommandLineToArgvW).
+ */
+function parsePs51BotToolsAddArgv(cmd: string): string[] {
+  const prefix = 'orca bot tools add '
+  assert.ok(cmd.startsWith(prefix))
+  const rest = cmd.slice(prefix.length)
+  const rawTokens: string[] = []
+
+  for (let i = 0; i < rest.length; ) {
+    while (i < rest.length && /\s/.test(rest[i])) i += 1
+    if (i >= rest.length) break
+    if (rest[i] === "'") {
+      let val = ''
+      i += 1
+      let closed = false
+      while (i < rest.length) {
+        const ch = rest[i]
+        if ("'\u2018\u2019\u201a\u201b".includes(ch)) {
+          if (i + 1 < rest.length && rest[i + 1] === ch) {
+            val += ch
+            i += 2
+            continue
+          }
+          if (ch === "'") {
+            closed = true
+            i += 1
+            break
+          }
+          throw new Error(`Unescaped Unicode single quote in PS5.1 literal: ${ch}`)
+        }
+        val += ch
+        i += 1
+      }
+      assert.equal(closed, true, 'Unclosed PS5.1 single-quoted argument')
+      rawTokens.push(val)
+    } else {
+      let val = ''
+      while (i < rest.length && !/\s/.test(rest[i])) val += rest[i++]
+      rawTokens.push(val)
+    }
+  }
+
+  // Decode each token as PowerShell 5.1 -> Win32 CommandLineToArgvW
+  return rawTokens.map((psVal) => {
+    const cmdLine = /\s/.test(psVal) ? `"${psVal}"` : psVal
+    let out = ''
+    for (let i = 0; i < cmdLine.length; ) {
+      if (cmdLine[i] === '\\') {
+        let bs = 0
+        while (i < cmdLine.length && cmdLine[i] === '\\') {
+          bs += 1
+          i += 1
+        }
+        if (i < cmdLine.length && cmdLine[i] === '"') {
+          out += '\\'.repeat(Math.floor(bs / 2))
+          if (bs % 2 === 1) out += '"'
+          i += 1
+        } else {
+          out += '\\'.repeat(bs)
+        }
+      } else if (cmdLine[i] === '"') {
+        i += 1
+      } else {
+        out += cmdLine[i++]
+      }
+    }
+    return out
+  })
+}
+
+test('P1-01: cross-platform formatBotToolsAddCommand (linux/darwin/win32) preserves two-layer POSIX & Win32 Orca tokenizer semantics', () => {
   // 1. Linux & macOS POSIX shell quoting: clean single-quoted inner args without shell divergence
   for (const plat of ['linux', 'darwin'] as const) {
     const posixCmd = main.formatBotToolsAddCommand(
@@ -114,7 +218,7 @@ test('P1-01: cross-platform formatBotToolsAddCommand (linux/darwin/win32) preser
     )
   }
 
-  // Real two-layer /bin/sh + strict Layer-2 tokenizer verification on POSIX platforms:
+  // Real two-layer /bin/sh + Orca 'escape' tokenizer verification on POSIX platforms:
   // covers ${team}, backticks `id`, spaces, ASCII & curly quotes, double quotes, $HOME, !bang, and trailing \
   if (process.platform !== 'win32') {
     const posixCases: Array<[string, string, string]> = [
@@ -135,9 +239,11 @@ test('P1-01: cross-platform formatBotToolsAddCommand (linux/darwin/win32) preser
       assert.equal(layer1.length, 7)
       assert.deepEqual(layer1.slice(1), ['--name', 'bots-context-hub', '--bot', botTarget, '--environment', 'local'])
 
-      // Layer-2 Orca-compatible tokenizer MUST NOT flag divergesFromShell and MUST recover exact [nodeExe, serverPath]
-      const layer2Tok = tokenizePosixMcpCommand(layer1[0])
+      // Layer-2 Orca 'escape' tokenizer MUST NOT flag divergesFromShell and MUST recover exact [nodeExe, serverPath]
+      const layer2Tok = tokenizeOrcaCommand(layer1[0], 'escape')
+      assert.equal(layer2Tok.ok, true)
       assert.equal(layer2Tok.divergesFromShell, false, `Layer-2 diverged for ${layer1[0]}`)
+      assert.equal(layer2Tok.unquotedShellSyntax, false)
       assert.deepEqual(layer2Tok.tokens, [nodeExe, serverPath])
 
       // Also verify real /bin/sh produces the exact same Layer-2 argv (zero shell expansion!)
@@ -152,17 +258,28 @@ test('P1-01: cross-platform formatBotToolsAddCommand (linux/darwin/win32) preser
     }
   }
 
-  // 2. Windows PowerShell 5.1 quoting (U+2019, ASCII ', spaces, double-quoted bot names, and trailing backslashes)
-  const winCmd = main.formatBotToolsAddCommand(
-    'C:\\Users\\O\u2019Neil\\中文 path\\dir\\',
-    'Bot "Alpha"\\',
-    'C:\\Program Files\\nodejs\\node.exe',
-    'win32'
-  )
-  assert.equal(
-    winCmd,
-    `orca bot tools add '\\"C:\\Program Files\\nodejs\\node.exe\\" \\"C:\\Users\\O\u2019\u2019Neil\\中文 path\\dir\\\\\\"' --name bots-context-hub --bot 'Bot \\"Alpha\\"\\\\' --environment local`
-  )
+  // 2. Windows PowerShell 5.1 Layer-1 + Orca 'literal' Layer-2 verification:
+  // covers ${team}, backticks `id`, spaces, ASCII & curly quotes, trailing \, and double-quoted --bot names
+  const winCases: Array<[string, string, string]> = [
+    ['C:\\Program Files\\nodejs\\node.exe', 'C:\\repo\\bots-context-hub\\mcp\\server.mjs', 'O\u2019Neil-Bot'],
+    ['C:\\Program Files\\nodejs\\node.exe', 'C:\\repo\\${team}\\server.mjs', 'Bot "Alpha"'],
+    ['C:\\Program Files\\nodejs\\node.exe', 'C:\\repo\\`id`\\server.mjs', 'Bot "Alpha"\\'],
+    ['C:\\Program Files\\nodejs\\node.exe', "C:\\Users\\O'Neil\u2019s\\中文 path\\dir\\", 'BotAlpha\\'],
+    ['C:\\Program Files\\nodejs\\node.exe', "C:\\dir\\'file.mjs", 'Simple-Bot']
+  ]
+  for (const [nodeExe, serverPath, botTarget] of winCases) {
+    const cmd = main.formatBotToolsAddCommand(serverPath, botTarget, nodeExe, 'win32')
+    const layer1 = parsePs51BotToolsAddArgv(cmd)
+    assert.equal(layer1.length, 7)
+    assert.deepEqual(layer1.slice(1), ['--name', 'bots-context-hub', '--bot', botTarget, '--environment', 'local'])
+
+    const layer2 = tokenizeOrcaCommand(layer1[0], 'literal')
+    assert.equal(layer2.ok, true, `Layer-2 failed for ${layer1[0]}`)
+    assert.equal(layer2.divergesFromShell, false, `Layer-2 literal diverged for ${layer1[0]}`)
+    assert.equal(layer2.unquotedShellSyntax, false)
+    assert.deepEqual(layer2.tokens, [nodeExe, serverPath])
+  }
+
   // No-space Windows bot target with trailing backslash MUST NOT double trailing backslash
   const winNoSpaceBotCmd = main.formatBotToolsAddCommand(
     'C:\\repo\\mcp\\server.mjs',
@@ -173,13 +290,8 @@ test('P1-01: cross-platform formatBotToolsAddCommand (linux/darwin/win32) preser
   assert.ok(winNoSpaceBotCmd.endsWith("--bot 'BotAlpha\\' --environment local"))
 
   if (process.platform === 'win32') {
-    for (const botTarget of ['O\u2019Neil-Bot', 'Bot "Alpha"', 'Bot "Alpha"\\', 'BotAlpha\\']) {
-      const cmd = main.formatBotToolsAddCommand(
-        'C:\\Users\\O\u2019Neil\\中文 path\\bots-context-hub\\mcp\\server.mjs',
-        botTarget,
-        'C:\\Program Files\\nodejs\\node.exe',
-        'win32'
-      )
+    for (const [nodeExe, serverPath, botTarget] of winCases) {
+      const cmd = main.formatBotToolsAddCommand(serverPath, botTarget, nodeExe, 'win32')
       const argsTail = cmd.slice('orca bot tools add '.length)
       const probeScript = `node -e "console.log(JSON.stringify(process.argv.slice(1)))" ${argsTail}`
       const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', probeScript], {
@@ -188,15 +300,12 @@ test('P1-01: cross-platform formatBotToolsAddCommand (linux/darwin/win32) preser
         windowsHide: true
       }).trim()
       const parsed = JSON.parse(out) as string[]
-      assert.deepEqual(parsed, [
-        '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\O\u2019Neil\\中文 path\\bots-context-hub\\mcp\\server.mjs"',
-        '--name',
-        'bots-context-hub',
-        '--bot',
-        botTarget,
-        '--environment',
-        'local'
-      ])
+      assert.equal(parsed.length, 7)
+      assert.deepEqual(parsed.slice(1), ['--name', 'bots-context-hub', '--bot', botTarget, '--environment', 'local'])
+      const layer2 = tokenizeOrcaCommand(parsed[0], 'literal')
+      assert.equal(layer2.ok, true)
+      assert.equal(layer2.divergesFromShell, false)
+      assert.deepEqual(layer2.tokens, [nodeExe, serverPath])
     }
   }
 })

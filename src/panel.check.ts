@@ -151,7 +151,7 @@ const sampleCompliance: ComplianceAudit = {
       hasSkillFile: true,
       compliant: true,
       registerCommand:
-        "orca bot tools add '\\\"C:\\Program Files\\nodejs\\node.exe\\\" \\\"C:\\repo\\mcp\\server.mjs\\\"' --name bots-context-hub --bot 'bot-codex-1' --environment local"
+        "orca bot tools add '''C:\\Program Files\\nodejs\\node.exe'' ''C:\\repo\\mcp\\server.mjs''' --name bots-context-hub --bot 'bot-codex-1' --environment local"
     },
     {
       dirName: 'chat',
@@ -171,7 +171,7 @@ const sampleCompliance: ComplianceAudit = {
   nodeMeetsRequirement: true,
   commandShellKind: 'powershell',
   registerCommandExample:
-    "orca bot tools add '\\\"C:\\Program Files\\nodejs\\node.exe\\\" \\\"C:\\repo\\mcp\\server.mjs\\\"' --name bots-context-hub --bot 'bot-codex-1' --environment local",
+    "orca bot tools add '''C:\\Program Files\\nodejs\\node.exe'' ''C:\\repo\\mcp\\server.mjs''' --name bots-context-hub --bot 'bot-codex-1' --environment local",
   refreshedAt: 1796890000000
 }
 

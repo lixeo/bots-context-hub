@@ -422,17 +422,20 @@ function posixOuterQuote(raw: string): string {
   return `"${raw.replace(/([\\"$`])/g, '\\$1')}"`
 }
 
-function escapeDoubleQuotedArgWin32(raw: string): string {
-  // Escape embedded quotes and double trailing backslashes before the closing quote for Win32 CommandLineToArgvW.
-  return raw.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')
+function quoteMcpToken(raw: string): string {
+  // Single-quoted segments keep $, `, \, ", spaces, and trailing \ literal in Orca's tokenizer
+  // under both 'literal' (win32) and 'escape' (posix) modes with divergesFromShell=false;
+  // embedded ASCII ' is spliced as double-quoted "'" (adjacent segments join into one token).
+  return `'${raw.replace(/'/g, `'"'"'`)}'`
 }
 
 /**
  * Cross-platform command formatter for `orca bot tools add`.
  * Produces exact argv: [<command>, "--name", "bots-context-hub", "--bot", <botTarget>, "--environment", "local"].
- * - win32: PowerShell 5.1+ quoting & CommandLineToArgvW quote/trailing-backslash escaping.
- * - posix (linux/darwin): Single-quoted inner tokens (preventing ${...} / backtick divergence in
- *   Orca's second-layer command tokenizer) wrapped safely for bash/zsh.
+ * - Both platforms emit single-quoted inner command tokens so Orca's second-layer tokenizer
+ *   ('literal' on win32, 'escape' on posix) recovers exact [executable, script] with divergesFromShell=false.
+ * - win32: PowerShell 5.1+ single-quoting + CommandLineToArgvW quote/trailing-backslash escaping.
+ * - posix (linux/darwin): bash/zsh outer quoting (double quotes when no '!', else single quotes).
  */
 export function formatBotToolsAddCommand(
   mcpServerPath: string,
@@ -440,11 +443,10 @@ export function formatBotToolsAddCommand(
   nodePath: string = resolveMcpNodeRuntime().executablePath,
   platform: NodeJS.Platform = process.platform
 ): string {
+  const innerCmd = `${quoteMcpToken(nodePath)} ${quoteMcpToken(mcpServerPath)}`
   if (platform === 'win32') {
-    const innerCmd = `\\"${escapeDoubleQuotedArgWin32(nodePath)}\\" \\"${escapeDoubleQuotedArgWin32(mcpServerPath)}\\"`
-    return `orca bot tools add ${psSingleQuote(innerCmd)} --name bots-context-hub --bot ${psSingleQuote(escapePsNativeArg(botTarget))} --environment local`
+    return `orca bot tools add ${psSingleQuote(escapePsNativeArg(innerCmd))} --name bots-context-hub --bot ${psSingleQuote(escapePsNativeArg(botTarget))} --environment local`
   }
-  const innerCmd = `${posixSingleQuote(nodePath)} ${posixSingleQuote(mcpServerPath)}`
   return `orca bot tools add ${posixOuterQuote(innerCmd)} --name bots-context-hub --bot ${posixSingleQuote(botTarget)} --environment local`
 }
 

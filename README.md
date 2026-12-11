@@ -126,7 +126,7 @@ orca bot tools add "'<node24-absolute-path>' '<local-plugings-dir>/bots-context-
 在 Windows PowerShell 5.1 下使用外层单引号（内部转义 ASCII 与 Unicode 单引号 `'`/`‘`/`’`/`‚`/`‛` 及路径引号/尾部反斜杠）保护参数边界，将 `<node24-absolute-path>` 替换为本机 Node 24 绝对路径，`<local-plugings-dir>` 替换为仓库路径，`<bot-id-or-name>` 替换为实时 Bot ID 或名称：
 
 ```powershell
-orca bot tools add '\"<node24-absolute-path>\" \"<local-plugings-dir>\bots-context-hub\mcp\server.mjs\"' --name bots-context-hub --bot '<bot-id-or-name>' --environment local
+orca bot tools add '''<node24-absolute-path>'' ''<local-plugings-dir>\bots-context-hub\mcp\server.mjs''' --name bots-context-hub --bot '<bot-id-or-name>' --environment local
 ```
 
 独立运行 MCP Server 验证：
