@@ -27,6 +27,7 @@ bots-context-hub/
 │   ├── store.d.mts              # 供 src/worker.ts 复用的 ESM TypeScript 类型声明
 │   ├── skills-store.mjs         # 三层 Skill 治理存储层（盘点分类、Vault 归档与无损回滚、角色 Profile 受管实副本投影、按需检索与分段读取）
 │   ├── skills-store.d.mts       # skills-store.mjs 的 ESM TypeScript 类型声明
+│   ├── skill-publish.mjs        # 跨平台同卷独占目录移动原语（Windows PowerShell / Linux renameat2 / macOS renamex_np）
 │   ├── server.mjs               # 纯标准库 JSON-RPC 2.0 Stdio MCP Server（v0.2.0，8 个固定顺序工具，严格 64 KiB 整帧预算与单 drain 背压）
 │   └── server.test.mjs          # store.mjs + skills-store.mjs + server.mjs 端到端全隔离测试
 ├── src/
