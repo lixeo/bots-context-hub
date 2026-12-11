@@ -16,7 +16,8 @@ const ENV_KEYS = [
   'BOTS_CONTEXT_HUB_ALIAS_DIRS',
   'BOTS_CONTEXT_HUB_SKILL_VAULT',
   'BOTS_CONTEXT_HUB_ACTIVE_BOTS',
-  'BOTS_CONTEXT_HUB_NOW_ISO'
+  'BOTS_CONTEXT_HUB_NOW_ISO',
+  'BOTS_CONTEXT_HUB_NODE_PATH'
 ] as const
 
 const savedEnv = new Map<string, string | undefined>()
@@ -43,31 +44,152 @@ afterEach(() => {
   }
 })
 
-test('P1-01: PowerShell 5.1 parses command with U+2019 O’Neil, spaces, Chinese paths, and --environment local into exact 7 argv tokens', () => {
-  if (process.platform !== 'win32') return
-  const cmd = main.formatBotToolsAddCommand(
-    'C:\\Users\\O\u2019Neil\\中文 path\\bots-context-hub\\mcp\\server.mjs',
-    'O\u2019Neil-Bot',
-    'C:\\Program Files\\nodejs\\node.exe'
+test('P1-01: cross-platform formatBotToolsAddCommand (linux/darwin/win32) with spaces, quotes, and trailing backslashes', () => {
+  // 1. Linux & macOS POSIX shell quoting (no literal backslashes around normal paths)
+  for (const plat of ['linux', 'darwin'] as const) {
+    const posixCmd = main.formatBotToolsAddCommand(
+      "/home/user/O'Neil 中文/bots-context-hub/mcp/server.mjs",
+      "O'Neil-Bot",
+      '/home/user/.nvm/versions/node/v24.21.0/bin/node',
+      plat
+    )
+    assert.ok(posixCmd.startsWith('orca bot tools add '))
+    assert.equal(posixCmd.includes('\\"'), false)
+    assert.ok(posixCmd.includes("--bot 'O'\\''Neil-Bot' --environment local"))
+  }
+
+  // Real bash/sh argv verification on POSIX platforms (including spaces, ASCII/Unicode quotes, $VAR, Chinese, trailing \)
+  if (process.platform !== 'win32') {
+    const complexNode = '/opt/node 24/bin/node'
+    const complexServer = "/tmp/O'Neil $HOME 中文/dir\\"
+    const complexBot = "O'Neil\u2019s Bot $1"
+    const cmd = main.formatBotToolsAddCommand(complexServer, complexBot, complexNode, 'linux')
+    const argsTail = cmd.slice('orca bot tools add '.length)
+    const out = execFileSync(
+      '/bin/sh',
+      ['-c', `"${process.execPath}" -e 'console.log(JSON.stringify(process.argv.slice(1)))' ${argsTail}`],
+      { encoding: 'utf8', timeout: 8000 }
+    ).trim()
+    const parsed = JSON.parse(out) as string[]
+    assert.deepEqual(parsed, [
+      `"/opt/node 24/bin/node" "/tmp/O'Neil $HOME 中文/dir\\\\"`,
+      '--name',
+      'bots-context-hub',
+      '--bot',
+      complexBot,
+      '--environment',
+      'local'
+    ])
+  }
+
+  // 2. Windows PowerShell 5.1 quoting (U+2019, ASCII ', spaces, embedded quote, and trailing backslash doubling)
+  const winCmd = main.formatBotToolsAddCommand(
+    'C:\\Users\\O\u2019Neil\\中文 path\\dir\\',
+    "O'Neil\u2019s-Bot",
+    'C:\\Program Files\\nodejs\\node.exe',
+    'win32'
   )
-  assert.ok(cmd.startsWith('orca bot tools add '))
-  const argsTail = cmd.slice('orca bot tools add '.length)
-  const probeScript = `node -e "console.log(JSON.stringify(process.argv.slice(1)))" ${argsTail}`
-  const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', probeScript], {
-    encoding: 'utf8',
-    timeout: 8000,
-    windowsHide: true
-  }).trim()
-  const parsed = JSON.parse(out) as string[]
-  assert.deepEqual(parsed, [
-    '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\O\u2019Neil\\中文 path\\bots-context-hub\\mcp\\server.mjs"',
-    '--name',
-    'bots-context-hub',
-    '--bot',
-    'O\u2019Neil-Bot',
-    '--environment',
-    'local'
-  ])
+  assert.equal(
+    winCmd,
+    `orca bot tools add '\\"C:\\Program Files\\nodejs\\node.exe\\" \\"C:\\Users\\O\u2019\u2019Neil\\中文 path\\dir\\\\\\"' --name bots-context-hub --bot 'O''Neil\u2019\u2019s-Bot' --environment local`
+  )
+
+  if (process.platform === 'win32') {
+    const cmd = main.formatBotToolsAddCommand(
+      'C:\\Users\\O\u2019Neil\\中文 path\\bots-context-hub\\mcp\\server.mjs',
+      'O\u2019Neil-Bot',
+      'C:\\Program Files\\nodejs\\node.exe',
+      'win32'
+    )
+    const argsTail = cmd.slice('orca bot tools add '.length)
+    const probeScript = `node -e "console.log(JSON.stringify(process.argv.slice(1)))" ${argsTail}`
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', probeScript], {
+      encoding: 'utf8',
+      timeout: 8000,
+      windowsHide: true
+    }).trim()
+    const parsed = JSON.parse(out) as string[]
+    assert.deepEqual(parsed, [
+      '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\O\u2019Neil\\中文 path\\bots-context-hub\\mcp\\server.mjs"',
+      '--name',
+      'bots-context-hub',
+      '--bot',
+      'O\u2019Neil-Bot',
+      '--environment',
+      'local'
+    ])
+  }
+})
+
+test('resolveMcpNodeRuntime: skips Electron execPath & Node 18, discovers nvm Node 24, honors env override, and falls back safely', () => {
+  // 1. Electron process.execPath + /usr/bin/node v18.19.1 -> discovers nvm v24.21.0
+  const nvmFound = main.resolveMcpNodeRuntime({
+    platform: 'linux',
+    execPath: '/opt/Orca/orca-ide',
+    versions: { ...process.versions, node: '22.14.0', electron: '35.0.0' },
+    homeDir: '/home/tester',
+    env: { PATH: '/usr/bin:/bin' },
+    readDirNames: (dir) => (dir === '/home/tester/.nvm/versions/node' ? ['v18.20.0', 'v24.21.0', 'v20.11.0'] : []),
+    isExecutable: (p) =>
+      p === '/usr/bin/node' ||
+      p === '/home/tester/.nvm/versions/node/v24.21.0/bin/node' ||
+      p === '/home/tester/.nvm/versions/node/v20.11.0/bin/node',
+    probeVersion: (p) => {
+      if (p === '/usr/bin/node') return '18.19.1'
+      if (p === '/home/tester/.nvm/versions/node/v24.21.0/bin/node') return '24.21.0'
+      if (p === '/home/tester/.nvm/versions/node/v20.11.0/bin/node') return '20.11.0'
+      return null
+    }
+  })
+  assert.equal(nvmFound.executablePath, '/home/tester/.nvm/versions/node/v24.21.0/bin/node')
+  assert.equal(nvmFound.version, '24.21.0')
+  assert.equal(nvmFound.meetsRequirement, true)
+  assert.equal(nvmFound.source, 'version-manager')
+
+  // 2. Only Node 18 available -> never returns Electron or Node 18 as valid, returns placeholder + diagnostic version
+  const onlyNode18 = main.resolveMcpNodeRuntime({
+    platform: 'linux',
+    execPath: '/opt/Orca/orca-ide',
+    versions: { ...process.versions, node: '22.14.0', electron: '35.0.0' },
+    homeDir: '/home/tester',
+    env: { PATH: '/usr/bin' },
+    readDirNames: () => [],
+    isExecutable: (p) => p === '/usr/bin/node',
+    probeVersion: (p) => (p === '/usr/bin/node' ? '18.19.1' : null)
+  })
+  assert.equal(onlyNode18.executablePath, '<node24-absolute-path>')
+  assert.equal(onlyNode18.version, '18.19.1')
+  assert.equal(onlyNode18.meetsRequirement, false)
+  assert.equal(onlyNode18.source, 'fallback')
+
+  // 3. Explicit BOTS_CONTEXT_HUB_NODE_PATH override
+  const envPinned = main.resolveMcpNodeRuntime({
+    platform: 'linux',
+    execPath: '/opt/Orca/orca-ide',
+    versions: { ...process.versions, electron: '35.0.0' },
+    homeDir: '/home/tester',
+    env: { BOTS_CONTEXT_HUB_NODE_PATH: '/custom/node24/bin/node' },
+    isExecutable: (p) => p === '/custom/node24/bin/node',
+    probeVersion: (p) => (p === '/custom/node24/bin/node' ? '24.2.0' : null)
+  })
+  assert.equal(envPinned.executablePath, '/custom/node24/bin/node')
+  assert.equal(envPinned.meetsRequirement, true)
+  assert.equal(envPinned.source, 'env')
+
+  // 4. Standalone Node 24 process.execPath is used directly
+  const directExec = main.resolveMcpNodeRuntime({
+    platform: 'linux',
+    execPath: '/usr/local/bin/node',
+    versions: { ...process.versions, node: '24.21.0' },
+    homeDir: '/home/tester',
+    env: { PATH: '' },
+    readDirNames: () => [],
+    isExecutable: () => false,
+    probeVersion: () => null
+  })
+  assert.equal(directExec.executablePath, '/usr/local/bin/node')
+  assert.equal(directExec.meetsRequirement, true)
+  assert.equal(directExec.source, 'execPath')
 })
 
 test('P1-01, P1-10, P1-11 & Hardening #5: live ID over stale disk name, CLI fail/empty blocks disk targets, exact Ünicode/topic matching, CommonMark SOUL', async () => {
@@ -260,10 +382,13 @@ test('v0.2.0 Tab 4 worker handlers: read-only inventory, dry-run archive/restore
     assert.equal(inv.bots.length, 1)
     const { botHandle } = inv.bots[0]
     assert.match(botHandle, /^bot-[A-Za-z0-9_-]{22}$/)
+    assert.equal(inv.bots[0].botName, 'Builder-Bot')
+    assert.equal(inv.bots[0].botId, 'bot-builder-1')
+    assert.equal(inv.bots[0].dirName, 'builder')
+    assert.equal(inv.bots[0].displayName, 'Builder-Bot (builder · bot-builder-1)')
     assert.equal(inv.bots[0].activeInOrca, true)
     assert.equal(fs.existsSync(vaultDir), false)
     assert.equal(JSON.stringify(inv).includes(root), false)
-    assert.equal(JSON.stringify(inv).includes('bot-builder-1'), false)
 
     // 2. Dry-run archive preview issues one-time previewToken and does not touch disk
     const archPreview = await worker.request('skills.previewArchive', {
@@ -323,8 +448,8 @@ test('v0.2.0 Tab 4 worker handlers: read-only inventory, dry-run archive/restore
     assert.deepEqual(projPreview.toAdd.map((x) => x.skillId), ['tdd'])
     assert.equal(projPreview.manualConflicts.length, 1)
     assert.equal(projPreview.manualConflicts[0].skillId, 'typescript-best-practices')
+    assert.equal(projPreview.displayName, 'Builder-Bot (builder · bot-builder-1)')
     assert.equal(JSON.stringify(projPreview).includes(root), false)
-    assert.equal(JSON.stringify(projPreview).includes('bot-builder-1'), false)
 
     const projApply = await worker.request('skills.applyProjection', {
       previewToken: projPreview.previewToken
@@ -428,12 +553,14 @@ test('Round 3: projection and clear revalidate the full approved plan and direct
   const worker = await mountWorker(main)
   try {
     const inventory = await worker.request('skills.inventory')
-    const { botHandle, displayName } = inventory.bots[0]
-    assert.match(displayName, /^Bot \d+$/)
+    const { botHandle, displayName, botName, botId, dirName } = inventory.bots[0]
+    assert.equal(botName, 'Fixture Private Friendly Name')
+    assert.equal(botId, privateId)
+    assert.equal(dirName, botDirectoryName)
+    assert.equal(displayName, `Fixture Private Friendly Name (${botDirectoryName} · ${privateId})`)
     const payload = JSON.stringify(inventory)
-    for (const privateValue of [path.basename(root), privateId, botDirectoryName, 'Fixture Private Friendly Name']) {
-      assert.ok(!payload.includes(privateValue))
-    }
+    assert.ok(!payload.includes(root))
+    assert.ok(!payload.includes(path.basename(root)))
     const preview = () => worker.request('skills.previewProjection', { botHandle, profileName: 'builder' })
     const apply = (previewToken: string) => worker.request('skills.applyProjection', { previewToken })
     const clearPreview = () => worker.request('skills.previewClearProjection', { botHandle })
@@ -481,6 +608,184 @@ test('Round 3: projection and clear revalidate the full approved plan and direct
     assert.deepEqual((await clear(approved.previewToken)).removed, ['one', 'two'])
     assert.equal(fs.readFileSync(path.join(manual, 'SKILL.md'), 'utf8'), '# Manual')
     assert.equal(fs.readFileSync(path.join(botRoot, 'bot.json'), 'utf8'), botJson)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Compliance audit: legacy diskId with same name as live bot is NEVER matched active, and no-id dirs avoid hijacking claimed live bots', async () => {
+  const root = createTempRoot()
+  const botsDir = path.join(root, 'bots')
+  process.env.BOTS_CONTEXT_HUB_DB = path.join(root, 'hub.sqlite')
+  process.env.BOTS_CONTEXT_HUB_BOTS_DIR = botsDir
+  process.env.BOTS_CONTEXT_HUB_ACTIVE_BOTS = JSON.stringify([
+    { id: 'live-codex-2', name: 'Shared-Codex' },
+    { id: 'live-only-noid', name: 'Unique-NoId-Bot' }
+  ])
+
+  const seedBot = (dirName: string, botJson: Record<string, unknown>) => {
+    const dir = path.join(botsDir, dirName)
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'bot.json'), JSON.stringify(botJson), 'utf8')
+  }
+
+  // 1. Legacy directory with stale diskId and SAME name as active bot -> MUST stay inactive!
+  seedBot('codex-legacy', { id: 'stale-codex-1', name: 'Shared-Codex' })
+  // 2. Real active directory matching live-codex-2 -> active!
+  seedBot('codex-live', { id: 'live-codex-2', name: 'Shared-Codex' })
+  // 3. No-id legacy dir sharing name with already-claimed live-codex-2 -> MUST stay inactive!
+  seedBot('codex-noid-shadow', { name: 'Shared-Codex' })
+  // 4. Legitimate no-id dir matching an unclaimed unique live bot -> active!
+  seedBot('unique-noid', { name: 'Unique-NoId-Bot' })
+
+  const worker = await mountWorker(main)
+  try {
+    const audit = await worker.request('compliance.audit')
+    const byDir = new Map(audit.bots.map((b) => [b.dirName, b]))
+
+    assert.equal(byDir.get('codex-live')?.activeInOrca, true)
+    assert.equal(byDir.get('codex-live')?.botId, 'live-codex-2')
+    assert.ok(byDir.get('codex-live')?.registerCommand?.includes("--bot 'live-codex-2'"))
+
+    assert.equal(byDir.get('codex-legacy')?.activeInOrca, false)
+    assert.equal(byDir.get('codex-legacy')?.botId, 'stale-codex-1')
+    assert.equal(byDir.get('codex-legacy')?.registerCommand, null)
+
+    assert.equal(byDir.get('codex-noid-shadow')?.activeInOrca, false)
+    assert.equal(byDir.get('codex-noid-shadow')?.registerCommand, null)
+
+    assert.equal(byDir.get('unique-noid')?.activeInOrca, true)
+    assert.equal(byDir.get('unique-noid')?.botId, 'live-only-noid')
+    assert.ok(byDir.get('unique-noid')?.registerCommand?.includes("--bot 'live-only-noid'"))
+
+    assert.equal(audit.activeBots, 2)
+    assert.equal(audit.totalBots, 4)
+
+    // Even when the active dir is absent on disk, a legacy dir with a mismatched diskId MUST NOT fall back to diskName!
+    fs.rmSync(path.join(botsDir, 'codex-live'), { recursive: true, force: true })
+    fs.rmSync(path.join(botsDir, 'codex-noid-shadow'), { recursive: true, force: true })
+    const auditWithoutLiveDir = await worker.request('compliance.audit')
+    const legacyOnly = auditWithoutLiveDir.bots.find((b) => b.dirName === 'codex-legacy')
+    assert.equal(legacyOnly?.activeInOrca, false)
+    assert.equal(legacyOnly?.registerCommand, null)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('metrics.usage: local 7-day calendar boundary, non-existent date rejection, Claude 1h cache subset, Codex ratios, and global skills threshold', async () => {
+  // Calendar validation checks (leap year vs non-leap year)
+  assert.equal(main.isValidCalendarDay('2024-02-29'), true)
+  assert.equal(main.isValidCalendarDay('2026-02-29'), false)
+  assert.equal(main.isValidCalendarDay('2026-02-30'), false)
+  assert.equal(main.isValidCalendarDay('2026-04-31'), false)
+  assert.equal(main.isValidCalendarDay('2026-13-01'), false)
+  assert.equal(main.isValidCalendarDay('2026-02-23'), true)
+
+  const root = createTempRoot()
+  const appDataDir = path.join(root, 'orca-appdata')
+  const skillsDir = path.join(root, 'global-skills')
+  fs.mkdirSync(appDataDir, { recursive: true })
+  fs.mkdirSync(skillsDir, { recursive: true })
+
+  // Anchor "today" to local 2026-03-01 00:15 -> 7-day local window is [2026-02-23 .. 2026-03-01]
+  process.env.BOTS_CONTEXT_HUB_ORCA_APPDATA = appDataDir
+  process.env.BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR = skillsDir
+  process.env.BOTS_CONTEXT_HUB_NOW_ISO = new Date(2026, 2, 1, 0, 15, 0).toISOString()
+
+  fs.writeFileSync(
+    path.join(appDataDir, 'orca-claude-usage.json'),
+    JSON.stringify({
+      dailyAggregates: [
+        // Outside window (day -7) -> excluded
+        { day: '2026-02-22', inputTokens: 9999, outputTokens: 9999, cacheReadTokens: 9999, cacheWriteTokens: 9999 },
+        // Invalid calendar date inside string range -> excluded
+        { day: '2026-02-30', inputTokens: 8888, outputTokens: 8888, cacheReadTokens: 8888, cacheWriteTokens: 8888 },
+        // Future date -> excluded
+        { day: '2026-03-02', inputTokens: 7777, outputTokens: 7777 },
+        // Lower boundary day (2026-02-23) -> included
+        {
+          day: '2026-02-23',
+          inputTokens: 100,
+          outputTokens: 20,
+          cacheReadTokens: 300,
+          cacheWriteTokens: 80,
+          cacheWrite1hTokens: 60,
+          turnCount: 4
+        },
+        // Today (2026-03-01) -> included
+        {
+          day: '2026-03-01',
+          inputTokens: 50,
+          outputTokens: 10,
+          cacheReadTokens: 150,
+          cacheWriteTokens: 20,
+          cacheWrite1hTokens: 10,
+          turnCount: 2
+        }
+      ]
+    }),
+    'utf8'
+  )
+
+  fs.writeFileSync(
+    path.join(appDataDir, 'orca-codex-usage.json'),
+    JSON.stringify({
+      dailyAggregates: [
+        { day: '2026-02-22', inputTokens: 5000, outputTokens: 500, cachedInputTokens: 4000 },
+        { day: '2026-02-28', inputTokens: 1000, outputTokens: 200, cachedInputTokens: 750, eventCount: 9 }
+      ]
+    }),
+    'utf8'
+  )
+
+  // Seed 31 valid skill dirs + 1 hidden dir + 1 stray file -> count must be 31 (> 30 warning!)
+  for (let i = 1; i <= 31; i += 1) {
+    fs.mkdirSync(path.join(skillsDir, `skill-${i}`))
+  }
+  fs.mkdirSync(path.join(skillsDir, '.hidden-dir'))
+  fs.writeFileSync(path.join(skillsDir, 'README.md'), 'not a dir', 'utf8')
+
+  const worker = await mountWorker(main)
+  try {
+    const metrics = await worker.request('metrics.usage')
+
+    // Claude: inp=150, out=30, cRead=450, cWrite=100 (1h subset=70 NOT double-counted -> total=730)
+    assert.equal(metrics.claude.available, true)
+    assert.equal(metrics.claude.activeDays, 2)
+    assert.equal(metrics.claude.inputTokens, 150)
+    assert.equal(metrics.claude.outputTokens, 30)
+    assert.equal(metrics.claude.cacheReadTokens, 450)
+    assert.equal(metrics.claude.cacheWriteTokens, 100)
+    assert.equal(metrics.claude.cacheWrite1hTokens, 70)
+    assert.equal(metrics.claude.totalTokens, 730)
+    assert.equal(metrics.claude.cacheReadRatio, 450 / (150 + 450 + 100))
+    assert.equal(metrics.claude.cacheReuseRatio, 450 / (150 + 450))
+    assert.equal(metrics.claude.turnOrEventCount, 6)
+    assert.equal(metrics.claude.note, null)
+
+    // Codex: inp=1000, out=200, cRead=750, total=1200, ratio=0.75
+    assert.equal(metrics.codex.available, true)
+    assert.equal(metrics.codex.activeDays, 1)
+    assert.equal(metrics.codex.inputTokens, 1000)
+    assert.equal(metrics.codex.outputTokens, 200)
+    assert.equal(metrics.codex.cacheReadTokens, 750)
+    assert.equal(metrics.codex.totalTokens, 1200)
+    assert.equal(metrics.codex.cacheReadRatio, 0.75)
+    assert.equal(metrics.codex.cacheReuseRatio, 0.75)
+    assert.equal(metrics.codex.turnOrEventCount, 9)
+
+    assert.equal(metrics.globalSkillsCount, 31)
+    assert.equal(metrics.globalSkillsWarning, true)
+
+    // Corrupt JSON and missing dailyAggregates degrade safely
+    fs.writeFileSync(path.join(appDataDir, 'orca-claude-usage.json'), '{not-json', 'utf8')
+    fs.writeFileSync(path.join(appDataDir, 'orca-codex-usage.json'), JSON.stringify({ other: true }), 'utf8')
+    const degraded = await worker.request('metrics.usage')
+    assert.equal(degraded.claude.available, false)
+    assert.match(degraded.claude.note ?? '', /无法解析/)
+    assert.equal(degraded.codex.available, true)
+    assert.match(degraded.codex.note ?? '', /dailyAggregates/)
   } finally {
     await worker.deactivate()
   }

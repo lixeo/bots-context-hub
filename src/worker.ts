@@ -1,5 +1,5 @@
-// Read-only trusted worker for Bots Context Hub.
-// Reuses mcp/store.mjs directly (no duplicate SQL) and never mutates local Orca/Bot configs.
+// Trusted worker for Bots Context Hub (read-only by default; Tab 4 Skill Governance writes require dry-run preview tokens).
+// Reuses mcp/store.mjs and mcp/skills-store.mjs directly without modifying bot.json or unmanaged manual skills.
 import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -50,6 +50,224 @@ import type {
 const DISCIPLINE_HEADING_TEXT_RE = /群聊上下文与\s*Token\s*纪律/
 const GLOBAL_SKILLS_THRESHOLD = 30
 const USAGE_WINDOW_DAYS = 7
+const MIN_MCP_NODE_MAJOR = 24
+const NODE24_PLACEHOLDER = '<node24-absolute-path>'
+
+export interface ResolvedNodeRuntime {
+  executablePath: string
+  version: string | null
+  meetsRequirement: boolean
+  source: 'env' | 'execPath' | 'path' | 'version-manager' | 'fallback'
+}
+
+export interface NodeRuntimeDiscoveryOptions {
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+  execPath?: string
+  versions?: NodeJS.ProcessVersions & { electron?: string }
+  homeDir?: string
+  isExecutable?: (candidate: string) => boolean
+  readDirNames?: (dirPath: string) => string[]
+  probeVersion?: (candidate: string) => string | null
+}
+
+function parseNodeMajor(version: string | null): number | null {
+  if (!version) return null
+  const match = /^v?(\d+)\.\d+\.\d+/.exec(version.trim())
+  if (!match) return null
+  const major = Number(match[1])
+  return Number.isSafeInteger(major) ? major : null
+}
+
+function compareSemverDesc(a: string, b: string): number {
+  const parse = (raw: string): [number, number, number] => {
+    const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(raw.trim())
+    return m ? [Number(m[1]), Number(m[2] ?? 0), Number(m[3] ?? 0)] : [-1, -1, -1]
+  }
+  const pa = parse(a)
+  const pb = parse(b)
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pb[i] - pa[i]
+  }
+  return b.localeCompare(a)
+}
+
+function isStandaloneNodeBinary(execPath: string, platform: NodeJS.Platform): boolean {
+  const base = (platform === 'win32' ? path.win32.basename(execPath) : path.posix.basename(execPath)).toLowerCase()
+  return platform === 'win32' ? base === 'node.exe' : base === 'node'
+}
+
+function defaultIsExecutable(candidate: string): boolean {
+  try {
+    const stat = fs.statSync(candidate)
+    if (!stat.isFile()) return false
+    fs.accessSync(candidate, fs.constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function defaultReadDirNames(dirPath: string): string[] {
+  try {
+    return fs.readdirSync(dirPath, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name)
+  } catch {
+    return []
+  }
+}
+
+function defaultProbeNodeVersion(candidate: string): string | null {
+  try {
+    const out = execFileSync(candidate, ['-p', 'process.versions.node'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true
+    }).trim()
+    return parseNodeMajor(out) !== null ? out : null
+  } catch {
+    return null
+  }
+}
+
+let cachedDefaultNodeRuntime: { cacheKey: string; result: ResolvedNodeRuntime } | null = null
+
+export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): ResolvedNodeRuntime {
+  const useDefaultCache = options === undefined
+  const env = options?.env ?? process.env
+  const platform = options?.platform ?? process.platform
+  const execPath = options?.execPath ?? process.execPath
+  const versions = (options?.versions ?? process.versions) as NodeJS.ProcessVersions & { electron?: string }
+  const homeDir = options?.homeDir ?? os.homedir()
+  const isExecutable = options?.isExecutable ?? defaultIsExecutable
+  const readDirNames = options?.readDirNames ?? defaultReadDirNames
+  const probeVersion = options?.probeVersion ?? defaultProbeNodeVersion
+
+  const envPathValue = env.PATH ?? env.Path ?? ''
+  const overridePath = env.BOTS_CONTEXT_HUB_NODE_PATH?.trim() ?? ''
+  const cacheKey = `${platform}\0${execPath}\0${overridePath}\0${env.NVM_BIN ?? ''}\0${envPathValue}`
+  if (useDefaultCache && cachedDefaultNodeRuntime?.cacheKey === cacheKey) {
+    return cachedDefaultNodeRuntime.result
+  }
+
+  const finish = (result: ResolvedNodeRuntime): ResolvedNodeRuntime => {
+    if (useDefaultCache) {
+      cachedDefaultNodeRuntime = { cacheKey, result }
+    }
+    return result
+  }
+
+  if (overridePath) {
+    const probed = isExecutable(overridePath) ? probeVersion(overridePath) : null
+    const major = parseNodeMajor(probed)
+    return finish({
+      executablePath: overridePath,
+      version: probed,
+      meetsRequirement: major !== null && major >= MIN_MCP_NODE_MAJOR,
+      source: 'env'
+    })
+  }
+
+  const execMajor = parseNodeMajor(versions.node ?? null)
+  if (!versions.electron && isStandaloneNodeBinary(execPath, platform) && execMajor !== null && execMajor >= MIN_MCP_NODE_MAJOR) {
+    return finish({
+      executablePath: execPath,
+      version: versions.node ?? null,
+      meetsRequirement: true,
+      source: 'execPath'
+    })
+  }
+
+  const pathApi = platform === 'win32' ? path.win32 : path.posix
+  const binName = platform === 'win32' ? 'node.exe' : 'node'
+  const candidates: Array<{ candidatePath: string; source: 'path' | 'version-manager' }> = []
+  const seen = new Set<string>()
+  const addCandidate = (candidatePath: string, source: 'path' | 'version-manager'): void => {
+    const trimmed = candidatePath.trim()
+    if (!trimmed) return
+    const key = platform === 'win32' ? trimmed.toLowerCase() : trimmed
+    if (seen.has(key)) return
+    seen.add(key)
+    candidates.push({ candidatePath: trimmed, source })
+  }
+
+  const pathSep = platform === 'win32' ? ';' : ':'
+  for (const dir of envPathValue.split(pathSep)) {
+    const trimmedDir = dir.trim()
+    if (trimmedDir) addCandidate(pathApi.join(trimmedDir, binName), 'path')
+  }
+
+  if (env.NVM_BIN?.trim()) {
+    addCandidate(pathApi.join(env.NVM_BIN.trim(), binName), 'version-manager')
+  }
+
+  const addVersionedRoot = (rootDir: string, buildBinPath: (entry: string) => string): void => {
+    const entries = readDirNames(rootDir).slice().sort(compareSemverDesc)
+    for (const entry of entries) {
+      addCandidate(buildBinPath(entry), 'version-manager')
+    }
+  }
+
+  if (platform === 'win32') {
+    if (env.NVM_SYMLINK?.trim()) {
+      addCandidate(path.win32.join(env.NVM_SYMLINK.trim(), 'node.exe'), 'version-manager')
+    }
+    if (env.NVM_HOME?.trim()) {
+      addVersionedRoot(env.NVM_HOME.trim(), (entry) => path.win32.join(env.NVM_HOME!.trim(), entry, 'node.exe'))
+    }
+    addCandidate('C:\\Program Files\\nodejs\\node.exe', 'path')
+  } else {
+    const nvmRoot = env.NVM_DIR?.trim()
+      ? path.posix.join(env.NVM_DIR.trim(), 'versions', 'node')
+      : path.posix.join(homeDir, '.nvm', 'versions', 'node')
+    addVersionedRoot(nvmRoot, (entry) => path.posix.join(nvmRoot, entry, 'bin', 'node'))
+
+    for (const fnmRoot of [
+      path.posix.join(homeDir, '.fnm', 'node-versions'),
+      path.posix.join(homeDir, '.local', 'share', 'fnm', 'node-versions')
+    ]) {
+      addVersionedRoot(fnmRoot, (entry) => path.posix.join(fnmRoot, entry, 'installation', 'bin', 'node'))
+    }
+
+    const miseRoot = path.posix.join(homeDir, '.local', 'share', 'mise', 'installs', 'node')
+    addVersionedRoot(miseRoot, (entry) => path.posix.join(miseRoot, entry, 'bin', 'node'))
+
+    const voltaRoot = path.posix.join(homeDir, '.volta', 'tools', 'image', 'node')
+    addVersionedRoot(voltaRoot, (entry) => path.posix.join(voltaRoot, entry, 'bin', 'node'))
+
+    const asdfRoot = path.posix.join(homeDir, '.asdf', 'installs', 'nodejs')
+    addVersionedRoot(asdfRoot, (entry) => path.posix.join(asdfRoot, entry, 'bin', 'node'))
+
+    addCandidate('/usr/local/bin/node', 'path')
+    addCandidate('/opt/homebrew/bin/node', 'path')
+    addCandidate('/usr/bin/node', 'path')
+  }
+
+  let bestLowerVersion: string | null = null
+  for (const { candidatePath, source } of candidates) {
+    if (!isExecutable(candidatePath)) continue
+    const probed = probeVersion(candidatePath)
+    const major = parseNodeMajor(probed)
+    if (major !== null && major >= MIN_MCP_NODE_MAJOR) {
+      return finish({
+        executablePath: candidatePath,
+        version: probed,
+        meetsRequirement: true,
+        source
+      })
+    }
+    if (probed && (!bestLowerVersion || compareSemverDesc(probed, bestLowerVersion) < 0)) {
+      bestLowerVersion = probed
+    }
+  }
+
+  return finish({
+    executablePath: NODE24_PLACEHOLDER,
+    version: bestLowerVersion,
+    meetsRequirement: false,
+    source: 'fallback'
+  })
+}
 
 function resolveBotsDir(): string {
   const override = process.env.BOTS_CONTEXT_HUB_BOTS_DIR?.trim()
@@ -85,18 +303,38 @@ function psSingleQuote(raw: string): string {
   return `'${raw.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'`
 }
 
+function posixSingleQuote(raw: string): string {
+  // POSIX sh/bash/zsh: inside single quotes every char is literal except ASCII '.
+  return `'${raw.replace(/'/g, `'\\''`)}'`
+}
+
+function escapeDoubleQuotedArgWin32(raw: string): string {
+  // Escape embedded quotes and double trailing backslashes before the closing quote for Win32 CommandLineToArgvW.
+  return raw.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')
+}
+
+function escapeDoubleQuotedArgPosix(raw: string): string {
+  return raw.replace(/([\\"])/g, '\\$1')
+}
+
 /**
- * Single centralized command formatter verified on Windows PowerShell 5.1 native command parsing.
+ * Cross-platform command formatter for `orca bot tools add`.
  * Produces exact argv: [<command>, "--name", "bots-context-hub", "--bot", <botTarget>, "--environment", "local"].
+ * - win32: PowerShell 5.1+ quoting & CommandLineToArgvW quote/trailing-backslash escaping.
+ * - posix (linux/darwin): Clean bash/zsh single-quoted command without literal backslash noise.
  */
 export function formatBotToolsAddCommand(
   mcpServerPath: string,
   botTarget: string,
-  nodePath: string = process.execPath
+  nodePath: string = resolveMcpNodeRuntime().executablePath,
+  platform: NodeJS.Platform = process.platform
 ): string {
-  const escInner = (p: string): string => p.replace(/(\\*)"/g, '$1$1\\"')
-  const innerCmd = `\\"${escInner(nodePath)}\\" \\"${escInner(mcpServerPath)}\\"`
-  return `orca bot tools add ${psSingleQuote(innerCmd)} --name bots-context-hub --bot ${psSingleQuote(botTarget)} --environment local`
+  if (platform === 'win32') {
+    const innerCmd = `\\"${escapeDoubleQuotedArgWin32(nodePath)}\\" \\"${escapeDoubleQuotedArgWin32(mcpServerPath)}\\"`
+    return `orca bot tools add ${psSingleQuote(innerCmd)} --name bots-context-hub --bot ${psSingleQuote(botTarget)} --environment local`
+  }
+  const innerCmd = `"${escapeDoubleQuotedArgPosix(nodePath)}" "${escapeDoubleQuotedArgPosix(mcpServerPath)}"`
+  return `orca bot tools add ${posixSingleQuote(innerCmd)} --name bots-context-hub --bot ${posixSingleQuote(botTarget)} --environment local`
 }
 
 function extractMarkdownTitle(filePath: string, fallback: string): string {
@@ -518,17 +756,25 @@ interface ActiveBotEntry {
 function queryActiveOrcaBots(): {
   available: boolean
   byName: Map<string, ActiveBotEntry>
+  nameCounts: Map<string, number>
   byId: Map<string, ActiveBotEntry>
 } {
-  const empty = { available: false, byName: new Map<string, ActiveBotEntry>(), byId: new Map<string, ActiveBotEntry>() }
+  const empty = {
+    available: false,
+    byName: new Map<string, ActiveBotEntry>(),
+    nameCounts: new Map<string, number>(),
+    byId: new Map<string, ActiveBotEntry>()
+  }
 
   const addEntry = (
     byName: Map<string, ActiveBotEntry>,
+    nameCounts: Map<string, number>,
     byId: Map<string, ActiveBotEntry>,
     name: string,
     id: string | null
   ) => {
     const rec: ActiveBotEntry = { id, name }
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1)
     byName.set(name, rec)
     if (id) byId.set(id, rec)
   }
@@ -539,18 +785,19 @@ function queryActiveOrcaBots(): {
       const parsed = JSON.parse(envOverride) as unknown
       if (Array.isArray(parsed)) {
         const byName = new Map<string, ActiveBotEntry>()
+        const nameCounts = new Map<string, number>()
         const byId = new Map<string, ActiveBotEntry>()
         for (const item of parsed) {
           if (typeof item === 'string' && item.trim()) {
-            addEntry(byName, byId, item.trim(), null)
+            addEntry(byName, nameCounts, byId, item.trim(), null)
           } else if (item && typeof item === 'object' && !Array.isArray(item)) {
             const rec = item as Record<string, unknown>
             const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : null
             const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : null
-            if (name) addEntry(byName, byId, name, id)
+            if (name) addEntry(byName, nameCounts, byId, name, id)
           }
         }
-        return { available: true, byName, byId }
+        return { available: true, byName, nameCounts, byId }
       }
     } catch {
       return empty
@@ -576,15 +823,16 @@ function queryActiveOrcaBots(): {
     if (!list) return empty
 
     const byName = new Map<string, ActiveBotEntry>()
+    const nameCounts = new Map<string, number>()
     const byId = new Map<string, ActiveBotEntry>()
     for (const item of list) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue
       const rec = item as Record<string, unknown>
       const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : null
       const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : null
-      if (name) addEntry(byName, byId, name, id)
+      if (name) addEntry(byName, nameCounts, byId, name, id)
     }
-    return { available: true, byName, byId }
+    return { available: true, byName, nameCounts, byId }
   } catch {
     return empty
   }
@@ -595,6 +843,8 @@ export function buildComplianceAudit(): ComplianceAudit {
   const botsDirExists = fs.existsSync(botsDir)
   const activeLookup = queryActiveOrcaBots()
   const mcpServerPath = resolveMcpServerPath()
+  const nodeRuntime = resolveMcpNodeRuntime()
+  const commandShellKind: 'posix' | 'powershell' = process.platform === 'win32' ? 'powershell' : 'posix'
   const bots: BotComplianceItem[] = []
 
   if (botsDirExists) {
@@ -604,6 +854,13 @@ export function buildComplianceAudit(): ComplianceAudit {
     } catch {
       dirents = []
     }
+
+    const parsedDiskBots: Array<{
+      dirName: string
+      botRoot: string
+      diskName: string
+      diskId: string | null
+    }> = []
 
     for (const entry of dirents) {
       if (!entry.isDirectory() || entry.name.startsWith('.')) continue
@@ -629,11 +886,47 @@ export function buildComplianceAudit(): ComplianceAudit {
         continue
       }
       if (!diskName) continue
+      parsedDiskBots.push({ dirName: entry.name, botRoot, diskName, diskId })
+    }
 
-      // Match against live Orca registry; when CLI list is unavailable or empty, NEVER treat disk bots as mountable.
-      const matchedLive = activeLookup.available
-        ? (diskId ? activeLookup.byId.get(diskId) : undefined) ?? activeLookup.byName.get(diskName)
-        : undefined
+    const diskIdCounts = new Map<string, number>()
+    const noIdDiskNameCounts = new Map<string, number>()
+    for (const item of parsedDiskBots) {
+      if (item.diskId) {
+        diskIdCounts.set(item.diskId, (diskIdCounts.get(item.diskId) ?? 0) + 1)
+      } else {
+        noIdDiskNameCounts.set(item.diskName, (noIdDiskNameCounts.get(item.diskName) ?? 0) + 1)
+      }
+    }
+
+    // Pass 1: claim live IDs matched explicitly by unique diskId entries.
+    const claimedLiveIds = new Set<string>()
+    if (activeLookup.available) {
+      for (const item of parsedDiskBots) {
+        if (!item.diskId || (diskIdCounts.get(item.diskId) ?? 0) !== 1) continue
+        const live = activeLookup.byId.get(item.diskId)
+        if (live?.id) claimedLiveIds.add(live.id)
+      }
+    }
+
+    for (const item of parsedDiskBots) {
+      const { dirName, botRoot, diskName, diskId } = item
+      // Match against live Orca registry; when diskId is present, NEVER fall back to diskName matching.
+      // Only legacy disk entries without diskId may match by unique live name if not already claimed by a diskId entry.
+      let matchedLive: ActiveBotEntry | undefined
+      if (activeLookup.available) {
+        if (diskId) {
+          matchedLive = (diskIdCounts.get(diskId) ?? 0) === 1 ? activeLookup.byId.get(diskId) : undefined
+        } else if (
+          (activeLookup.nameCounts.get(diskName) ?? 0) === 1 &&
+          (noIdDiskNameCounts.get(diskName) ?? 0) === 1
+        ) {
+          const candidate = activeLookup.byName.get(diskName)
+          if (candidate && (!candidate.id || !claimedLiveIds.has(candidate.id))) {
+            matchedLive = candidate
+          }
+        }
+      }
       const activeInOrca = Boolean(matchedLive)
       const resolvedName = matchedLive?.name ?? diskName
       const resolvedId = matchedLive?.id ?? diskId
@@ -650,7 +943,7 @@ export function buildComplianceAudit(): ComplianceAudit {
       const hasSkillFile = skillText !== null && skillText.trim().length > 0
 
       bots.push({
-        dirName: entry.name,
+        dirName,
         botName: resolvedName,
         botId: resolvedId,
         activeInOrca,
@@ -658,18 +951,21 @@ export function buildComplianceAudit(): ComplianceAudit {
         hasSoulDiscipline,
         hasSkillFile,
         compliant: hasSoulDiscipline && hasSkillFile,
-        registerCommand: mountTarget ? formatBotToolsAddCommand(mcpServerPath, mountTarget) : null
+        registerCommand: mountTarget
+          ? formatBotToolsAddCommand(mcpServerPath, mountTarget, nodeRuntime.executablePath)
+          : null
       })
     }
     bots.sort((a, b) => {
       if (a.activeInOrca !== b.activeInOrca) return a.activeInOrca ? -1 : 1
-      return a.botName.localeCompare(b.botName)
+      return a.botName.localeCompare(b.botName) || a.dirName.localeCompare(b.dirName)
     })
   }
 
   const activeBotsList = bots.filter((b) => b.activeInOrca && b.registerCommand)
   const registerCommandExample =
-    activeBotsList[0]?.registerCommand ?? formatBotToolsAddCommand(mcpServerPath, '<bot-id-or-name>')
+    activeBotsList[0]?.registerCommand ??
+    formatBotToolsAddCommand(mcpServerPath, '<bot-id-or-name>', nodeRuntime.executablePath)
 
   return {
     botsDir,
@@ -680,6 +976,10 @@ export function buildComplianceAudit(): ComplianceAudit {
     compliantBots: bots.filter((b) => b.compliant).length,
     bots,
     mcpServerPath,
+    nodeExecutablePath: nodeRuntime.executablePath,
+    nodeVersion: nodeRuntime.version,
+    nodeMeetsRequirement: nodeRuntime.meetsRequirement,
+    commandShellKind,
     registerCommandExample,
     refreshedAt: Date.now()
   }
@@ -691,10 +991,8 @@ interface BotHandleRecord {
   botHandle: string
   botId: string
   dirName: string
-  ordinal: number
 }
 
-let nextBotHandleIndex = 1
 const botHandleToRecord = new Map<string, BotHandleRecord>()
 const botIdentityToHandle = new Map<string, BotHandleRecord>()
 
@@ -703,14 +1001,14 @@ function getOrAssignBotHandle(botId: string, dirName: string): BotHandleRecord {
   const existing = botIdentityToHandle.get(identity)
   if (existing) return existing
   const botHandle = `bot-${crypto.randomBytes(16).toString('base64url')}`
-  const rec = { botHandle, botId, dirName, ordinal: nextBotHandleIndex++ }
+  const rec = { botHandle, botId, dirName }
   botIdentityToHandle.set(identity, rec)
   botHandleToRecord.set(botHandle, rec)
   return rec
 }
 
-function botDisplayLabel(record: BotHandleRecord): string {
-  return `Bot ${record.ordinal}`
+export function formatSkillBotDisplayName(botName: string, botId: string, dirName: string): string {
+  return dirName && dirName !== botId ? `${botName} (${dirName} · ${botId})` : `${botName} (${botId})`
 }
 
 interface VaultPreviewIntent {
@@ -843,7 +1141,7 @@ function resolveActiveBotByHandle(botHandle: string): BotPreviewIntent['target']
   if (disk.botDirName !== rec.dirName) {
     throw Object.assign(new Error('Bot directory changed'), { code: 'BOT_IDENTITY_MISMATCH' })
   }
-  return { ...rec, displayName: botDisplayLabel(rec) }
+  return { ...rec, displayName: formatSkillBotDisplayName(live.name, rec.botId, rec.dirName) }
 }
 
 function assertBotStillActive(target: BotPreviewIntent['target']): void {
@@ -872,11 +1170,15 @@ export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
           activeLookup.available && bot.botId ? activeLookup.byId.get(bot.botId) : undefined
         const resolvedId = matchedLive?.id ?? bot.botId
         if (!resolvedId) return null
+        const resolvedName = matchedLive?.name ?? bot.botName
         const isUnique = (idCounts.get(resolvedId) ?? 0) === 1
         const handleRec = getOrAssignBotHandle(resolvedId, bot.dirName)
         return {
           botHandle: handleRec.botHandle,
-          displayName: botDisplayLabel(handleRec),
+          botName: resolvedName,
+          botId: resolvedId,
+          dirName: bot.dirName,
+          displayName: formatSkillBotDisplayName(resolvedName, resolvedId, bot.dirName),
           activeInOrca: Boolean(matchedLive) && isUnique,
           profile: bot.profile,
           pendingAction: bot.pendingAction,
@@ -892,7 +1194,11 @@ export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
 
     bots.sort((a, b) => {
       if (a.activeInOrca !== b.activeInOrca) return a.activeInOrca ? -1 : 1
-      return a.displayName.localeCompare(b.displayName)
+      return (
+        a.botName.localeCompare(b.botName) ||
+        a.dirName.localeCompare(b.dirName) ||
+        a.botId.localeCompare(b.botId)
+      )
     })
 
     return {

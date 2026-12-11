@@ -28,6 +28,7 @@ import {
   archiveSkills,
   clearBotProjection,
   computePackageManifestAndHash,
+  getSkillContent,
   previewArchiveSkills,
   previewBotProjection,
   previewBotRecovery,
@@ -35,6 +36,7 @@ import {
   previewRestoreSkills,
   previewVaultMaintenance,
   readVaultManifest,
+  resolveWindowsPowerShellPath,
   restoreSkills,
   scanSkillInventory
 } from './skills-store.mjs'
@@ -220,6 +222,43 @@ describe('store.mjs', () => {
         () => store.getEntry({ handle: 'ctx://u/emoji', max_chars: HARD_MAX_CHARS + 1 }),
         (err) => err.code === 'INVALID_PARAMS'
       )
+    } finally {
+      store.close()
+    }
+  })
+
+  test('buildSnippet: large non-matching body on title/summary hit stays bounded and fast while preserving diacritic & CJK matching', () => {
+    const store = openStore({ dbPath: makeTempDb('snippet-perf.sqlite') })
+    try {
+      const fillerChunk = 'Café résumé naïve 文档常规段落内容 filler0 filler1 filler2.\n'
+      const largeBody = `# Overview\n${fillerChunk.repeat(4500)}\n## Target Section\nNear the end sits İstanbul with café notes.\n`
+      assert.ok(largeBody.length > 200_000)
+
+      store.putEntry({
+        scope: 'perf',
+        key: 'title-hit-only',
+        title: 'Quarterly Architecture Roadmap Migration Checklist Alpha Beta Gamma Delta Epsilon',
+        summary: 'Summary anchor for title-only search hit without body matches.',
+        content: largeBody
+      })
+
+      const t0 = performance.now()
+      const res = store.searchEntries({
+        scope: 'perf',
+        query: 'Quarterly Architecture Roadmap Migration Checklist Alpha Beta Gamma Delta Epsilon'
+      })
+      const elapsedMs = performance.now() - t0
+
+      assert.equal(res.count, 1)
+      assert.equal(res.hits[0].matched_section, null)
+      assert.ok(res.hits[0].snippet.startsWith('Summary anchor for title-only search hit'))
+      assert.ok(res.hits[0].snippet.length <= MAX_SNIPPET_CHARS)
+      assert.ok(elapsedMs < 500, `Expected title-only search on large body to stay fast (<500ms), took ${elapsedMs.toFixed(1)}ms`)
+
+      const diacriticHit = store.searchEntries({ scope: 'perf', query: 'istanbul' })
+      assert.equal(diacriticHit.count, 1)
+      assert.equal(diacriticHit.hits[0].matched_section?.heading, 'Target Section')
+      assert.match(diacriticHit.hits[0].snippet, /İstanbul/)
     } finally {
       store.close()
     }
@@ -1476,20 +1515,37 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
       }
     )
 
-    // Create an external secret file + an escaping symlink inside references/ to test realpathSync guard.
+    // Create an external secret file + escaping symlinks + hardlink inside references/ to test security guards.
     const outsideSecret = path.join(fx.root, 'outside-secret.md')
     fs.writeFileSync(outsideSecret, '# TOP SECRET', 'utf8')
-    const escapeLink = path.join(fx.globalSkillsDir, 'principle-fix-root-causes', 'references', 'escape.md')
+    const refsDir = path.join(fx.globalSkillsDir, 'principle-fix-root-causes', 'references')
+    const escapeLink = path.join(refsDir, 'escape.md')
+    let fileSymlinkCreated = false
     try {
       fs.symlinkSync(outsideSecret, escapeLink, 'file')
-    } catch {
-      // On Windows without Developer Mode, file symlinks may fail with EPERM; directory junction test covers symlink escape too.
+      fileSymlinkCreated = true
+    } catch (err) {
+      if (process.platform !== 'win32') throw err
+      // On Windows without Developer Mode, file symlinks may fail with EPERM; directory junction covers symlink escape too.
     }
+    const escapeDirLink = path.join(refsDir, 'escape-dir')
+    fs.symlinkSync(fx.root, escapeDirLink, process.platform === 'win32' ? 'junction' : 'dir')
+
+    const hardlinkEscape = path.join(refsDir, 'hardlink.md')
+    fs.linkSync(outsideSecret, hardlinkEscape)
+
+    // Seed a skill whose `references` entry is a regular file (not a directory) to verify non-symlink PATH_ESCAPE.
+    seedSkill(
+      fx.globalSkillsDir,
+      'non-dir-refs',
+      '---\nname: non-dir-refs\ndescription: Skill with non-directory references file\n---\n# Non Dir Refs\nBody'
+    )
+    fs.writeFileSync(path.join(fx.globalSkillsDir, 'non-dir-refs', 'references'), 'not a dir', 'utf8')
 
     const client = createMcpClient(fx.dbPath, fx.env)
     try {
       const init = await client.request('initialize', VALID_INIT_2025)
-      assert.equal(init.msg.result.serverInfo.version, '0.2.0')
+      assert.equal(init.msg.result.serverInfo.version, '0.2.1')
       client.notify('notifications/initialized', {})
 
       const listRes = await client.request('tools/list', {})
@@ -1548,12 +1604,18 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
       assert.equal(refRes.msg.result.structuredContent.file_path, 'references/guide.md')
       assert.match(refRes.msg.result.structuredContent.text, /Detailed reference notes/)
 
-      // Block path traversal ../ and absolute paths (-32602 INVALID_PARAMS)
+      // Block path traversal ../, nested ../.., and absolute paths (-32602 INVALID_PARAMS)
       const travRes = await client.request('tools/call', {
         name: 'skill_get',
         arguments: { skill_id: 'principle-fix-root-causes', reference_path: '../SKILL.md' }
       })
       assert.equal(travRes.msg.error?.code, -32602)
+
+      const nestedTravRes = await client.request('tools/call', {
+        name: 'skill_get',
+        arguments: { skill_id: 'principle-fix-root-causes', reference_path: 'references/../../outside-secret.md' }
+      })
+      assert.equal(nestedTravRes.msg.error?.code, -32602)
 
       const absRes = await client.request('tools/call', {
         name: 'skill_get',
@@ -1561,14 +1623,40 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
       })
       assert.equal(absRes.msg.error?.code, -32602)
 
-      if (fs.existsSync(escapeLink)) {
+      // Symlink escape (file symlink on POSIX / Developer Mode, and directory symlink/junction on all platforms) -> SYMLINK_NOT_ALLOWED
+      if (process.platform !== 'win32') {
+        assert.equal(fileSymlinkCreated, true)
+      }
+      if (fileSymlinkCreated) {
         const escRes = await client.request('tools/call', {
           name: 'skill_get',
           arguments: { skill_id: 'principle-fix-root-causes', reference_path: 'references/escape.md' }
         })
         assert.equal(escRes.msg.result.isError, true)
-        assert.equal(escRes.msg.result.structuredContent.error_code, 'PATH_ESCAPE')
+        assert.equal(escRes.msg.result.structuredContent.error_code, 'SYMLINK_NOT_ALLOWED')
       }
+
+      const escDirRes = await client.request('tools/call', {
+        name: 'skill_get',
+        arguments: { skill_id: 'principle-fix-root-causes', reference_path: 'references/escape-dir/outside-secret.md' }
+      })
+      assert.equal(escDirRes.msg.result.isError, true)
+      assert.equal(escDirRes.msg.result.structuredContent.error_code, 'SYMLINK_NOT_ALLOWED')
+
+      // Non-symlink boundary escape (same-volume hardlink & non-directory references entry) -> PATH_ESCAPE
+      const hardlinkRes = await client.request('tools/call', {
+        name: 'skill_get',
+        arguments: { skill_id: 'principle-fix-root-causes', reference_path: 'references/hardlink.md' }
+      })
+      assert.equal(hardlinkRes.msg.result.isError, true)
+      assert.equal(hardlinkRes.msg.result.structuredContent.error_code, 'PATH_ESCAPE')
+
+      const nonDirRefRes = await client.request('tools/call', {
+        name: 'skill_get',
+        arguments: { skill_id: 'non-dir-refs', reference_path: 'references/guide.md' }
+      })
+      assert.equal(nonDirRefRes.msg.result.isError, true)
+      assert.equal(nonDirRefRes.msg.result.structuredContent.error_code, 'PATH_ESCAPE')
 
       // 64 KiB wire frame budget on 16K tabs inside skill_get
       const wireRes = await client.request('tools/call', {
@@ -1904,5 +1992,56 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
     fs.writeFileSync(path.join(fx.vaultDir, 'vault-manifest.json'), '{corrupt json', 'utf8')
     assert.throws(() => scanSkillInventory(fx.opts), (err) => err?.code === 'MANIFEST_CORRUPT')
     assert.throws(() => previewArchiveSkills(['tdd'], fx.opts), (err) => err?.code === 'MANIFEST_CORRUPT')
+  })
+
+  test('Hardlink rejection (nlink !== 1n -> PATH_ESCAPE) and SystemRoot PowerShell path resolution', () => {
+    const fx = createIsolatedSkillEnv()
+    const outsideSecret = path.join(fx.root, 'outside-hardlink-secret.md')
+    fs.writeFileSync(outsideSecret, '# Secret Outside', 'utf8')
+
+    // 1. Hardlink inside a skill package is rejected by computePackageManifestAndHash and getSkillContent
+    const skillDir = seedSkill(
+      fx.globalSkillsDir,
+      'hardlink-pkg',
+      '---\nname: hardlink-pkg\ndescription: Package with hardlink\n---\n# Hardlink Pkg\nBody',
+      { references: { 'ok.md': '# OK' } }
+    )
+    fs.linkSync(outsideSecret, path.join(skillDir, 'references', 'linked.md'))
+
+    assert.throws(
+      () => computePackageManifestAndHash(skillDir),
+      (err) => err?.code === 'PATH_ESCAPE'
+    )
+    assert.throws(
+      () => getSkillContent({ skill_id: 'hardlink-pkg', source: 'global', reference_path: 'references/linked.md' }, fx.opts),
+      (err) => err?.code === 'PATH_ESCAPE'
+    )
+
+    // 2. Hardlinked SKILL.md itself is rejected by getSkillContent
+    const linkedSkillDir = path.join(fx.globalSkillsDir, 'hardlink-skillmd')
+    fs.mkdirSync(linkedSkillDir, { recursive: true })
+    fs.linkSync(outsideSecret, path.join(linkedSkillDir, 'SKILL.md'))
+    assert.throws(
+      () => getSkillContent({ skill_id: 'hardlink-skillmd', source: 'global' }, fx.opts),
+      (err) => err?.code === 'PATH_ESCAPE'
+    )
+
+    // 3. resolveWindowsPowerShellPath uses SystemRoot / SYSTEMROOT with fallback to C:\Windows
+    assert.equal(
+      resolveWindowsPowerShellPath({ SystemRoot: 'D:\\WinNT' }),
+      'D:\\WinNT\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+    )
+    assert.equal(
+      resolveWindowsPowerShellPath({ SYSTEMROOT: 'E:\\Windows' }),
+      'E:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+    )
+    assert.equal(
+      resolveWindowsPowerShellPath({ SystemRoot: '   ' }),
+      'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+    )
+    assert.equal(
+      resolveWindowsPowerShellPath({}),
+      'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+    )
   })
 })

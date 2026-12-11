@@ -28,6 +28,7 @@ import {
   type PanelContext
 } from 'orca'
 import type {
+  BotComplianceItem,
   ComplianceAudit,
   HubEntryDetail,
   HubOverview,
@@ -171,6 +172,33 @@ function toErrorMessage(err: unknown): string {
   return String(err)
 }
 
+function getComplianceBotKey(bot: BotComplianceItem): string {
+  return bot.botId ?? bot.dirName
+}
+
+function formatComplianceBotLabel(bot: BotComplianceItem): string {
+  if (bot.botId && bot.dirName !== bot.botId) {
+    return `${bot.botName} (${bot.dirName} · ${bot.botId})`
+  }
+  return `${bot.botName} (${bot.botId ?? bot.dirName})`
+}
+
+function canConfirmProjection(preview: SkillProjectionPreview): boolean {
+  if (preview.recovery?.kind === 'legacy') return false
+  return (
+    preview.toAdd.length > 0 ||
+    preview.toUpdate.length > 0 ||
+    preview.toKeep.length > 0 ||
+    preview.toRemove.length > 0 ||
+    preview.recovery?.kind === 'cleanup'
+  )
+}
+
+function canConfirmClearProjection(preview: SkillClearProjectionPreview): boolean {
+  if (preview.recovery?.kind === 'legacy') return false
+  return preview.toRemove.length > 0 || preview.recovery?.kind === 'cleanup'
+}
+
 async function loadEntryDetail(
   handle: string,
   sectionKey: string,
@@ -201,9 +229,40 @@ async function loadEntryDetail(
     set(detailAtom, detail)
   } catch (err) {
     if (seq !== detailSeq || read(selectedHandle) !== handle) return
+    const msg = toErrorMessage(err)
+    // When a previously selected section disappears after document edits, automatically fall back to the full document.
+    if (sectionKey !== 'all' && /SECTION_NOT_FOUND/i.test(msg)) {
+      if (read(selectedScopeOption) !== expectedScopeOption || read(selectedSection) !== sectionKey) return
+      set(selectedSection, 'all')
+      set(pageHistory, [0])
+      try {
+        const fallbackDetail = await plugin.request('hub.entryDetail', {
+          handle,
+          offset: 0,
+          max_chars: PREVIEW_PAGE_CHARS
+        })
+        if (
+          seq !== detailSeq ||
+          read(selectedScopeOption) !== expectedScopeOption ||
+          read(selectedHandle) !== handle ||
+          read(selectedSection) !== 'all'
+        ) {
+          return
+        }
+        set(detailAtom, fallbackDetail)
+        set(detailError, null)
+        return
+      } catch (fallbackErr) {
+        if (seq !== detailSeq || read(selectedHandle) !== handle) return
+        set(detailAtom, null)
+        set(handleBoxOpen, false)
+        set(detailError, `读取条目详情失败: ${toErrorMessage(fallbackErr)}`)
+        return
+      }
+    }
     set(detailAtom, null)
     set(handleBoxOpen, false)
-    set(detailError, `读取条目详情失败: ${toErrorMessage(err)}`)
+    set(detailError, `读取条目详情失败: ${msg}`)
   } finally {
     if (seq === detailSeq) {
       set(detailLoading, false)
@@ -311,8 +370,8 @@ async function loadComplianceAudit(): Promise<void> {
       : []
     if (selectableBots.length > 0) {
       const cur = read(selectedBotForCmd)
-      if (!cur || !selectableBots.some((b) => b.botName === cur)) {
-        set(selectedBotForCmd, selectableBots[0].botName)
+      if (!cur || !selectableBots.some((b) => getComplianceBotKey(b) === cur)) {
+        set(selectedBotForCmd, getComplianceBotKey(selectableBots[0]))
       }
     } else {
       set(selectedBotForCmd, '')
@@ -422,6 +481,7 @@ async function loadSkillInventory(): Promise<void> {
 }
 
 function toggleArchiveSkill(skillId: string): void {
+  if (skillActionsUnavailable() || read(skillsPreviewBusy)) return
   invalidatePendingSkillPreviews()
   const cur = read(selectedArchiveIds)
   const next = cur.includes(skillId) ? cur.filter((id) => id !== skillId) : [...cur, skillId]
@@ -596,9 +656,10 @@ async function requestProjectionPreview(botHandle: string, profileName: string):
 async function confirmProjection(): Promise<void> {
   if (skillActionsUnavailable()) return
   const preview = read(pendingProjectionPreview)
-  if (!preview || preview.recovery?.kind === 'legacy') return
+  if (!preview || !canConfirmProjection(preview)) return
   if (isPreviewExpired(preview.expiresAt)) {
     invalidatePendingSkillPreviews()
+    set(skillsActionNotice, null)
     set(skillsActionError, '投影预览已过期，请重新预览后再确认。')
     return
   }
@@ -644,9 +705,10 @@ async function requestClearProjectionPreview(botHandle: string): Promise<void> {
 async function confirmClearProjection(): Promise<void> {
   if (skillActionsUnavailable()) return
   const preview = read(pendingClearPreview)
-  if (!preview || (!preview.toRemove.length && preview.recovery?.kind !== 'cleanup')) return
+  if (!preview || !canConfirmClearProjection(preview)) return
   if (isPreviewExpired(preview.expiresAt)) {
     invalidatePendingSkillPreviews()
+    set(skillsActionNotice, null)
     set(skillsActionError, '清理预览已过期，请重新预览后再确认。')
     return
   }
@@ -692,11 +754,14 @@ async function confirmMaintenance(): Promise<void> {
   if (skillActionsUnavailable() || !preview?.previewToken || preview.expiresAt === null) return
   if (isPreviewExpired(preview.expiresAt)) {
     invalidatePendingSkillPreviews()
+    set(skillsActionNotice, null)
     set(skillsActionError, '维护预览已过期，请重新预览后再确认。')
     return
   }
   invalidatePendingSkillPreviews()
   set(skillsWriting, true)
+  set(skillsActionError, null)
+  set(skillsActionNotice, null)
   try {
     const result = await plugin.request('skills.applyMaintenance', { previewToken: preview.previewToken })
     const message = result.mode === 'migrate' ? `已为 ${result.skillId} 登记整树指纹。`
@@ -1045,7 +1110,28 @@ function renderHubTab() {
 
           {detErr ? (
             <Callout tone="danger" title="条目详情加载失败">
-              <Text size="xs">{detErr}</Text>
+              <Stack gap="xs">
+                <Text size="xs">{detErr}</Text>
+                {currentHandle ? (
+                  <Row gap="xs" wrap>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onPress={() => {
+                        const curOffset = hist[hist.length - 1] ?? 0
+                        void loadEntryDetail(currentHandle, sectionVal, curOffset, scopeOpt)
+                      }}
+                    >
+                      重试
+                    </Button>
+                    {sectionVal !== 'all' ? (
+                      <Button size="xs" variant="ghost" onPress={() => handleSelectSection('all')}>
+                        回退查看全文
+                      </Button>
+                    ) : null}
+                  </Row>
+                ) : null}
+              </Stack>
             </Callout>
           ) : null}
 
@@ -1289,9 +1375,16 @@ function renderComplianceTab() {
       ? audit.bots.filter((b) => b.activeInOrca && Boolean(b.registerCommand))
       : []
 
-  const selectedBotName = read(selectedBotForCmd) || selectableBots[0]?.botName || ''
-  const selectedBotObj = selectableBots.find((b) => b.botName === selectedBotName) ?? selectableBots[0]
+  const selectedBotKey = read(selectedBotForCmd) || (selectableBots[0] ? getComplianceBotKey(selectableBots[0]) : '')
+  const selectedBotObj = selectableBots.find((b) => getComplianceBotKey(b) === selectedBotKey) ?? selectableBots[0]
+  const effectiveBotKey = selectedBotObj ? getComplianceBotKey(selectedBotObj) : ''
   const concreteCommand = selectedBotObj?.registerCommand ?? null
+  const activeBotsMissingSkill = audit ? audit.bots.filter((b) => b.activeInOrca && !b.hasSkillFile) : []
+  const activeBotsMissingSoul = audit ? audit.bots.filter((b) => b.activeInOrca && !b.hasSoulDiscipline) : []
+  const commandCardDescription =
+    audit?.commandShellKind === 'powershell'
+      ? '仅展示供人工复制执行（Windows PowerShell 5.1+ 已验证），插件不会自动修改任何 Bot 配置'
+      : '仅展示供人工复制执行（POSIX Shell bash/zsh 已验证），插件不会自动修改任何 Bot 配置'
 
   return (
     <Stack gap="md">
@@ -1344,37 +1437,89 @@ function renderComplianceTab() {
                 <EmptyState icon="bot" title="未发现已注册 Bot" description="未在 ~/.orca/bots/ 下检测到含有效 bot.json 的 Bot。" />
               ) : (
                 <List label="Bot 合规清单">
-                  {audit.bots.map((bot) => (
-                    <ListItem
-                      key={bot.dirName}
-                      icon="bot"
-                      title={bot.botName}
-                      description={`目录: ${bot.dirName}${audit.activeBotCheckAvailable ? (bot.activeInOrca ? ' · 活跃' : ' · 仅磁盘遗留') : ''} · SOUL 纪律标题: ${bot.hasSoulDiscipline ? '已包含' : '缺失'} · Skill 文件: ${bot.hasSkillFile ? '已安装' : '缺失'}`}
-                    >
-                      <Badge tone={bot.compliant ? 'success' : 'warning'}>
-                        {bot.compliant ? '合规' : '待完善'}
-                      </Badge>
-                    </ListItem>
-                  ))}
+                  {audit.bots.map((bot) => {
+                    const botKey = getComplianceBotKey(bot)
+                    const canSelect = Boolean(audit.activeBotCheckAvailable && bot.activeInOrca && bot.registerCommand)
+                    return (
+                      <ListItem
+                        key={bot.dirName}
+                        icon="bot"
+                        title={bot.botName}
+                        description={`目录: ${bot.dirName}${bot.botId ? ` · ID: ${bot.botId}` : ''}${audit.activeBotCheckAvailable ? (bot.activeInOrca ? ' · 活跃' : ' · 仅磁盘遗留') : ''} · SOUL 纪律标题: ${bot.hasSoulDiscipline ? '已包含' : '缺失'} · Skill 文件: ${bot.hasSkillFile ? '已安装' : '缺失'}`}
+                        current={canSelect && botKey === effectiveBotKey}
+                        onPress={canSelect ? () => set(selectedBotForCmd, botKey) : undefined}
+                      >
+                        <Badge tone={bot.compliant ? 'success' : 'warning'}>
+                          {bot.compliant ? '合规' : '待完善'}
+                        </Badge>
+                      </ListItem>
+                    )
+                  })}
                 </List>
               )}
+
+              {activeBotsMissingSkill.length > 0 || activeBotsMissingSoul.length > 0 ? (
+                <Callout tone="neutral" title="活跃 Bot L1 规范补齐指引">
+                  <Stack gap="xs">
+                    {activeBotsMissingSkill.length > 0 ? (
+                      <Text size="xs">
+                        {`${activeBotsMissingSkill.length} 个活跃 Bot 尚未安装 bots-group-context-discipline 技能，可在「Skill 治理」按 group-common 或角色 Profile 预览并投影。`}
+                      </Text>
+                    ) : null}
+                    {activeBotsMissingSoul.length > 0 ? (
+                      <Text size="xs">
+                        {`${activeBotsMissingSoul.length} 个活跃 Bot 的 SOUL.md 缺少「## 群聊上下文与 Token 纪律」标题，请按 L1+L2 手册人工追加条款。`}
+                      </Text>
+                    ) : null}
+                    {activeBotsMissingSkill.length > 0 ? (
+                      <Row gap="xs" wrap>
+                        <Button size="xs" variant="outline" onPress={() => set(activeTab, 'skills')}>
+                          前往 Skill 治理投影 L1 技能
+                        </Button>
+                      </Row>
+                    ) : null}
+                  </Stack>
+                </Callout>
+              ) : null}
             </Stack>
           </Card>
 
-          <Card title="MCP Server 接入命令" description="仅展示供人工复制执行（PowerShell 5.1 已验证），插件不会自动修改任何 Bot 配置">
+          <Card title="MCP Server 接入命令" description={commandCardDescription}>
             <Stack gap="sm">
+              {!audit.nodeMeetsRequirement ? (
+                <Callout tone="warning" title="未检测到满足要求的 Node.js 24+ 运行时">
+                  <Text size="xs">
+                    {`mcp/server.mjs 依赖 Node.js >= 24（node:sqlite）。当前检测到：${audit.nodeVersion ? `v${audit.nodeVersion}` : '未发现可用版本'}。请先安装 Node 24（如通过 nvm）并将命令中的 <node24-absolute-path> 替换为真实绝对路径，或设置环境变量 BOTS_CONTEXT_HUB_NODE_PATH。`}
+                  </Text>
+                </Callout>
+              ) : audit.nodeVersion ? (
+                <Text muted size="xs">
+                  {`已自动定位 Node v${audit.nodeVersion}（${audit.commandShellKind === 'powershell' ? 'PowerShell' : 'POSIX Shell'} 命令格式）`}
+                </Text>
+              ) : null}
+
               {concreteCommand ? (
                 <Stack gap="sm">
                   <Select
                     label="目标 Bot（实时注册表已校验）"
-                    value={selectedBotName}
+                    value={effectiveBotKey}
                     options={selectableBots.map((b) => ({
-                      value: b.botName,
-                      label: `${b.botName} (${b.botId ?? b.dirName})`
+                      value: getComplianceBotKey(b),
+                      label: formatComplianceBotLabel(b)
                     }))}
                     onChange={(val) => set(selectedBotForCmd, val)}
                   />
                   <CodeView code={concreteCommand} language="sh" label="orca bot tools add 命令" wrap />
+                  {selectableBots.length > 1 ? (
+                    <Collapsible title={`全部活跃 Bot 批量接入命令 (${selectableBots.length})`}>
+                      <CodeView
+                        code={selectableBots.map((b) => b.registerCommand).filter(Boolean).join('\n')}
+                        language="sh"
+                        label="批量 orca bot tools add 命令"
+                        wrap
+                      />
+                    </Collapsible>
+                  ) : null}
                 </Stack>
               ) : (
                 <Callout
@@ -1479,8 +1624,16 @@ function renderSkillGovernanceTab() {
                   : '退出未完成事务，保留现有公开包、别名及归属无法核验的内容。'}
             </Text>
             <Row gap="xs">
-              <Button size="xs" disabled={busy || !maintenance.previewToken} onPress={() => void confirmMaintenance()}>确认维护</Button>
-              <Button size="xs" variant="ghost" onPress={invalidatePendingSkillPreviews}>取消</Button>
+              <Button
+                size="xs"
+                disabled={busy || !maintenance.previewToken || maintenance.expiresAt === null}
+                onPress={() => void confirmMaintenance()}
+              >
+                确认维护
+              </Button>
+              <Button size="xs" variant="ghost" disabled={busy} onPress={invalidatePendingSkillPreviews}>
+                取消
+              </Button>
             </Row>
           </Stack>
         </Callout>
@@ -1781,6 +1934,8 @@ function renderSkillGovernanceTab() {
                     <KeyValue
                       label="当前 Bot 技能状态"
                       items={[
+                        { label: '目标 Bot', value: selectedBotObj.botName },
+                        { label: '稳定标识 / 目录', value: `${selectedBotObj.botId} · ${selectedBotObj.dirName}` },
                         { label: '当前 Profile', value: selectedBotObj.profile ?? '未应用' },
                         {
                           label: '受管投影技能',
@@ -1843,10 +1998,12 @@ function renderSkillGovernanceTab() {
                           </Text>
                         ) : null}
                         <Row gap="xs" wrap>
-                          <Button size="xs" variant="outline"
-                            disabled={busy || (!projPreview.toAdd.length && !projPreview.toUpdate.length && !projPreview.toKeep.length &&
-                              !projPreview.toRemove.length && projPreview.recovery?.kind !== 'cleanup')}
-                            onPress={() => void confirmProjection()}>
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={busy || !canConfirmProjection(projPreview)}
+                            onPress={() => void confirmProjection()}
+                          >
                             确认应用投影
                           </Button>
                           <Button
@@ -1878,7 +2035,7 @@ function renderSkillGovernanceTab() {
                           <Button
                             size="xs"
                             variant="outline"
-                            disabled={busy || (clearPreview.toRemove.length === 0 && clearPreview.recovery?.kind !== 'cleanup')}
+                            disabled={busy || !canConfirmClearProjection(clearPreview)}
                             onPress={() => void confirmClearProjection()}
                           >
                             确认清理受管投影

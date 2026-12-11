@@ -471,6 +471,67 @@ function stripCombiningMarks(str) {
   return str.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
 }
 
+// ASCII (0x00..0x7F) and BMP CJK Unified Ideographs (0x4E00..0x9FFF) are invariant in length under NFKD + strip \p{M} + lower.
+const NEEDS_NFKD_SCAN_RE = /[^\x00-\x7f\u4e00-\u9fff]/
+
+function mapNormalizedIndexToUtf16(haystack, targetNormIdx) {
+  let normPos = 0
+  for (let i = 0; i < haystack.length; ) {
+    const cp = haystack.codePointAt(i)
+    if (cp < 0x80 || (cp >= 0x4e00 && cp <= 0x9fff)) {
+      if (normPos === targetNormIdx) return i
+      normPos += 1
+      i += 1
+      continue
+    }
+    const chLen = cp > 0xffff ? 2 : 1
+    const folded = stripCombiningMarks(haystack.slice(i, i + chLen))
+    if (folded.length > 0 && targetNormIdx < normPos + folded.length) {
+      return i
+    }
+    normPos += folded.length
+    i += chLen
+  }
+  return -1
+}
+
+function createContentMatcher(haystack) {
+  let contentNeedsNfkd = null
+  let normHaystack = null
+
+  const find = (needle) => {
+    if (!needle) return -1
+    const exactIdx = haystack.indexOf(needle)
+    if (exactIdx >= 0) return exactIdx
+    try {
+      const re = new RegExp(escapeRegExp(needle), 'i')
+      const match = re.exec(haystack)
+      if (match) return match.index
+    } catch {
+      // Continue to diacritic-insensitive scan
+    }
+
+    if (contentNeedsNfkd === null) {
+      contentNeedsNfkd = NEEDS_NFKD_SCAN_RE.test(haystack)
+    }
+    if (!contentNeedsNfkd && !NEEDS_NFKD_SCAN_RE.test(needle)) {
+      return -1
+    }
+
+    const normNeedle = stripCombiningMarks(needle)
+    if (!normNeedle) return -1
+
+    if (normHaystack === null) {
+      normHaystack = stripCombiningMarks(haystack)
+    }
+    const normIdx = normHaystack.indexOf(normNeedle)
+    if (normIdx < 0) return -1
+    return mapNormalizedIndexToUtf16(haystack, normIdx)
+  }
+
+  return { find }
+}
+
 /**
  * Find the original UTF-16 offset of `needle` inside `haystack` (case-insensitive)
  * without suffering from case-folding length drift (e.g. Turkish İ -> i + combining dot),
@@ -478,34 +539,7 @@ function stripCombiningMarks(str) {
  */
 export function findCaseInsensitiveUtf16Index(haystack, needle) {
   if (!needle) return -1
-  const exactIdx = haystack.indexOf(needle)
-  if (exactIdx >= 0) return exactIdx
-  try {
-    const re = new RegExp(escapeRegExp(needle), 'i')
-    const match = re.exec(haystack)
-    if (match) return match.index
-  } catch {
-    // Continue to diacritic-insensitive scan
-  }
-
-  // Diacritic-insensitive fallback mapping normalized chars back to original UTF-16 offsets.
-  const normNeedle = stripCombiningMarks(needle)
-  if (!normNeedle) return -1
-  const origOffsets = []
-  let normHaystack = ''
-  for (let i = 0; i < haystack.length; ) {
-    const cp = haystack.codePointAt(i)
-    const chLen = cp > 0xffff ? 2 : 1
-    const ch = haystack.slice(i, i + chLen)
-    const folded = stripCombiningMarks(ch)
-    for (let k = 0; k < folded.length; k += 1) {
-      origOffsets.push(i)
-    }
-    normHaystack += folded
-    i += chLen
-  }
-  const normIdx = normHaystack.indexOf(normNeedle)
-  return normIdx >= 0 ? origOffsets[normIdx] : -1
+  return createContentMatcher(haystack).find(needle)
 }
 
 function parseJsonArray(raw) {
@@ -526,13 +560,16 @@ function truncateHeadingPreview(heading, maxChars = MAX_SECTION_HEADING_PREVIEW_
 function buildSnippet(row, query) {
   const needle = String(query || '').trim()
   const content = String(row.content || '')
-  const sections = parseMarkdownSections(content)
+  const matcher = createContentMatcher(content)
 
-  let matchIdx = findCaseInsensitiveUtf16Index(content, needle)
+  let matchIdx = matcher.find(needle)
   if (matchIdx < 0 && needle) {
+    const seenTokens = new Set()
     const tokens = needle.split(/\s+/).filter(Boolean)
     for (const token of tokens) {
-      const idx = findCaseInsensitiveUtf16Index(content, token)
+      if (token === needle || seenTokens.has(token)) continue
+      seenTokens.add(token)
+      const idx = matcher.find(token)
       if (idx >= 0) {
         matchIdx = idx
         break
@@ -544,6 +581,7 @@ function buildSnippet(row, query) {
   let snippetSource = ''
 
   if (matchIdx >= 0) {
+    const sections = parseMarkdownSections(content)
     for (const sec of sections) {
       if (matchIdx >= sec.start && matchIdx < sec.end) {
         matchedSection = { index: sec.index, heading: truncateHeadingPreview(sec.heading) }
@@ -558,7 +596,14 @@ function buildSnippet(row, query) {
     const suffix = sliced.end < content.length ? '...' : ''
     snippetSource = `${prefix}${sliced.text.replace(/\s+/g, ' ').trim()}${suffix}`
   } else {
-    const fallback = `${row.summary || ''} ${content}`.replace(/\s+/g, ' ').trim()
+    const summaryText = String(row.summary || '').trim()
+    const trimmedContent = content.trimStart()
+    const boundedContent = safeSliceRange(
+      trimmedContent,
+      0,
+      Math.min(trimmedContent.length, MAX_SNIPPET_CHARS * 4)
+    ).text
+    const fallback = `${summaryText} ${boundedContent}`.replace(/\s+/g, ' ').trim()
     snippetSource = fallback
   }
 

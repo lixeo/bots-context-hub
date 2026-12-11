@@ -286,12 +286,15 @@ function diskIdentity(stat) {
   return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`
 }
 
-function readRegularFile(file, identity) {
+function readRegularFile(file, identity, { allowHardlinks = false } = {}) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0))
   try {
     const opened = fs.fstatSync(fd, { bigint: true })
     if (!opened.isFile() || diskIdentity(opened) !== identity) {
       throw createStoreError('PATH_ESCAPE', 'Verified file was replaced before read')
+    }
+    if (!allowHardlinks && opened.nlink !== 1n) {
+      throw createStoreError('PATH_ESCAPE', 'Hardlinked files inside skill storage are forbidden')
     }
     return fs.readFileSync(fd)
   } finally {
@@ -388,7 +391,7 @@ function readLockOwner(lockFilePath) {
   const entry = diskEntry(lockFilePath)
   if (!entry?.stat.isFile()) return null
   try {
-    const data = JSON.parse(readRegularFile(lockFilePath, entry.id).toString('utf8'))
+    const data = JSON.parse(readRegularFile(lockFilePath, entry.id, { allowHardlinks: true }).toString('utf8'))
     if (!Number.isSafeInteger(data?.pid) || data.pid <= 0 || typeof data.ownerToken !== 'string') return null
     return { id: entry.id, pid: data.pid, token: data.ownerToken, parentId: data.parentId, lockName: data.lockName }
   } catch {
@@ -811,6 +814,9 @@ function inspectPackageTree(packageDir) {
         directories.push(relPath)
         walk(fullPath, relPath)
       } else if (entry.stat.isFile()) {
+        if (entry.stat.nlink !== 1n) {
+          throw createStoreError('PATH_ESCAPE', 'Hardlinked files inside a skill package are forbidden')
+        }
         const realFile = fs.realpathSync(fullPath)
         if (!isPathInside(rootReal, realFile)) {
           throw createStoreError('PATH_ESCAPE', 'Skill package file escapes physical boundary')
@@ -1173,16 +1179,30 @@ function scanDirectorySkills(rootDir, source, orcaDigestIds) {
   return records
 }
 
+export function resolveWindowsPowerShellPath(env = process.env) {
+  const rawRoot =
+    typeof env?.SystemRoot === 'string' && env.SystemRoot.trim()
+      ? env.SystemRoot.trim()
+      : typeof env?.SYSTEMROOT === 'string' && env.SYSTEMROOT.trim()
+        ? env.SYSTEMROOT.trim()
+        : 'C:\\Windows'
+  return path.win32.join(rawRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+}
+
 function aliasLinkType(linkPath) {
   if (process.platform !== 'win32') return 'dir'
   const script = "(Get-Item -Force -LiteralPath $env:BOTS_CONTEXT_HUB_ALIAS_PROBE -ErrorAction Stop).LinkType"
-  const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
-    env: { ...process.env, BOTS_CONTEXT_HUB_ALIAS_PROBE: linkPath },
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    windowsHide: true,
-    timeout: 5000
-  }).trim()
+  const output = execFileSync(
+    resolveWindowsPowerShellPath(),
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+    {
+      env: { ...process.env, BOTS_CONTEXT_HUB_ALIAS_PROBE: linkPath },
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: 5000
+    }
+  ).trim()
   if (output === 'Junction') return 'junction'
   if (output === 'SymbolicLink') return 'dir'
   throw createStoreError('RECOVERY_CONFLICT', 'Unable to confirm the alias link type')
@@ -2650,8 +2670,17 @@ function migrationPreview(skillId, paths, entry) {
     throw createStoreError('MIGRATION_SOURCE_UNVERIFIED', 'The original Global directory is unavailable')
   }
   const digest = new Set()
-  const vault = inspectSkillPackageStrict(skillId, paths.vaultSkillsDir, 'vault', digest, { includePackageHash: true })
-  const trusted = inspectSkillPackageStrict(skillId, globalRoot.dir, 'global', digest, { includePackageHash: true })
+  let vault
+  let trusted
+  try {
+    vault = inspectSkillPackageStrict(skillId, paths.vaultSkillsDir, 'vault', digest, { includePackageHash: true })
+    trusted = inspectSkillPackageStrict(skillId, globalRoot.dir, 'global', digest, { includePackageHash: true })
+  } catch (err) {
+    if (err?.code === 'PATH_ESCAPE' || err?.code === 'SYMLINK_NOT_ALLOWED' || err?.code === 'INVALID_SKILL_PACKAGE') {
+      throw createStoreError('MIGRATION_SOURCE_UNVERIFIED', 'Independent package and historical file digests must agree')
+    }
+    throw err
+  }
   if (!vault || !trusted || vault.directoryId === trusted.directoryId ||
       vault.fingerprint !== trusted.fingerprint || vault.sha256 !== entry.sha256 ||
       vault.packageSha256 !== entry.packageSha256) {

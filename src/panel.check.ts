@@ -166,6 +166,10 @@ const sampleCompliance: ComplianceAudit = {
     }
   ],
   mcpServerPath: 'C:/repo/bots-context-hub/mcp/server.mjs',
+  nodeExecutablePath: 'C:\\Program Files\\nodejs\\node.exe',
+  nodeVersion: '24.21.0',
+  nodeMeetsRequirement: true,
+  commandShellKind: 'powershell',
   registerCommandExample:
     "orca bot tools add '\\\"C:\\Program Files\\nodejs\\node.exe\\\" \\\"C:\\repo\\mcp\\server.mjs\\\"' --name bots-context-hub --bot 'bot-codex-1' --environment local",
   refreshedAt: 1796890000000
@@ -242,8 +246,12 @@ const emptyCompliance: ComplianceAudit = {
   compliantBots: 0,
   bots: [],
   mcpServerPath: 'C:/repo/bots-context-hub/mcp/server.mjs',
+  nodeExecutablePath: '<node24-absolute-path>',
+  nodeVersion: null,
+  nodeMeetsRequirement: false,
+  commandShellKind: 'posix',
   registerCommandExample:
-    "orca bot tools add '\\\"C:\\Program Files\\nodejs\\node.exe\\\" \\\"C:\\repo\\mcp\\server.mjs\\\"' --name bots-context-hub --bot '<bot-name>'",
+    'orca bot tools add \'"<node24-absolute-path>" "/repo/bots-context-hub/mcp/server.mjs"\' --name bots-context-hub --bot \'<bot-name>\' --environment local',
   refreshedAt: 1796890000000
 }
 
@@ -345,7 +353,10 @@ const sampleSkillInventory: SkillGovernanceInventory = {
   bots: [
     {
       botHandle: 'bot-fixture-reviewer',
-      displayName: 'Reviewer-Bot',
+      botName: 'Reviewer-Bot',
+      botId: 'bot-codex-1',
+      dirName: 'codex',
+      displayName: 'Reviewer-Bot (codex · bot-codex-1)',
       activeInOrca: true,
       profile: 'reviewer',
       pendingAction: null,

@@ -135,6 +135,10 @@ export interface ComplianceAudit {
   compliantBots: number
   bots: BotComplianceItem[]
   mcpServerPath: string
+  nodeExecutablePath: string
+  nodeVersion: string | null
+  nodeMeetsRequirement: boolean
+  commandShellKind: 'posix' | 'powershell'
   registerCommandExample: string
   refreshedAt: number
 }
@@ -200,6 +204,9 @@ export interface ManagedBotSkillInfo {
 
 export interface SkillGovernanceBotItem {
   botHandle: string
+  botName: string
+  botId: string
+  dirName: string
   displayName: string
   activeInOrca: boolean
   profile: string | null

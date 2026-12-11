@@ -346,6 +346,7 @@ export interface SkillContentResult {
 export function validateSkillId(skillId: string, fieldName?: string): string
 export function validateBotDirName(botDirName: string): string
 export function validateReferencePathInput(rawReferencePath: string): string
+export function resolveWindowsPowerShellPath(env?: NodeJS.ProcessEnv): string
 export function isPathInside(parentPath: string, childPath: string): boolean
 export function lstatSafe(targetPath: string): { exists: boolean; lstat: unknown }
 export function withExclusiveLock<T>(lockFilePath: string, fn: () => T): T
