@@ -249,9 +249,10 @@ const emptyCompliance: ComplianceAudit = {
   nodeExecutablePath: '<node24-absolute-path>',
   nodeVersion: null,
   nodeMeetsRequirement: false,
+  nodeIssueReason: null,
   commandShellKind: 'posix',
   registerCommandExample:
-    'orca bot tools add \'"<node24-absolute-path>" "/repo/bots-context-hub/mcp/server.mjs"\' --name bots-context-hub --bot \'<bot-name>\' --environment local',
+    'orca bot tools add "\'<node24-absolute-path>\' \'/repo/bots-context-hub/mcp/server.mjs\'" --name bots-context-hub --bot \'<bot-name>\' --environment local',
   refreshedAt: 1796890000000
 }
 

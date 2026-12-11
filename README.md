@@ -118,7 +118,7 @@ orca bot list --environment local --json
 Linux 下若通过 nvm / fnm / mise / volta 管理 Node 24，切勿使用系统自带的旧版 `/usr/bin/node`（如 v18/v20）或 Electron 宿主路径，应使用 Node 24 的绝对路径（如 `~/.nvm/versions/node/v24.x.y/bin/node`）。Tab 3 会自动探测并填入：
 
 ```bash
-orca bot tools add '"<node24-absolute-path>" "<local-plugings-dir>/bots-context-hub/mcp/server.mjs"' --name bots-context-hub --bot '<bot-id-or-name>' --environment local
+orca bot tools add "'<node24-absolute-path>' '<local-plugings-dir>/bots-context-hub/mcp/server.mjs'" --name bots-context-hub --bot '<bot-id-or-name>' --environment local
 ```
 
 #### Windows（PowerShell 5.1+）

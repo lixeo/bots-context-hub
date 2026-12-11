@@ -82,6 +82,7 @@ export interface HubEntryDetail {
   sections_truncated: boolean
   author_bot: string | null
   item_ref: string | null
+  section_fallback?: boolean
   updated_at: number
 }
 
@@ -138,6 +139,7 @@ export interface ComplianceAudit {
   nodeExecutablePath: string
   nodeVersion: string | null
   nodeMeetsRequirement: boolean
+  nodeIssueReason?: string | null
   commandShellKind: 'posix' | 'powershell'
   registerCommandExample: string
   refreshedAt: number

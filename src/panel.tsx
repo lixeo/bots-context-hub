@@ -226,43 +226,16 @@ async function loadEntryDetail(
     ) {
       return
     }
+    if (detail.section_fallback) {
+      set(selectedSection, 'all')
+      set(pageHistory, [0])
+    }
     set(detailAtom, detail)
   } catch (err) {
     if (seq !== detailSeq || read(selectedHandle) !== handle) return
-    const msg = toErrorMessage(err)
-    // When a previously selected section disappears after document edits, automatically fall back to the full document.
-    if (sectionKey !== 'all' && /SECTION_NOT_FOUND/i.test(msg)) {
-      if (read(selectedScopeOption) !== expectedScopeOption || read(selectedSection) !== sectionKey) return
-      set(selectedSection, 'all')
-      set(pageHistory, [0])
-      try {
-        const fallbackDetail = await plugin.request('hub.entryDetail', {
-          handle,
-          offset: 0,
-          max_chars: PREVIEW_PAGE_CHARS
-        })
-        if (
-          seq !== detailSeq ||
-          read(selectedScopeOption) !== expectedScopeOption ||
-          read(selectedHandle) !== handle ||
-          read(selectedSection) !== 'all'
-        ) {
-          return
-        }
-        set(detailAtom, fallbackDetail)
-        set(detailError, null)
-        return
-      } catch (fallbackErr) {
-        if (seq !== detailSeq || read(selectedHandle) !== handle) return
-        set(detailAtom, null)
-        set(handleBoxOpen, false)
-        set(detailError, `读取条目详情失败: ${toErrorMessage(fallbackErr)}`)
-        return
-      }
-    }
     set(detailAtom, null)
     set(handleBoxOpen, false)
-    set(detailError, `读取条目详情失败: ${msg}`)
+    set(detailError, `读取条目详情失败: ${toErrorMessage(err)}`)
   } finally {
     if (seq === detailSeq) {
       set(detailLoading, false)
@@ -1488,9 +1461,12 @@ function renderComplianceTab() {
             <Stack gap="sm">
               {!audit.nodeMeetsRequirement ? (
                 <Callout tone="warning" title="未检测到满足要求的 Node.js 24+ 运行时">
-                  <Text size="xs">
-                    {`mcp/server.mjs 依赖 Node.js >= 24（node:sqlite）。当前检测到：${audit.nodeVersion ? `v${audit.nodeVersion}` : '未发现可用版本'}。请先安装 Node 24（如通过 nvm）并将命令中的 <node24-absolute-path> 替换为真实绝对路径，或设置环境变量 BOTS_CONTEXT_HUB_NODE_PATH。`}
-                  </Text>
+                  <Stack gap="xs">
+                    {audit.nodeIssueReason ? <Text size="xs">{audit.nodeIssueReason}</Text> : null}
+                    <Text size="xs">
+                      {`mcp/server.mjs 依赖 Node.js >= 24（node:sqlite）。当前检测到：${audit.nodeVersion ? `v${audit.nodeVersion}` : '未发现可用版本'}。请先安装 Node 24（如通过 nvm）并将命令中的 <node24-absolute-path> 替换为真实绝对路径，或设置环境变量 BOTS_CONTEXT_HUB_NODE_PATH。`}
+                    </Text>
+                  </Stack>
                 </Callout>
               ) : audit.nodeVersion ? (
                 <Text muted size="xs">

@@ -52,12 +52,15 @@ const GLOBAL_SKILLS_THRESHOLD = 30
 const USAGE_WINDOW_DAYS = 7
 const MIN_MCP_NODE_MAJOR = 24
 const NODE24_PLACEHOLDER = '<node24-absolute-path>'
+const SINGLE_PROBE_TIMEOUT_MS = 1500
+const DEFAULT_TOTAL_PROBE_BUDGET_MS = 3500
 
 export interface ResolvedNodeRuntime {
   executablePath: string
   version: string | null
   meetsRequirement: boolean
   source: 'env' | 'execPath' | 'path' | 'version-manager' | 'fallback'
+  issueReason: string | null
 }
 
 export interface NodeRuntimeDiscoveryOptions {
@@ -66,9 +69,19 @@ export interface NodeRuntimeDiscoveryOptions {
   execPath?: string
   versions?: NodeJS.ProcessVersions & { electron?: string }
   homeDir?: string
+  totalProbeBudgetMs?: number
+  now?: () => number
   isExecutable?: (candidate: string) => boolean
   readDirNames?: (dirPath: string) => string[]
-  probeVersion?: (candidate: string) => string | null
+  probeVersion?: (candidate: string, timeoutMs: number) => string | null
+}
+
+function isStrictAbsolutePath(raw: string, platform: NodeJS.Platform): boolean {
+  if (!raw || raw.includes('\0')) return false
+  if (platform === 'win32') {
+    return /^[A-Za-z]:[\\/]/.test(raw) || /^\\\\[^\\/?*:"<>|]+\\[^\\/?*:"<>|]+(?:\\|$)/.test(raw)
+  }
+  return path.posix.isAbsolute(raw)
 }
 
 function parseNodeMajor(version: string | null): number | null {
@@ -116,11 +129,11 @@ function defaultReadDirNames(dirPath: string): string[] {
   }
 }
 
-function defaultProbeNodeVersion(candidate: string): string | null {
+function defaultProbeNodeVersion(candidate: string, timeoutMs = SINGLE_PROBE_TIMEOUT_MS): string | null {
   try {
     const out = execFileSync(candidate, ['-p', 'process.versions.node'], {
       encoding: 'utf8',
-      timeout: 1500,
+      timeout: Math.max(1, Math.floor(timeoutMs)),
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true
     }).trim()
@@ -132,6 +145,10 @@ function defaultProbeNodeVersion(candidate: string): string | null {
 
 let cachedDefaultNodeRuntime: { cacheKey: string; result: ResolvedNodeRuntime } | null = null
 
+export function resetMcpNodeRuntimeCache(): void {
+  cachedDefaultNodeRuntime = null
+}
+
 export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): ResolvedNodeRuntime {
   const useDefaultCache = options === undefined
   const env = options?.env ?? process.env
@@ -139,42 +156,100 @@ export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): Re
   const execPath = options?.execPath ?? process.execPath
   const versions = (options?.versions ?? process.versions) as NodeJS.ProcessVersions & { electron?: string }
   const homeDir = options?.homeDir ?? os.homedir()
+  const totalProbeBudgetMs =
+    typeof options?.totalProbeBudgetMs === 'number' && Number.isFinite(options.totalProbeBudgetMs) && options.totalProbeBudgetMs > 0
+      ? options.totalProbeBudgetMs
+      : DEFAULT_TOTAL_PROBE_BUDGET_MS
+  const now = options?.now ?? Date.now
   const isExecutable = options?.isExecutable ?? defaultIsExecutable
   const readDirNames = options?.readDirNames ?? defaultReadDirNames
   const probeVersion = options?.probeVersion ?? defaultProbeNodeVersion
 
   const envPathValue = env.PATH ?? env.Path ?? ''
   const overridePath = env.BOTS_CONTEXT_HUB_NODE_PATH?.trim() ?? ''
-  const cacheKey = `${platform}\0${execPath}\0${overridePath}\0${env.NVM_BIN ?? ''}\0${envPathValue}`
+  const cacheKey = [
+    platform,
+    execPath,
+    overridePath,
+    env.NVM_BIN ?? '',
+    env.NVM_DIR ?? '',
+    env.NVM_SYMLINK ?? '',
+    env.NVM_HOME ?? '',
+    envPathValue
+  ].join('\0')
   if (useDefaultCache && cachedDefaultNodeRuntime?.cacheKey === cacheKey) {
     return cachedDefaultNodeRuntime.result
   }
 
   const finish = (result: ResolvedNodeRuntime): ResolvedNodeRuntime => {
     if (useDefaultCache) {
-      cachedDefaultNodeRuntime = { cacheKey, result }
+      // Only cache verified Node 24+ runtimes so failed detections retry on the next refresh.
+      cachedDefaultNodeRuntime = result.meetsRequirement ? { cacheKey, result } : null
     }
     return result
   }
 
+  const deadline = now() + totalProbeBudgetMs
+
   if (overridePath) {
-    const probed = isExecutable(overridePath) ? probeVersion(overridePath) : null
+    if (!isStrictAbsolutePath(overridePath, platform)) {
+      return finish({
+        executablePath: NODE24_PLACEHOLDER,
+        version: null,
+        meetsRequirement: false,
+        source: 'env',
+        issueReason: 'BOTS_CONTEXT_HUB_NODE_PATH 必须是平台完整绝对路径，已回退为占位符。'
+      })
+    }
+    if (!isExecutable(overridePath)) {
+      return finish({
+        executablePath: NODE24_PLACEHOLDER,
+        version: null,
+        meetsRequirement: false,
+        source: 'env',
+        issueReason: 'BOTS_CONTEXT_HUB_NODE_PATH 指向的文件不存在或不可执行，已回退为占位符。'
+      })
+    }
+    const remainingMs = deadline - now()
+    const probed =
+      remainingMs > 0
+        ? probeVersion(overridePath, Math.min(SINGLE_PROBE_TIMEOUT_MS, Math.max(1, remainingMs)))
+        : null
     const major = parseNodeMajor(probed)
+    if (major !== null && major >= MIN_MCP_NODE_MAJOR) {
+      return finish({
+        executablePath: overridePath,
+        version: probed,
+        meetsRequirement: true,
+        source: 'env',
+        issueReason: null
+      })
+    }
     return finish({
-      executablePath: overridePath,
+      executablePath: NODE24_PLACEHOLDER,
       version: probed,
-      meetsRequirement: major !== null && major >= MIN_MCP_NODE_MAJOR,
-      source: 'env'
+      meetsRequirement: false,
+      source: 'env',
+      issueReason: probed
+        ? `BOTS_CONTEXT_HUB_NODE_PATH 版本为 v${probed}（需 >= ${MIN_MCP_NODE_MAJOR}），已回退为占位符。`
+        : 'BOTS_CONTEXT_HUB_NODE_PATH 版本探测失败，已回退为占位符。'
     })
   }
 
   const execMajor = parseNodeMajor(versions.node ?? null)
-  if (!versions.electron && isStandaloneNodeBinary(execPath, platform) && execMajor !== null && execMajor >= MIN_MCP_NODE_MAJOR) {
+  if (
+    !versions.electron &&
+    isStrictAbsolutePath(execPath, platform) &&
+    isStandaloneNodeBinary(execPath, platform) &&
+    execMajor !== null &&
+    execMajor >= MIN_MCP_NODE_MAJOR
+  ) {
     return finish({
       executablePath: execPath,
       version: versions.node ?? null,
       meetsRequirement: true,
-      source: 'execPath'
+      source: 'execPath',
+      issueReason: null
     })
   }
 
@@ -184,7 +259,7 @@ export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): Re
   const seen = new Set<string>()
   const addCandidate = (candidatePath: string, source: 'path' | 'version-manager'): void => {
     const trimmed = candidatePath.trim()
-    if (!trimmed) return
+    if (!isStrictAbsolutePath(trimmed, platform)) return
     const key = platform === 'win32' ? trimmed.toLowerCase() : trimmed
     if (seen.has(key)) return
     seen.add(key)
@@ -194,14 +269,18 @@ export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): Re
   const pathSep = platform === 'win32' ? ';' : ':'
   for (const dir of envPathValue.split(pathSep)) {
     const trimmedDir = dir.trim()
-    if (trimmedDir) addCandidate(pathApi.join(trimmedDir, binName), 'path')
+    if (isStrictAbsolutePath(trimmedDir, platform)) {
+      addCandidate(pathApi.join(trimmedDir, binName), 'path')
+    }
   }
 
-  if (env.NVM_BIN?.trim()) {
-    addCandidate(pathApi.join(env.NVM_BIN.trim(), binName), 'version-manager')
+  const nvmBin = env.NVM_BIN?.trim() ?? ''
+  if (isStrictAbsolutePath(nvmBin, platform)) {
+    addCandidate(pathApi.join(nvmBin, binName), 'version-manager')
   }
 
   const addVersionedRoot = (rootDir: string, buildBinPath: (entry: string) => string): void => {
+    if (!isStrictAbsolutePath(rootDir, platform)) return
     const entries = readDirNames(rootDir).slice().sort(compareSemverDesc)
     for (const entry of entries) {
       addCandidate(buildBinPath(entry), 'version-manager')
@@ -209,34 +288,43 @@ export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): Re
   }
 
   if (platform === 'win32') {
-    if (env.NVM_SYMLINK?.trim()) {
-      addCandidate(path.win32.join(env.NVM_SYMLINK.trim(), 'node.exe'), 'version-manager')
+    const nvmSymlink = env.NVM_SYMLINK?.trim() ?? ''
+    if (isStrictAbsolutePath(nvmSymlink, platform)) {
+      addCandidate(path.win32.join(nvmSymlink, 'node.exe'), 'version-manager')
     }
-    if (env.NVM_HOME?.trim()) {
-      addVersionedRoot(env.NVM_HOME.trim(), (entry) => path.win32.join(env.NVM_HOME!.trim(), entry, 'node.exe'))
+    const nvmHome = env.NVM_HOME?.trim() ?? ''
+    if (isStrictAbsolutePath(nvmHome, platform)) {
+      addVersionedRoot(nvmHome, (entry) => path.win32.join(nvmHome, entry, 'node.exe'))
     }
     addCandidate('C:\\Program Files\\nodejs\\node.exe', 'path')
   } else {
-    const nvmRoot = env.NVM_DIR?.trim()
-      ? path.posix.join(env.NVM_DIR.trim(), 'versions', 'node')
-      : path.posix.join(homeDir, '.nvm', 'versions', 'node')
-    addVersionedRoot(nvmRoot, (entry) => path.posix.join(nvmRoot, entry, 'bin', 'node'))
-
-    for (const fnmRoot of [
-      path.posix.join(homeDir, '.fnm', 'node-versions'),
-      path.posix.join(homeDir, '.local', 'share', 'fnm', 'node-versions')
-    ]) {
-      addVersionedRoot(fnmRoot, (entry) => path.posix.join(fnmRoot, entry, 'installation', 'bin', 'node'))
+    const nvmDirEnv = env.NVM_DIR?.trim() ?? ''
+    const nvmRoot = isStrictAbsolutePath(nvmDirEnv, platform)
+      ? path.posix.join(nvmDirEnv, 'versions', 'node')
+      : isStrictAbsolutePath(homeDir, platform)
+        ? path.posix.join(homeDir, '.nvm', 'versions', 'node')
+        : ''
+    if (nvmRoot) {
+      addVersionedRoot(nvmRoot, (entry) => path.posix.join(nvmRoot, entry, 'bin', 'node'))
     }
 
-    const miseRoot = path.posix.join(homeDir, '.local', 'share', 'mise', 'installs', 'node')
-    addVersionedRoot(miseRoot, (entry) => path.posix.join(miseRoot, entry, 'bin', 'node'))
+    if (isStrictAbsolutePath(homeDir, platform)) {
+      for (const fnmRoot of [
+        path.posix.join(homeDir, '.fnm', 'node-versions'),
+        path.posix.join(homeDir, '.local', 'share', 'fnm', 'node-versions')
+      ]) {
+        addVersionedRoot(fnmRoot, (entry) => path.posix.join(fnmRoot, entry, 'installation', 'bin', 'node'))
+      }
 
-    const voltaRoot = path.posix.join(homeDir, '.volta', 'tools', 'image', 'node')
-    addVersionedRoot(voltaRoot, (entry) => path.posix.join(voltaRoot, entry, 'bin', 'node'))
+      const miseRoot = path.posix.join(homeDir, '.local', 'share', 'mise', 'installs', 'node')
+      addVersionedRoot(miseRoot, (entry) => path.posix.join(miseRoot, entry, 'bin', 'node'))
 
-    const asdfRoot = path.posix.join(homeDir, '.asdf', 'installs', 'nodejs')
-    addVersionedRoot(asdfRoot, (entry) => path.posix.join(asdfRoot, entry, 'bin', 'node'))
+      const voltaRoot = path.posix.join(homeDir, '.volta', 'tools', 'image', 'node')
+      addVersionedRoot(voltaRoot, (entry) => path.posix.join(voltaRoot, entry, 'bin', 'node'))
+
+      const asdfRoot = path.posix.join(homeDir, '.asdf', 'installs', 'nodejs')
+      addVersionedRoot(asdfRoot, (entry) => path.posix.join(asdfRoot, entry, 'bin', 'node'))
+    }
 
     addCandidate('/usr/local/bin/node', 'path')
     addCandidate('/opt/homebrew/bin/node', 'path')
@@ -244,16 +332,24 @@ export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): Re
   }
 
   let bestLowerVersion: string | null = null
+  let budgetExhausted = false
   for (const { candidatePath, source } of candidates) {
+    const remainingMs = deadline - now()
+    if (remainingMs <= 0) {
+      budgetExhausted = true
+      break
+    }
     if (!isExecutable(candidatePath)) continue
-    const probed = probeVersion(candidatePath)
+    const perCandidateTimeout = Math.min(SINGLE_PROBE_TIMEOUT_MS, Math.max(1, remainingMs))
+    const probed = probeVersion(candidatePath, perCandidateTimeout)
     const major = parseNodeMajor(probed)
     if (major !== null && major >= MIN_MCP_NODE_MAJOR) {
       return finish({
         executablePath: candidatePath,
         version: probed,
         meetsRequirement: true,
-        source
+        source,
+        issueReason: null
       })
     }
     if (probed && (!bestLowerVersion || compareSemverDesc(probed, bestLowerVersion) < 0)) {
@@ -265,7 +361,10 @@ export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): Re
     executablePath: NODE24_PLACEHOLDER,
     version: bestLowerVersion,
     meetsRequirement: false,
-    source: 'fallback'
+    source: 'fallback',
+    issueReason: budgetExhausted
+      ? '本机 Node 探测达到总耗时预算上限，已回退为占位符；可点击刷新重试或设置 BOTS_CONTEXT_HUB_NODE_PATH。'
+      : null
   })
 }
 
@@ -303,9 +402,24 @@ function psSingleQuote(raw: string): string {
   return `'${raw.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'`
 }
 
+function escapePsNativeArg(raw: string): string {
+  // Escape embedded double quotes for PowerShell 5.1 -> Win32 CommandLineToArgvW.
+  // When raw contains whitespace, PowerShell wraps the native arg in outer "...",
+  // so trailing backslashes must also be doubled to avoid escaping the closing quote.
+  const escapedQuotes = raw.replace(/(\\*)"/g, '$1$1\\"')
+  return /\s/.test(raw) ? escapedQuotes.replace(/(\\+)$/, '$1$1') : escapedQuotes
+}
+
 function posixSingleQuote(raw: string): string {
   // POSIX sh/bash/zsh: inside single quotes every char is literal except ASCII '.
   return `'${raw.replace(/'/g, `'\\''`)}'`
+}
+
+function posixOuterQuote(raw: string): string {
+  // Wrap a single-quoted inner command for bash/zsh: use clean outer double quotes when there is
+  // no '!' (avoiding interactive history expansion), otherwise fall back to POSIX single quotes.
+  if (raw.includes('!')) return posixSingleQuote(raw)
+  return `"${raw.replace(/([\\"$`])/g, '\\$1')}"`
 }
 
 function escapeDoubleQuotedArgWin32(raw: string): string {
@@ -313,15 +427,12 @@ function escapeDoubleQuotedArgWin32(raw: string): string {
   return raw.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')
 }
 
-function escapeDoubleQuotedArgPosix(raw: string): string {
-  return raw.replace(/([\\"])/g, '\\$1')
-}
-
 /**
  * Cross-platform command formatter for `orca bot tools add`.
  * Produces exact argv: [<command>, "--name", "bots-context-hub", "--bot", <botTarget>, "--environment", "local"].
  * - win32: PowerShell 5.1+ quoting & CommandLineToArgvW quote/trailing-backslash escaping.
- * - posix (linux/darwin): Clean bash/zsh single-quoted command without literal backslash noise.
+ * - posix (linux/darwin): Single-quoted inner tokens (preventing ${...} / backtick divergence in
+ *   Orca's second-layer command tokenizer) wrapped safely for bash/zsh.
  */
 export function formatBotToolsAddCommand(
   mcpServerPath: string,
@@ -331,10 +442,10 @@ export function formatBotToolsAddCommand(
 ): string {
   if (platform === 'win32') {
     const innerCmd = `\\"${escapeDoubleQuotedArgWin32(nodePath)}\\" \\"${escapeDoubleQuotedArgWin32(mcpServerPath)}\\"`
-    return `orca bot tools add ${psSingleQuote(innerCmd)} --name bots-context-hub --bot ${psSingleQuote(botTarget)} --environment local`
+    return `orca bot tools add ${psSingleQuote(innerCmd)} --name bots-context-hub --bot ${psSingleQuote(escapePsNativeArg(botTarget))} --environment local`
   }
-  const innerCmd = `"${escapeDoubleQuotedArgPosix(nodePath)}" "${escapeDoubleQuotedArgPosix(mcpServerPath)}"`
-  return `orca bot tools add ${posixSingleQuote(innerCmd)} --name bots-context-hub --bot ${posixSingleQuote(botTarget)} --environment local`
+  const innerCmd = `${posixSingleQuote(nodePath)} ${posixSingleQuote(mcpServerPath)}`
+  return `orca bot tools add ${posixOuterQuote(innerCmd)} --name bots-context-hub --bot ${posixSingleQuote(botTarget)} --environment local`
 }
 
 function extractMarkdownTitle(filePath: string, fallback: string): string {
@@ -470,7 +581,23 @@ export function readHubEntryDetail(params: {
 }): HubEntryDetail {
   const store = openStore({ dbPath: resolveDbPath(), readonly: true })
   try {
-    return store.getEntry(params)
+    try {
+      return store.getEntry(params)
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : ''
+      if (params.section !== undefined && code === 'SECTION_NOT_FOUND') {
+        const fallback = store.getEntry({
+          handle: params.handle,
+          offset: 0,
+          max_chars: params.max_chars
+        })
+        return { ...fallback, section_fallback: true }
+      }
+      throw err
+    }
   } finally {
     store.close()
   }
@@ -899,20 +1026,21 @@ export function buildComplianceAudit(): ComplianceAudit {
       }
     }
 
-    // Pass 1: claim live IDs matched explicitly by unique diskId entries.
-    const claimedLiveIds = new Set<string>()
+    // Pass 1: record EVERY live ID present on disk (including duplicates) so no-id directories
+    // can never claim a live bot that already has diskId-bearing directory record(s).
+    const diskPresentLiveIds = new Set<string>()
     if (activeLookup.available) {
       for (const item of parsedDiskBots) {
-        if (!item.diskId || (diskIdCounts.get(item.diskId) ?? 0) !== 1) continue
+        if (!item.diskId) continue
         const live = activeLookup.byId.get(item.diskId)
-        if (live?.id) claimedLiveIds.add(live.id)
+        if (live?.id) diskPresentLiveIds.add(live.id)
       }
     }
 
     for (const item of parsedDiskBots) {
       const { dirName, botRoot, diskName, diskId } = item
       // Match against live Orca registry; when diskId is present, NEVER fall back to diskName matching.
-      // Only legacy disk entries without diskId may match by unique live name if not already claimed by a diskId entry.
+      // Only legacy disk entries without diskId may match by unique live name if that live ID does not appear on disk.
       let matchedLive: ActiveBotEntry | undefined
       if (activeLookup.available) {
         if (diskId) {
@@ -922,7 +1050,7 @@ export function buildComplianceAudit(): ComplianceAudit {
           (noIdDiskNameCounts.get(diskName) ?? 0) === 1
         ) {
           const candidate = activeLookup.byName.get(diskName)
-          if (candidate && (!candidate.id || !claimedLiveIds.has(candidate.id))) {
+          if (candidate && (!candidate.id || !diskPresentLiveIds.has(candidate.id))) {
             matchedLive = candidate
           }
         }
@@ -979,6 +1107,7 @@ export function buildComplianceAudit(): ComplianceAudit {
     nodeExecutablePath: nodeRuntime.executablePath,
     nodeVersion: nodeRuntime.version,
     nodeMeetsRequirement: nodeRuntime.meetsRequirement,
+    nodeIssueReason: nodeRuntime.issueReason,
     commandShellKind,
     registerCommandExample,
     refreshedAt: Date.now()

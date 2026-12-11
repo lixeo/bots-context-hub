@@ -468,7 +468,9 @@ function queryNeedsLiteralSearch(query) {
 }
 
 function stripCombiningMarks(str) {
-  return str.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
+  // Fold Greek final sigma (ς, U+03C2) to medial sigma (σ, U+03C3) so whole-string and per-code-point
+  // normalization match identically (e.g. "ΑΣ" matches "άσ").
+  return str.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/\u03c2/g, '\u03c3')
 }
 
 // ASCII (0x00..0x7F) and BMP CJK Unified Ideographs (0x4E00..0x9FFF) are invariant in length under NFKD + strip \p{M} + lower.
@@ -557,6 +559,25 @@ function truncateHeadingPreview(heading, maxChars = MAX_SECTION_HEADING_PREVIEW_
   return `${safeTruncate(str, maxChars - 3)}...`
 }
 
+function buildCollapsedFallbackSnippet(summaryText, content, maxChars) {
+  let out = String(summaryText || '').replace(/\s+/g, ' ').trim()
+  if (out.length > maxChars) return out
+  const wordRe = /\S+/g
+  let match
+  while ((match = wordRe.exec(content)) !== null) {
+    const word = match[0]
+    if (out.length > 0) out += ' '
+    const remaining = maxChars + 1 - out.length
+    if (remaining <= 0) break
+    if (word.length >= remaining) {
+      out += safeTruncate(word, remaining)
+      break
+    }
+    out += word
+  }
+  return out
+}
+
 function buildSnippet(row, query) {
   const needle = String(query || '').trim()
   const content = String(row.content || '')
@@ -596,15 +617,7 @@ function buildSnippet(row, query) {
     const suffix = sliced.end < content.length ? '...' : ''
     snippetSource = `${prefix}${sliced.text.replace(/\s+/g, ' ').trim()}${suffix}`
   } else {
-    const summaryText = String(row.summary || '').trim()
-    const trimmedContent = content.trimStart()
-    const boundedContent = safeSliceRange(
-      trimmedContent,
-      0,
-      Math.min(trimmedContent.length, MAX_SNIPPET_CHARS * 4)
-    ).text
-    const fallback = `${summaryText} ${boundedContent}`.replace(/\s+/g, ' ').trim()
-    snippetSource = fallback
+    snippetSource = buildCollapsedFallbackSnippet(row.summary, content, MAX_SNIPPET_CHARS)
   }
 
   const snippet =

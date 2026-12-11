@@ -1,7 +1,12 @@
 // Panel component tests covering byte-trimmed pagination (9 long summaries & 204->201 exact back),
 // error-state switch-to-all recovery, __all__ scope namespace isolation, and hiding disk bot commands when CLI unavailable/empty.
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { afterEach, assert, hostError, mockHost, mount, stored, test, type TestPanel } from 'orca/testing'
+import { openStore } from '../mcp/store.mjs'
 import * as panel from './panel'
+import * as worker from './worker'
 import type {
   ComplianceAudit,
   HubEntryDetail,
@@ -731,183 +736,185 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
   assert.deepEqual(view.refusals, [])
 })
 
-test('Panel UX hardening: Tab 1 stale section fallback, Tab 3 duplicate bot names keyed by botId, and Tab 4 legacy recovery confirm disabled', async () => {
-  let failSectionTwoMode: 'none' | 'section_not_found' | 'generic' = 'none'
+test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 duplicate bot names keyed by botId, and Tab 4 legacy recovery confirm disabled', async () => {
+  const prevDbEnv = process.env.BOTS_CONTEXT_HUB_DB
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bots-context-hub-panel-'))
+  const dbPath = path.join(tempRoot, 'hub.sqlite')
+  process.env.BOTS_CONTEXT_HUB_DB = dbPath
+
+  const seedStore = openStore({ dbPath })
+  seedStore.putEntry({
+    scope: 'demo',
+    key: 'doc',
+    title: 'Multi-Section Doc',
+    summary: 'Summary',
+    content: '# Section One\nIntro body\n## Section Two\nBody 2\n'
+  })
+  seedStore.close()
+
+  let forceTransientSectionError = false
   let applyProjectionCalls = 0
 
-  const host = mockHost({
-    requests: {
-      'hub.overview': () =>
-        ({
-          dbPath: '/tmp/hub.sqlite',
-          dbExists: true,
-          scopeFilter: null,
-          scopes: ['demo'],
-          ssots: [],
-          entries: [
-            {
-              handle: 'ctx://demo/doc',
-              scope: 'demo',
-              key: 'doc',
-              title: 'Multi-Section Doc',
-              summary: 'Summary',
-              char_count: 200,
-              section_count: 2,
-              author_bot: null,
-              item_ref: null,
-              created_at: 1,
-              updated_at: 1,
-              estimated_saved_chars: 100
-            }
-          ],
-          entriesOffset: 0,
-          entriesLimit: 50,
-          entriesHasMore: false,
-          entriesNextOffset: null,
-          totalEntries: 1,
-          totalChars: 200,
-          estimatedSavedChars: 100,
-          phase1Files: [],
-          refreshedAt: 1
-        }) satisfies HubOverview,
-      'hub.entryDetail': (input: { handle: string; section?: number }) => {
-        if (input.section === 2 && failSectionTwoMode === 'section_not_found') {
-          throw hostError('action_failed', 'SECTION_NOT_FOUND: Section 2 not found')
-        }
-        if (input.section === 2 && failSectionTwoMode === 'generic') {
-          throw hostError('action_failed', 'Transient section read error')
-        }
-        return {
-          ...makeDetail(input.handle),
-          text: input.section === 2 ? '## Section Two\nBody 2' : '# Full Doc\nAll sections',
-          sections: [
-            { index: 1, level: 1, heading: 'Section One', start: 0, end: 10, chars: 10 },
-            { index: 2, level: 2, heading: 'Section Two', start: 10, end: 20, chars: 10 }
-          ],
-          total_sections: 2
-        }
-      },
-      'metrics.usage': () => usageFixture,
-      'compliance.audit': () =>
-        ({
-          botsDir: '/tmp/bots',
-          botsDirExists: true,
+  try {
+    const host = mockHost({
+      requests: {
+        'hub.overview': () => worker.buildHubOverview(),
+        'hub.entryDetail': (input: { handle: string; section?: number | string; offset?: number; max_chars?: number }) => {
+          if (input.section === 2 && forceTransientSectionError) {
+            throw hostError('action_failed', 'Transient section read error')
+          }
+          return worker.readHubEntryDetail(input)
+        },
+        'metrics.usage': () => usageFixture,
+        'compliance.audit': () =>
+          ({
+            botsDir: '/tmp/bots',
+            botsDirExists: true,
+            activeBotCheckAvailable: true,
+            totalBots: 2,
+            activeBots: 2,
+            compliantBots: 1,
+            bots: [
+              {
+                dirName: 'codex-a',
+                botName: 'Shared-Bot',
+                botId: 'bot-id-a',
+                activeInOrca: true,
+                hasSoulFile: true,
+                hasSoulDiscipline: true,
+                hasSkillFile: true,
+                compliant: true,
+                registerCommand: 'orca bot tools add "\'/bin/node\' \'/mcp/server.mjs\'" --name bots-context-hub --bot \'bot-id-a\' --environment local'
+              },
+              {
+                dirName: 'codex-b',
+                botName: 'Shared-Bot',
+                botId: 'bot-id-b',
+                activeInOrca: true,
+                hasSoulFile: true,
+                hasSoulDiscipline: false,
+                hasSkillFile: false,
+                compliant: false,
+                registerCommand: 'orca bot tools add "\'/bin/node\' \'/mcp/server.mjs\'" --name bots-context-hub --bot \'bot-id-b\' --environment local'
+              }
+            ],
+            mcpServerPath: '/mcp/server.mjs',
+            nodeExecutablePath: '/bin/node',
+            nodeVersion: '24.21.0',
+            nodeMeetsRequirement: true,
+            nodeIssueReason: null,
+            commandShellKind: 'posix',
+            registerCommandExample: 'orca bot tools add "\'/bin/node\' \'/mcp/server.mjs\'" --name bots-context-hub --bot \'bot-id-a\' --environment local',
+            refreshedAt: 1
+          }) satisfies ComplianceAudit,
+        'skills.inventory': () => ({
+          ...emptySkillsFixture,
           activeBotCheckAvailable: true,
-          totalBots: 2,
-          activeBots: 2,
-          compliantBots: 1,
           bots: [
             {
-              dirName: 'codex-a',
+              botHandle: 'bot-handle-legacy',
               botName: 'Shared-Bot',
               botId: 'bot-id-a',
+              dirName: 'codex-a',
+              displayName: 'Shared-Bot (codex-a · bot-id-a)',
               activeInOrca: true,
-              hasSoulFile: true,
-              hasSoulDiscipline: true,
-              hasSkillFile: true,
-              compliant: true,
-              registerCommand: 'orca bot tools add \'"/bin/node" "/mcp/server.mjs"\' --name bots-context-hub --bot \'bot-id-a\' --environment local'
-            },
-            {
-              dirName: 'codex-b',
-              botName: 'Shared-Bot',
-              botId: 'bot-id-b',
-              activeInOrca: true,
-              hasSoulFile: true,
-              hasSoulDiscipline: false,
-              hasSkillFile: false,
-              compliant: false,
-              registerCommand: 'orca bot tools add \'"/bin/node" "/mcp/server.mjs"\' --name bots-context-hub --bot \'bot-id-b\' --environment local'
+              profile: null,
+              pendingAction: 'projection' as const,
+              canExitPending: false,
+              retainedSkills: [],
+              registeredManagedCount: 0,
+              manifestRevision: 1,
+              managedSkills: [],
+              manualSkills: []
             }
-          ],
-          mcpServerPath: '/mcp/server.mjs',
-          nodeExecutablePath: '/bin/node',
-          nodeVersion: '24.21.0',
-          nodeMeetsRequirement: true,
-          commandShellKind: 'posix',
-          registerCommandExample: 'orca bot tools add \'"/bin/node" "/mcp/server.mjs"\' --name bots-context-hub --bot \'bot-id-a\' --environment local',
-          refreshedAt: 1
-        }) satisfies ComplianceAudit,
-      'skills.inventory': () => ({
-        ...emptySkillsFixture,
-        activeBotCheckAvailable: true,
-        bots: [
-          {
-            botHandle: 'bot-handle-legacy',
-            botName: 'Shared-Bot',
-            botId: 'bot-id-a',
-            dirName: 'codex-a',
-            displayName: 'Shared-Bot (codex-a · bot-id-a)',
-            activeInOrca: true,
-            profile: null,
-            pendingAction: 'projection' as const,
-            canExitPending: false,
-            retainedSkills: [],
-            registeredManagedCount: 0,
-            manifestRevision: 1,
-            managedSkills: [],
-            manualSkills: []
-          }
-        ]
-      }),
-      'skills.previewProjection': () => ({
-        dryRun: true as const,
-        previewToken: 'tok-legacy-blocked',
-        expiresAt: Date.now() + 300_000,
-        botHandle: 'bot-handle-legacy',
-        displayName: 'Shared-Bot (codex-a · bot-id-a)',
-        profileName: 'builder',
-        manifestRevision: 1,
-        toAdd: [{ skillId: 'tdd', source: 'global' as const, sha256: 'a', packageSha256: 'b' }],
-        toUpdate: [],
-        toKeep: [],
-        toRemove: [],
-        missing: [],
-        manualConflicts: [{ skillId: 'tdd', reason: 'LEGACY_MANIFEST', displayPath: 'skills/tdd' }],
-        recovery: { skillId: 'tdd', kind: 'legacy' as const }
-      }),
-      'skills.applyProjection': () => {
-        applyProjectionCalls += 1
-        throw hostError('action_failed', 'Should never be called for legacy recovery')
+          ]
+        }),
+        'skills.previewProjection': () => ({
+          dryRun: true as const,
+          previewToken: 'tok-legacy-blocked',
+          expiresAt: Date.now() + 300_000,
+          botHandle: 'bot-handle-legacy',
+          displayName: 'Shared-Bot (codex-a · bot-id-a)',
+          profileName: 'builder',
+          manifestRevision: 1,
+          toAdd: [{ skillId: 'tdd', source: 'global' as const, sha256: 'a', packageSha256: 'b' }],
+          toUpdate: [],
+          toKeep: [],
+          toRemove: [],
+          missing: [],
+          manualConflicts: [{ skillId: 'tdd', reason: 'LEGACY_MANIFEST', displayPath: 'skills/tdd' }],
+          recovery: { skillId: 'tdd', kind: 'legacy' as const }
+        }),
+        'skills.applyProjection': () => {
+          applyProjectionCalls += 1
+          throw hostError('action_failed', 'Should never be called for legacy recovery')
+        }
       }
-    }
-  })
+    })
 
-  view = await mount(panel, { host })
+    view = await mount(panel, { host })
 
-  // 1. Tab 1: select section 2, then simulate SECTION_NOT_FOUND on refresh -> auto-falls back to full doc!
-  await view.select({ label: '按章节预览' }, '2')
-  assert.ok(view.find({ text: /Body 2/ }))
-  failSectionTwoMode = 'section_not_found'
-  await view.press({ text: '刷新' })
-  assert.ok(view.find({ text: /All sections/ }))
+    // 1. End-to-end store.mjs -> worker.ts -> panel.tsx: select section 2, shrink doc in SQLite so real
+    // store.getEntry throws Section 2 not found (err.code = SECTION_NOT_FOUND), refresh -> auto-falls back to full doc!
+    await view.select({ label: '按章节预览' }, '2')
+    assert.ok(view.find({ text: /Body 2/ }))
 
-  // Non-SECTION_NOT_FOUND error on section 2 shows "回退查看全文" button and recovers to full doc!
-  failSectionTwoMode = 'generic'
-  await view.select({ label: '按章节预览' }, '2')
-  assert.ok(view.find({ text: /Transient section read error/ }))
-  assert.ok(view.find({ text: '回退查看全文' }))
-  await view.press({ text: '回退查看全文' })
-  assert.ok(view.find({ text: /All sections/ }))
+    const shrinkStore = openStore({ dbPath })
+    shrinkStore.putEntry({
+      scope: 'demo',
+      key: 'doc',
+      title: 'Multi-Section Doc',
+      summary: 'Summary',
+      content: '# Full Doc\nAll sections collapsed into one.\n'
+    })
+    shrinkStore.close()
 
-  // 2. Tab 3: duplicate bot names use botId ?? dirName as Select value and switch commands accurately
-  await view.select({ label: 'Context Hub 视图' }, 'compliance')
-  const firstCode = view.find({ label: 'orca bot tools add 命令' })
-  assert.ok(firstCode && JSON.stringify(firstCode).includes('bot-id-a'))
-  await view.select({ label: '目标 Bot（实时注册表已校验）' }, 'bot-id-b')
-  const secondCode = view.find({ label: 'orca bot tools add 命令' })
-  assert.ok(secondCode && JSON.stringify(secondCode).includes('bot-id-b'))
-  assert.ok(view.find({ text: /全部活跃 Bot 批量接入命令 \(2\)/ }))
+    await view.press({ text: '刷新' })
+    assert.ok(view.find({ text: /All sections collapsed into one/ }))
 
-  // 3. Tab 4: legacy recovery disables "确认应用投影" button
-  await view.select({ label: 'Context Hub 视图' }, 'skills')
-  await view.press({ text: '预览续做投影' })
-  const confirmBtn = view.find({ text: '确认应用投影' })
-  assert.ok(confirmBtn)
-  assert.equal((confirmBtn.props as { disabled?: boolean }).disabled, true)
-  assert.equal(applyProjectionCalls, 0)
+    // Restore 2 sections, then verify transient error on section 2 still exposes manual "回退查看全文" button
+    const restoreStore = openStore({ dbPath })
+    restoreStore.putEntry({
+      scope: 'demo',
+      key: 'doc',
+      title: 'Multi-Section Doc',
+      summary: 'Summary',
+      content: '# Section One\nAll sections restored.\n## Section Two\nBody 2\n'
+    })
+    restoreStore.close()
+    await view.press({ text: '刷新' })
 
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.warnings, [])
-  assert.deepEqual(view.refusals, [])
+    forceTransientSectionError = true
+    await view.select({ label: '按章节预览' }, '2')
+    assert.ok(view.find({ text: /Transient section read error/ }))
+    assert.ok(view.find({ text: '回退查看全文' }))
+    forceTransientSectionError = false
+    await view.press({ text: '回退查看全文' })
+    assert.ok(view.find({ text: /All sections restored/ }))
+
+    // 2. Tab 3: duplicate bot names use botId ?? dirName as Select value and switch commands accurately
+    await view.select({ label: 'Context Hub 视图' }, 'compliance')
+    const firstCode = view.find({ label: 'orca bot tools add 命令' })
+    assert.ok(firstCode && JSON.stringify(firstCode).includes('bot-id-a'))
+    await view.select({ label: '目标 Bot（实时注册表已校验）' }, 'bot-id-b')
+    const secondCode = view.find({ label: 'orca bot tools add 命令' })
+    assert.ok(secondCode && JSON.stringify(secondCode).includes('bot-id-b'))
+    assert.ok(view.find({ text: /全部活跃 Bot 批量接入命令 \(2\)/ }))
+
+    // 3. Tab 4: legacy recovery disables "确认应用投影" button
+    await view.select({ label: 'Context Hub 视图' }, 'skills')
+    await view.press({ text: '预览续做投影' })
+    const confirmBtn = view.find({ text: '确认应用投影' })
+    assert.ok(confirmBtn)
+    assert.equal((confirmBtn.props as { disabled?: boolean }).disabled, true)
+    assert.equal(applyProjectionCalls, 0)
+
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+    assert.deepEqual(view.refusals, [])
+  } finally {
+    if (prevDbEnv === undefined) delete process.env.BOTS_CONTEXT_HUB_DB
+    else process.env.BOTS_CONTEXT_HUB_DB = prevDbEnv
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  }
 })

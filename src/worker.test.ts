@@ -33,6 +33,7 @@ function createTempRoot(): string {
 }
 
 afterEach(() => {
+  main.resetMcpNodeRuntimeCache()
   for (const [key, val] of savedEnv.entries()) {
     if (val === undefined) delete process.env[key]
     else process.env[key] = val
@@ -44,97 +45,183 @@ afterEach(() => {
   }
 })
 
-test('P1-01: cross-platform formatBotToolsAddCommand (linux/darwin/win32) with spaces, quotes, and trailing backslashes', () => {
-  // 1. Linux & macOS POSIX shell quoting (no literal backslashes around normal paths)
+/**
+ * Strict POSIX command tokenizer mirror (checks Orca-style Layer-2 shell-divergence rule:
+ * double-quoted `$` or backtick diverges from POSIX shell and is rejected).
+ */
+function tokenizePosixMcpCommand(input: string): { tokens: string[]; divergesFromShell: boolean } {
+  const tokens: string[] = []
+  let cur = ''
+  let hasToken = false
+  let inSingle = false
+  let inDouble = false
+  let divergesFromShell = false
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]
+    if (inSingle) {
+      if (ch === "'") inSingle = false
+      else cur += ch
+      continue
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false
+      } else if (ch === '\\' && i + 1 < input.length) {
+        cur += input[++i]
+      } else {
+        if (ch === '$' || ch === '`') divergesFromShell = true
+        cur += ch
+      }
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(cur)
+        cur = ''
+        hasToken = false
+      }
+      continue
+    }
+    hasToken = true
+    if (ch === "'") {
+      inSingle = true
+    } else if (ch === '"') {
+      inDouble = true
+    } else if (ch === '\\' && i + 1 < input.length) {
+      cur += input[++i]
+    } else {
+      if (ch === '$' || ch === '`') divergesFromShell = true
+      cur += ch
+    }
+  }
+  if (hasToken) tokens.push(cur)
+  return { tokens, divergesFromShell }
+}
+
+test('P1-01: cross-platform formatBotToolsAddCommand (linux/darwin/win32) preserves two-layer POSIX & Win32 argv semantics', () => {
+  // 1. Linux & macOS POSIX shell quoting: clean single-quoted inner args without shell divergence
   for (const plat of ['linux', 'darwin'] as const) {
     const posixCmd = main.formatBotToolsAddCommand(
-      "/home/user/O'Neil 中文/bots-context-hub/mcp/server.mjs",
+      '/home/user/plugings/bots-context-hub/mcp/server.mjs',
       "O'Neil-Bot",
       '/home/user/.nvm/versions/node/v24.21.0/bin/node',
       plat
     )
-    assert.ok(posixCmd.startsWith('orca bot tools add '))
-    assert.equal(posixCmd.includes('\\"'), false)
-    assert.ok(posixCmd.includes("--bot 'O'\\''Neil-Bot' --environment local"))
+    assert.equal(
+      posixCmd,
+      `orca bot tools add "'/home/user/.nvm/versions/node/v24.21.0/bin/node' '/home/user/plugings/bots-context-hub/mcp/server.mjs'" --name bots-context-hub --bot 'O'\\''Neil-Bot' --environment local`
+    )
   }
 
-  // Real bash/sh argv verification on POSIX platforms (including spaces, ASCII/Unicode quotes, $VAR, Chinese, trailing \)
+  // Real two-layer /bin/sh + strict Layer-2 tokenizer verification on POSIX platforms:
+  // covers ${team}, backticks `id`, spaces, ASCII & curly quotes, double quotes, $HOME, !bang, and trailing \
   if (process.platform !== 'win32') {
-    const complexNode = '/opt/node 24/bin/node'
-    const complexServer = "/tmp/O'Neil $HOME 中文/dir\\"
-    const complexBot = "O'Neil\u2019s Bot $1"
-    const cmd = main.formatBotToolsAddCommand(complexServer, complexBot, complexNode, 'linux')
-    const argsTail = cmd.slice('orca bot tools add '.length)
-    const out = execFileSync(
-      '/bin/sh',
-      ['-c', `"${process.execPath}" -e 'console.log(JSON.stringify(process.argv.slice(1)))' ${argsTail}`],
-      { encoding: 'utf8', timeout: 8000 }
-    ).trim()
-    const parsed = JSON.parse(out) as string[]
-    assert.deepEqual(parsed, [
-      `"/opt/node 24/bin/node" "/tmp/O'Neil $HOME 中文/dir\\\\"`,
-      '--name',
-      'bots-context-hub',
-      '--bot',
-      complexBot,
-      '--environment',
-      'local'
-    ])
+    const posixCases: Array<[string, string, string]> = [
+      ['/opt/node 24/bin/node', '/srv/${team}/bots-context-hub/mcp/server.mjs', 'Team-Bot'],
+      ['/opt/node 24/bin/node', '/srv/`id`/bots-context-hub/mcp/server.mjs', 'Backtick-Bot'],
+      ['/opt/node 24/bin/node', `/tmp/O'Neil "quoted" $HOME !bang 中文/dir\\`, "O'Neil\u2019s Bot $1"]
+    ]
+    for (const [nodeExe, serverPath, botTarget] of posixCases) {
+      const cmd = main.formatBotToolsAddCommand(serverPath, botTarget, nodeExe, 'linux')
+      const argsTail = cmd.slice('orca bot tools add '.length)
+      const layer1 = JSON.parse(
+        execFileSync(
+          '/bin/sh',
+          ['-c', `"${process.execPath}" -e 'console.log(JSON.stringify(process.argv.slice(1)))' ${argsTail}`],
+          { encoding: 'utf8', timeout: 8000 }
+        ).trim()
+      ) as string[]
+      assert.equal(layer1.length, 7)
+      assert.deepEqual(layer1.slice(1), ['--name', 'bots-context-hub', '--bot', botTarget, '--environment', 'local'])
+
+      // Layer-2 Orca-compatible tokenizer MUST NOT flag divergesFromShell and MUST recover exact [nodeExe, serverPath]
+      const layer2Tok = tokenizePosixMcpCommand(layer1[0])
+      assert.equal(layer2Tok.divergesFromShell, false, `Layer-2 diverged for ${layer1[0]}`)
+      assert.deepEqual(layer2Tok.tokens, [nodeExe, serverPath])
+
+      // Also verify real /bin/sh produces the exact same Layer-2 argv (zero shell expansion!)
+      const layer2Shell = JSON.parse(
+        execFileSync(
+          '/bin/sh',
+          ['-c', `"${process.execPath}" -e 'console.log(JSON.stringify(process.argv.slice(1)))' ${layer1[0]}`],
+          { encoding: 'utf8', timeout: 8000 }
+        ).trim()
+      ) as string[]
+      assert.deepEqual(layer2Shell, [nodeExe, serverPath])
+    }
   }
 
-  // 2. Windows PowerShell 5.1 quoting (U+2019, ASCII ', spaces, embedded quote, and trailing backslash doubling)
+  // 2. Windows PowerShell 5.1 quoting (U+2019, ASCII ', spaces, double-quoted bot names, and trailing backslashes)
   const winCmd = main.formatBotToolsAddCommand(
     'C:\\Users\\O\u2019Neil\\中文 path\\dir\\',
-    "O'Neil\u2019s-Bot",
+    'Bot "Alpha"\\',
     'C:\\Program Files\\nodejs\\node.exe',
     'win32'
   )
   assert.equal(
     winCmd,
-    `orca bot tools add '\\"C:\\Program Files\\nodejs\\node.exe\\" \\"C:\\Users\\O\u2019\u2019Neil\\中文 path\\dir\\\\\\"' --name bots-context-hub --bot 'O''Neil\u2019\u2019s-Bot' --environment local`
+    `orca bot tools add '\\"C:\\Program Files\\nodejs\\node.exe\\" \\"C:\\Users\\O\u2019\u2019Neil\\中文 path\\dir\\\\\\"' --name bots-context-hub --bot 'Bot \\"Alpha\\"\\\\' --environment local`
   )
+  // No-space Windows bot target with trailing backslash MUST NOT double trailing backslash
+  const winNoSpaceBotCmd = main.formatBotToolsAddCommand(
+    'C:\\repo\\mcp\\server.mjs',
+    'BotAlpha\\',
+    'C:\\Program Files\\nodejs\\node.exe',
+    'win32'
+  )
+  assert.ok(winNoSpaceBotCmd.endsWith("--bot 'BotAlpha\\' --environment local"))
 
   if (process.platform === 'win32') {
-    const cmd = main.formatBotToolsAddCommand(
-      'C:\\Users\\O\u2019Neil\\中文 path\\bots-context-hub\\mcp\\server.mjs',
-      'O\u2019Neil-Bot',
-      'C:\\Program Files\\nodejs\\node.exe',
-      'win32'
-    )
-    const argsTail = cmd.slice('orca bot tools add '.length)
-    const probeScript = `node -e "console.log(JSON.stringify(process.argv.slice(1)))" ${argsTail}`
-    const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', probeScript], {
-      encoding: 'utf8',
-      timeout: 8000,
-      windowsHide: true
-    }).trim()
-    const parsed = JSON.parse(out) as string[]
-    assert.deepEqual(parsed, [
-      '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\O\u2019Neil\\中文 path\\bots-context-hub\\mcp\\server.mjs"',
-      '--name',
-      'bots-context-hub',
-      '--bot',
-      'O\u2019Neil-Bot',
-      '--environment',
-      'local'
-    ])
+    for (const botTarget of ['O\u2019Neil-Bot', 'Bot "Alpha"', 'Bot "Alpha"\\', 'BotAlpha\\']) {
+      const cmd = main.formatBotToolsAddCommand(
+        'C:\\Users\\O\u2019Neil\\中文 path\\bots-context-hub\\mcp\\server.mjs',
+        botTarget,
+        'C:\\Program Files\\nodejs\\node.exe',
+        'win32'
+      )
+      const argsTail = cmd.slice('orca bot tools add '.length)
+      const probeScript = `node -e "console.log(JSON.stringify(process.argv.slice(1)))" ${argsTail}`
+      const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', probeScript], {
+        encoding: 'utf8',
+        timeout: 8000,
+        windowsHide: true
+      }).trim()
+      const parsed = JSON.parse(out) as string[]
+      assert.deepEqual(parsed, [
+        '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\O\u2019Neil\\中文 path\\bots-context-hub\\mcp\\server.mjs"',
+        '--name',
+        'bots-context-hub',
+        '--bot',
+        botTarget,
+        '--environment',
+        'local'
+      ])
+    }
   }
 })
 
-test('resolveMcpNodeRuntime: skips Electron execPath & Node 18, discovers nvm Node 24, honors env override, and falls back safely', () => {
-  // 1. Electron process.execPath + /usr/bin/node v18.19.1 -> discovers nvm v24.21.0
+test('resolveMcpNodeRuntime: rejects relative PATH/override, replaces bad override with placeholder, skips caching failures, and enforces probe budget', () => {
+  // 1. Electron process.execPath + relative PATH entries + /usr/bin/node v18 -> skips relative paths & discovers nvm v24
+  const checkedPaths: string[] = []
+  const probedPaths: string[] = []
   const nvmFound = main.resolveMcpNodeRuntime({
     platform: 'linux',
     execPath: '/opt/Orca/orca-ide',
     versions: { ...process.versions, node: '22.14.0', electron: '35.0.0' },
     homeDir: '/home/tester',
-    env: { PATH: '/usr/bin:/bin' },
+    env: { PATH: './evil-bin:relative/dir:/usr/bin:/bin' },
     readDirNames: (dir) => (dir === '/home/tester/.nvm/versions/node' ? ['v18.20.0', 'v24.21.0', 'v20.11.0'] : []),
-    isExecutable: (p) =>
-      p === '/usr/bin/node' ||
-      p === '/home/tester/.nvm/versions/node/v24.21.0/bin/node' ||
-      p === '/home/tester/.nvm/versions/node/v20.11.0/bin/node',
+    isExecutable: (p) => {
+      checkedPaths.push(p)
+      return (
+        p === '/usr/bin/node' ||
+        p === '/home/tester/.nvm/versions/node/v24.21.0/bin/node' ||
+        p === '/home/tester/.nvm/versions/node/v20.11.0/bin/node'
+      )
+    },
     probeVersion: (p) => {
+      probedPaths.push(p)
       if (p === '/usr/bin/node') return '18.19.1'
       if (p === '/home/tester/.nvm/versions/node/v24.21.0/bin/node') return '24.21.0'
       if (p === '/home/tester/.nvm/versions/node/v20.11.0/bin/node') return '20.11.0'
@@ -145,24 +232,79 @@ test('resolveMcpNodeRuntime: skips Electron execPath & Node 18, discovers nvm No
   assert.equal(nvmFound.version, '24.21.0')
   assert.equal(nvmFound.meetsRequirement, true)
   assert.equal(nvmFound.source, 'version-manager')
+  assert.equal(nvmFound.issueReason, null)
+  assert.ok(checkedPaths.every((p) => p.startsWith('/')))
+  assert.ok(probedPaths.every((p) => p.startsWith('/')))
 
-  // 2. Only Node 18 available -> never returns Electron or Node 18 as valid, returns placeholder + diagnostic version
-  const onlyNode18 = main.resolveMcpNodeRuntime({
+  // 2. Windows strict absolute path check rejects relative, drive-relative (C:foo), and root-only (\foo) PATH entries
+  const winChecked: string[] = []
+  const winOnlyNode24 = main.resolveMcpNodeRuntime({
+    platform: 'win32',
+    execPath: 'C:\\Program Files\\Orca\\Orca.exe',
+    versions: { ...process.versions, electron: '35.0.0' },
+    homeDir: 'C:\\Users\\tester',
+    env: { PATH: '.\\bin;C:rel;\\rooted-no-drive;\\\\server\\share\\nodebin' },
+    readDirNames: () => [],
+    isExecutable: (p) => {
+      winChecked.push(p)
+      return p === '\\\\server\\share\\nodebin\\node.exe'
+    },
+    probeVersion: (p) => (p === '\\\\server\\share\\nodebin\\node.exe' ? '24.5.0' : null)
+  })
+  assert.equal(winOnlyNode24.executablePath, '\\\\server\\share\\nodebin\\node.exe')
+  assert.equal(winOnlyNode24.meetsRequirement, true)
+  assert.deepEqual(winChecked, ['\\\\server\\share\\nodebin\\node.exe'])
+
+  // 3. Invalid BOTS_CONTEXT_HUB_NODE_PATH (relative, missing, Node 18) ALWAYS returns placeholder + issueReason and never runs relative path
+  let ranRelativeOverride = false
+  const relOverride = main.resolveMcpNodeRuntime({
     platform: 'linux',
     execPath: '/opt/Orca/orca-ide',
-    versions: { ...process.versions, node: '22.14.0', electron: '35.0.0' },
+    versions: { ...process.versions, electron: '35.0.0' },
     homeDir: '/home/tester',
-    env: { PATH: '/usr/bin' },
-    readDirNames: () => [],
-    isExecutable: (p) => p === '/usr/bin/node',
-    probeVersion: (p) => (p === '/usr/bin/node' ? '18.19.1' : null)
+    env: { BOTS_CONTEXT_HUB_NODE_PATH: './fake-node' },
+    isExecutable: () => {
+      ranRelativeOverride = true
+      return true
+    },
+    probeVersion: () => {
+      ranRelativeOverride = true
+      return '24.0.0'
+    }
   })
-  assert.equal(onlyNode18.executablePath, '<node24-absolute-path>')
-  assert.equal(onlyNode18.version, '18.19.1')
-  assert.equal(onlyNode18.meetsRequirement, false)
-  assert.equal(onlyNode18.source, 'fallback')
+  assert.equal(ranRelativeOverride, false)
+  assert.equal(relOverride.executablePath, '<node24-absolute-path>')
+  assert.equal(relOverride.meetsRequirement, false)
+  assert.match(relOverride.issueReason ?? '', /绝对路径/)
 
-  // 3. Explicit BOTS_CONTEXT_HUB_NODE_PATH override
+  const missingOverride = main.resolveMcpNodeRuntime({
+    platform: 'linux',
+    execPath: '/opt/Orca/orca-ide',
+    versions: { ...process.versions, electron: '35.0.0' },
+    homeDir: '/home/tester',
+    env: { BOTS_CONTEXT_HUB_NODE_PATH: '/nonexistent/node24' },
+    isExecutable: () => false,
+    probeVersion: () => null
+  })
+  assert.equal(missingOverride.executablePath, '<node24-absolute-path>')
+  assert.equal(missingOverride.meetsRequirement, false)
+  assert.match(missingOverride.issueReason ?? '', /不存在或不可执行/)
+
+  const lowOverride = main.resolveMcpNodeRuntime({
+    platform: 'linux',
+    execPath: '/opt/Orca/orca-ide',
+    versions: { ...process.versions, electron: '35.0.0' },
+    homeDir: '/home/tester',
+    env: { BOTS_CONTEXT_HUB_NODE_PATH: '/usr/bin/node' },
+    isExecutable: (p) => p === '/usr/bin/node',
+    probeVersion: () => '18.19.1'
+  })
+  assert.equal(lowOverride.executablePath, '<node24-absolute-path>')
+  assert.equal(lowOverride.version, '18.19.1')
+  assert.equal(lowOverride.meetsRequirement, false)
+  assert.match(lowOverride.issueReason ?? '', /v18\.19\.1/)
+
+  // 4. Valid explicit override + standalone Node 24 execPath
   const envPinned = main.resolveMcpNodeRuntime({
     platform: 'linux',
     execPath: '/opt/Orca/orca-ide',
@@ -175,8 +317,8 @@ test('resolveMcpNodeRuntime: skips Electron execPath & Node 18, discovers nvm No
   assert.equal(envPinned.executablePath, '/custom/node24/bin/node')
   assert.equal(envPinned.meetsRequirement, true)
   assert.equal(envPinned.source, 'env')
+  assert.equal(envPinned.issueReason, null)
 
-  // 4. Standalone Node 24 process.execPath is used directly
   const directExec = main.resolveMcpNodeRuntime({
     platform: 'linux',
     execPath: '/usr/local/bin/node',
@@ -190,6 +332,46 @@ test('resolveMcpNodeRuntime: skips Electron execPath & Node 18, discovers nvm No
   assert.equal(directExec.executablePath, '/usr/local/bin/node')
   assert.equal(directExec.meetsRequirement, true)
   assert.equal(directExec.source, 'execPath')
+
+  // 5. Total probe budget caps serial probing and passes remaining timeout
+  let fakeClock = 1000
+  const budgetTimeouts: number[] = []
+  const budgeted = main.resolveMcpNodeRuntime({
+    platform: 'linux',
+    execPath: '/opt/Orca/orca-ide',
+    versions: { ...process.versions, electron: '35.0.0' },
+    homeDir: '/home/tester',
+    env: { PATH: '/p1:/p2:/p3:/p4' },
+    totalProbeBudgetMs: 2500,
+    now: () => fakeClock,
+    readDirNames: () => [],
+    isExecutable: () => true,
+    probeVersion: (_p, timeoutMs) => {
+      budgetTimeouts.push(timeoutMs)
+      fakeClock += 1500
+      return '20.0.0'
+    }
+  })
+  assert.deepEqual(budgetTimeouts, [1500, 1000])
+  assert.equal(budgeted.executablePath, '<node24-absolute-path>')
+  assert.equal(budgeted.meetsRequirement, false)
+  assert.match(budgeted.issueReason ?? '', /总耗时预算/)
+
+  // 6. Failed default detection is NOT permanently cached: creating the Node binary at the same path succeeds on next call
+  if (process.platform !== 'win32') {
+    const root = createTempRoot()
+    const dynamicNodeLink = path.join(root, 'node')
+    process.env.BOTS_CONTEXT_HUB_NODE_PATH = dynamicNodeLink
+    main.resetMcpNodeRuntimeCache()
+    const beforeInstall = main.resolveMcpNodeRuntime()
+    assert.equal(beforeInstall.meetsRequirement, false)
+    assert.equal(beforeInstall.executablePath, '<node24-absolute-path>')
+
+    fs.symlinkSync(process.execPath, dynamicNodeLink)
+    const afterInstall = main.resolveMcpNodeRuntime()
+    assert.equal(afterInstall.meetsRequirement, true)
+    assert.equal(afterInstall.executablePath, dynamicNodeLink)
+  }
 })
 
 test('P1-01, P1-10, P1-11 & Hardening #5: live ID over stale disk name, CLI fail/empty blocks disk targets, exact Ünicode/topic matching, CommonMark SOUL', async () => {
@@ -613,14 +795,15 @@ test('Round 3: projection and clear revalidate the full approved plan and direct
   }
 })
 
-test('Compliance audit: legacy diskId with same name as live bot is NEVER matched active, and no-id dirs avoid hijacking claimed live bots', async () => {
+test('Compliance audit: legacy diskId, duplicate live diskIds + no-id dir, and legitimate no-id dir matching', async () => {
   const root = createTempRoot()
   const botsDir = path.join(root, 'bots')
   process.env.BOTS_CONTEXT_HUB_DB = path.join(root, 'hub.sqlite')
   process.env.BOTS_CONTEXT_HUB_BOTS_DIR = botsDir
   process.env.BOTS_CONTEXT_HUB_ACTIVE_BOTS = JSON.stringify([
     { id: 'live-codex-2', name: 'Shared-Codex' },
-    { id: 'live-only-noid', name: 'Unique-NoId-Bot' }
+    { id: 'live-only-noid', name: 'Unique-NoId-Bot' },
+    { id: 'dup-live-id', name: 'Dup-Bot' }
   ])
 
   const seedBot = (dirName: string, botJson: Record<string, unknown>) => {
@@ -637,6 +820,10 @@ test('Compliance audit: legacy diskId with same name as live bot is NEVER matche
   seedBot('codex-noid-shadow', { name: 'Shared-Codex' })
   // 4. Legitimate no-id dir matching an unclaimed unique live bot -> active!
   seedBot('unique-noid', { name: 'Unique-NoId-Bot' })
+  // 5. Same live ID present in TWO disk directories + a third same-name no-id dir -> ALL THREE MUST stay inactive!
+  seedBot('dup-a', { id: 'dup-live-id', name: 'Dup-Bot' })
+  seedBot('dup-b', { id: 'dup-live-id', name: 'Dup-Bot' })
+  seedBot('dup-noid', { name: 'Dup-Bot' })
 
   const worker = await mountWorker(main)
   try {
@@ -658,8 +845,13 @@ test('Compliance audit: legacy diskId with same name as live bot is NEVER matche
     assert.equal(byDir.get('unique-noid')?.botId, 'live-only-noid')
     assert.ok(byDir.get('unique-noid')?.registerCommand?.includes("--bot 'live-only-noid'"))
 
+    for (const dir of ['dup-a', 'dup-b', 'dup-noid']) {
+      assert.equal(byDir.get(dir)?.activeInOrca, false, `${dir} must NOT be marked active`)
+      assert.equal(byDir.get(dir)?.registerCommand, null, `${dir} must NOT have registerCommand`)
+    }
+
     assert.equal(audit.activeBots, 2)
-    assert.equal(audit.totalBots, 4)
+    assert.equal(audit.totalBots, 7)
 
     // Even when the active dir is absent on disk, a legacy dir with a mismatched diskId MUST NOT fall back to diskName!
     fs.rmSync(path.join(botsDir, 'codex-live'), { recursive: true, force: true })
@@ -668,6 +860,49 @@ test('Compliance audit: legacy diskId with same name as live bot is NEVER matche
     const legacyOnly = auditWithoutLiveDir.bots.find((b) => b.dirName === 'codex-legacy')
     assert.equal(legacyOnly?.activeInOrca, false)
     assert.equal(legacyOnly?.registerCommand, null)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('hub.entryDetail: real SECTION_NOT_FOUND from store triggers structured section_fallback to full document', async () => {
+  const root = createTempRoot()
+  const dbPath = path.join(root, 'hub.sqlite')
+  process.env.BOTS_CONTEXT_HUB_DB = dbPath
+
+  const store = openStore({ dbPath })
+  store.putEntry({
+    scope: 'demo',
+    key: 'doc',
+    title: 'Multi Section',
+    summary: 'Summary',
+    content: '# Section One\nFirst body.\n## Section Two\nSecond body.\n'
+  })
+  store.close()
+
+  const worker = await mountWorker(main)
+  try {
+    const sec2 = await worker.request('hub.entryDetail', { handle: 'ctx://demo/doc', section: 2 })
+    assert.equal(sec2.section_fallback, undefined)
+    assert.equal(sec2.selected_section?.index, 2)
+    assert.match(sec2.text, /Second body/)
+
+    // Overwrite document so section 2 no longer exists (real store.getEntry throws err.code = 'SECTION_NOT_FOUND')
+    const rw = openStore({ dbPath })
+    rw.putEntry({
+      scope: 'demo',
+      key: 'doc',
+      title: 'Multi Section',
+      summary: 'Summary',
+      content: '# Full Doc\nOnly one section now.\n'
+    })
+    rw.close()
+
+    const fallback = await worker.request('hub.entryDetail', { handle: 'ctx://demo/doc', section: 2 })
+    assert.equal(fallback.section_fallback, true)
+    assert.equal(fallback.selected_section, null)
+    assert.equal(fallback.offset, 0)
+    assert.match(fallback.text, /Only one section now/)
   } finally {
     await worker.deactivate()
   }

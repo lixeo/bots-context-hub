@@ -9,6 +9,7 @@ import { PassThrough, Writable } from 'node:stream'
 import { after, describe, test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
+  findCaseInsensitiveUtf16Index,
   HARD_MAX_CHARS,
   MAX_SNIPPET_CHARS,
   openStore,
@@ -259,6 +260,33 @@ describe('store.mjs', () => {
       assert.equal(diacriticHit.count, 1)
       assert.equal(diacriticHit.hits[0].matched_section?.heading, 'Target Section')
       assert.match(diacriticHit.hits[0].snippet, /İstanbul/)
+
+      // Greek final sigma folding consistency: "ΑΣ" matches "άσ" at offset 0 and works for section heading lookup
+      assert.equal(findCaseInsensitiveUtf16Index('ΑΣ', 'άσ'), 0)
+      assert.equal(findCaseInsensitiveUtf16Index('prefix ΌΔΟΣ suffix', 'οδός'), 7)
+      store.putEntry({
+        scope: 'perf',
+        key: 'greek-sigma',
+        title: 'Greek Headings',
+        summary: 'Sigma summary',
+        content: '# Intro\nStart.\n## ΑΣ\nGreek final sigma section body.\n'
+      })
+      const sigmaSec = store.getEntry({ handle: 'ctx://perf/greek-sigma', section: 'άσ' })
+      assert.equal(sigmaSec.selected_section?.heading, 'ΑΣ')
+      assert.match(sigmaSec.text, /Greek final sigma section body/)
+
+      // Fallback snippet collapses long whitespace gaps and still includes words after 3000 spaces
+      store.putEntry({
+        scope: 'perf',
+        key: 'spaced-fallback',
+        title: 'SpacedTitleAnchor',
+        summary: 'Summary',
+        content: `intro${' '.repeat(3000)}more words`
+      })
+      const spacedRes = store.searchEntries({ scope: 'perf', query: 'SpacedTitleAnchor' })
+      assert.equal(spacedRes.count, 1)
+      assert.equal(spacedRes.hits[0].matched_section, null)
+      assert.equal(spacedRes.hits[0].snippet, 'Summary intro more words')
     } finally {
       store.close()
     }
