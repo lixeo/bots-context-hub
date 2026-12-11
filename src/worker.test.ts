@@ -347,6 +347,17 @@ test('v0.2.0 Tab 4 worker handlers: read-only inventory, dry-run archive/restore
     assert.deepEqual(clearApply.preservedManualSkills, ['typescript-best-practices'])
 
     // 8. Preview & restore all from vault (expanded to concrete skillIds in previewToken) -> lossless rollback including alias junction
+    const restoreBeforeOccupation = await worker.request('skills.previewRestore', { skillIds: 'all' })
+    const aliasDestination = path.join(aliasDir, 'principle-fix-root-causes')
+    fs.writeFileSync(aliasDestination, 'unmanaged alias content')
+    await assert.rejects(() => worker.request('skills.restore', { previewToken: restoreBeforeOccupation.previewToken }), /PREVIEW_STALE/)
+    assert.equal(fs.readFileSync(aliasDestination, 'utf8'), 'unmanaged alias content')
+    assert.equal(fs.existsSync(path.join(globalSkillsDir, 'principle-fix-root-causes')), false)
+    const blocked = await worker.request('skills.previewRestore', { skillIds: 'all' })
+    assert.deepEqual(blocked.toRestore, [])
+    assert.equal(blocked.conflicts[0].reason, 'alias_target_exists')
+    fs.unlinkSync(aliasDestination)
+
     const restorePrev = await worker.request('skills.previewRestore', { skillIds: 'all' })
     assert.equal(restorePrev.toRestore.length, 1)
     const restoreApply = await worker.request('skills.restore', { previewToken: restorePrev.previewToken })
@@ -370,7 +381,7 @@ test('Round 3: projection and clear revalidate the full approved plan and direct
   const botRoot = path.join(bots, botDirectoryName)
   const botSkills = path.join(botRoot, 'skills')
   const privateId = 'fixture-private-bot-id'
-  const active = JSON.stringify([{ id: privateId, name: `C:/fixture-private-name/${privateId}` }])
+  const active = JSON.stringify([{ id: privateId, name: 'Fixture Private Friendly Name' }])
   process.env.BOTS_CONTEXT_HUB_DB = path.join(root, 'hub.sqlite')
   process.env.BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR = globalSkills
   process.env.BOTS_CONTEXT_HUB_SKILL_VAULT = vault
@@ -393,7 +404,7 @@ test('Round 3: projection and clear revalidate the full approved plan and direct
     const { botHandle, displayName } = inventory.bots[0]
     assert.match(displayName, /^Bot \d+$/)
     const payload = JSON.stringify(inventory)
-    for (const privateValue of [path.basename(root), privateId, botDirectoryName, 'fixture-private-name']) {
+    for (const privateValue of [path.basename(root), privateId, botDirectoryName, 'Fixture Private Friendly Name']) {
       assert.ok(!payload.includes(privateValue))
     }
     const preview = () => worker.request('skills.previewProjection', { botHandle, profileName: 'builder' })

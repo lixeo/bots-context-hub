@@ -204,6 +204,7 @@ export interface SkillGovernanceBotItem {
   activeInOrca: boolean
   profile: string | null
   pendingAction: 'projection' | 'clear_projection' | null
+  registeredManagedCount: number
   manifestRevision: number
   managedSkills: ManagedBotSkillInfo[]
   manualSkills: string[]
@@ -217,7 +218,7 @@ export interface SkillGovernanceInventory {
     botsLabel: string
   }
   vaultManifestRevision: number
-  pendingVaultOperations: Array<{ skillId: string; action: 'archive' | 'restore' }>
+  pendingVaultOperations: Array<{ skillId: string; action: 'archive' | 'restore'; phase: 'retry' | 'cleanup' | 'legacy' }>
   tokenEstimateNote: string
   healthyLimit: number
   warnLimit: number
@@ -250,7 +251,7 @@ export interface SkillOperationItem {
 
 export interface SkillProjectionRecovery {
   skillId: string
-  kind: 'add' | 'update' | 'remove'
+  kind: 'add' | 'update' | 'remove' | 'cleanup' | 'legacy'
 }
 
 export interface SkillArchivePreview {
@@ -260,6 +261,7 @@ export interface SkillArchivePreview {
   manifestRevision: number
   toArchive: Array<{
     skillId: string
+    cleanupOnly: boolean
     name: string
     category: SkillCategory
     sha256: string
@@ -280,6 +282,7 @@ export interface SkillArchiveApply {
   items: SkillOperationItem[]
   conflicts: SkillConflictDetail[]
   errors: SkillConflictDetail[]
+  cleanupPending: string[]
   estimatedSavedTokens: number
 }
 
@@ -290,6 +293,7 @@ export interface SkillRestorePreview {
   manifestRevision: number
   toRestore: Array<{
     skillId: string
+    cleanupOnly: boolean
     packageSha256: string
     aliasLabels: string[]
   }>
@@ -306,6 +310,7 @@ export interface SkillRestoreApply {
     packageSha256: string
     status: 'committed'
   }>
+  cleanupPending: string[]
   partial: Array<{
     skillId: string
     sha256: string
@@ -329,7 +334,7 @@ export interface SkillProjectionPreview {
   toAdd: Array<{ skillId: string; source: 'vault' | 'global'; sha256: string; packageSha256: string }>
   toUpdate: Array<{ skillId: string; source: 'vault' | 'global'; sha256: string; packageSha256: string }>
   toKeep: Array<{ skillId: string; source: 'vault' | 'global'; sha256: string; packageSha256: string }>
-  toRemove: Array<{ skillId: string; displayPath: string }>
+  toRemove: Array<{ skillId: string; displayPath: string; registryOnly: boolean }>
   missing: string[]
   manualConflicts: SkillConflictDetail[]
   recovery: SkillProjectionRecovery | null
@@ -347,6 +352,7 @@ export interface SkillProjectionApply {
   missing: string[]
   manualConflicts: SkillConflictDetail[]
   items: SkillOperationItem[]
+  cleanupPending: string[]
 }
 
 export interface SkillClearProjectionPreview {
@@ -356,7 +362,7 @@ export interface SkillClearProjectionPreview {
   botHandle: string
   displayName: string
   manifestRevision: number
-  toRemove: Array<{ skillId: string; displayPath: string }>
+  toRemove: Array<{ skillId: string; displayPath: string; registryOnly: boolean }>
   manualConflicts: SkillConflictDetail[]
   preservedManualSkills: string[]
   recovery: SkillProjectionRecovery | null
@@ -371,6 +377,7 @@ export interface SkillClearProjectionApply {
   manualConflicts: SkillConflictDetail[]
   preservedManualSkills: string[]
   items: SkillOperationItem[]
+  cleanupPending: string[]
 }
 
 declare module 'orca' {

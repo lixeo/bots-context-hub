@@ -112,6 +112,7 @@ export interface BotSkillInventoryItem {
   botId: string | null
   profile: string | null
   pendingAction: 'projection' | 'clear_projection' | null
+  registeredManagedCount: number
   manifestRevision: number
   managedSkills: ManagedBotSkillEntry[]
   manualSkills: string[]
@@ -125,7 +126,7 @@ export interface SkillInventorySnapshot {
     botsLabel: string
   }
   vaultManifestRevision: number
-  pendingVaultOperations: Array<{ skillId: string; action: 'archive' | 'restore' }>
+  pendingVaultOperations: Array<{ skillId: string; action: 'archive' | 'restore'; phase: 'retry' | 'cleanup' | 'legacy' }>
   tokenEstimateNote: string
   healthyLimit: number
   warnLimit: number
@@ -156,6 +157,7 @@ export interface ArchivePreviewResult {
   planHashes: Record<string, string>
   toArchive: Array<{
     skillId: string
+    cleanupOnly: boolean
     name: string
     category: SkillCategory
     sha256: string
@@ -176,6 +178,7 @@ export interface ArchiveApplyResult {
   items: Array<{ skillId: string; status: ItemCommitStatus; reason?: string }>
   conflicts: SkillConflictItem[]
   errors: SkillConflictItem[]
+  cleanupPending: string[]
   estimatedSavedTokens: number
 }
 
@@ -186,6 +189,7 @@ export interface RestorePreviewResult {
   planHashes: Record<string, string>
   toRestore: Array<{
     skillId: string
+    cleanupOnly: boolean
     packageSha256: string
     aliasLabels: string[]
   }>
@@ -202,6 +206,7 @@ export interface RestoreApplyResult {
     packageSha256: string
     status: 'committed'
   }>
+  cleanupPending: string[]
   partial: Array<{
     skillId: string
     sha256: string
@@ -223,7 +228,7 @@ export interface ProjectionSkillChange {
 
 export interface ProjectionRecovery {
   skillId: string
-  kind: 'add' | 'update' | 'remove'
+  kind: 'add' | 'update' | 'remove' | 'cleanup' | 'legacy'
 }
 
 export interface ProjectionPreviewResult {
@@ -240,7 +245,7 @@ export interface ProjectionPreviewResult {
   toAdd: ProjectionSkillChange[]
   toUpdate: ProjectionSkillChange[]
   toKeep: ProjectionSkillChange[]
-  toRemove: Array<{ skillId: string; displayPath: string }>
+  toRemove: Array<{ skillId: string; displayPath: string; registryOnly: boolean }>
   missing: string[]
   manualConflicts: SkillConflictItem[]
   recovery: ProjectionRecovery | null
@@ -259,6 +264,7 @@ export interface ProjectionApplyResult {
   missing: string[]
   manualConflicts: SkillConflictItem[]
   items: Array<{ skillId: string; status: ItemCommitStatus; reason?: string }>
+  cleanupPending: string[]
 }
 
 export interface ClearProjectionPreviewResult {
@@ -270,7 +276,7 @@ export interface ClearProjectionPreviewResult {
   skillsDirExists: boolean
   planHash: string
   packageHashes: Record<string, string>
-  toRemove: Array<{ skillId: string; displayPath: string }>
+  toRemove: Array<{ skillId: string; displayPath: string; registryOnly: boolean }>
   manualConflicts: SkillConflictItem[]
   preservedManualSkills: string[]
   recovery: ProjectionRecovery | null
@@ -286,6 +292,7 @@ export interface ClearProjectionApplyResult {
   manualConflicts: SkillConflictItem[]
   preservedManualSkills: string[]
   items: Array<{ skillId: string; status: ItemCommitStatus; reason?: string }>
+  cleanupPending: string[]
 }
 
 export interface SkillSearchHit {

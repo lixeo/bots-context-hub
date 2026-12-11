@@ -284,7 +284,31 @@ const SKILL_TOOL_NUMERIC_DETAILS = [
   'min_required_chars'
 ]
 
-const LEGACY_TOOL_ERROR_CODES = new Set(['BUDGET_TOO_SMALL', 'NOT_FOUND', 'READONLY_STORE', 'SECTION_NOT_FOUND', 'VERSION_CONFLICT'])
+const CONTEXT_TOOL_ERRORS = Object.freeze({
+  BUDGET_TOO_SMALL: 'Output budget is too small for the next Unicode code point.',
+  NOT_FOUND: 'Context entry was not found.',
+  READONLY_STORE: 'Context storage is read-only.',
+  SECTION_NOT_FOUND: 'Requested section was not found.',
+  VERSION_CONFLICT: 'SSOT version conflict.'
+})
+
+function buildSanitizedContextToolError(toolErr) {
+  const code = toolErr?.code
+  if (!Object.hasOwn(CONTEXT_TOOL_ERRORS, code)) {
+    return { error_code: 'TOOL_ERROR', message: 'Context storage operation failed.' }
+  }
+  const payload = { error_code: code, message: CONTEXT_TOOL_ERRORS[code] }
+  const details = toolErr.details
+  if (!isPlainObject(details)) return payload
+  if (typeof details.handle === 'string' && /^ctx:\/\/[^/\\:\x00-\x1f]+\/[^/\\:\x00-\x1f][^\\:\x00-\x1f]*$/.test(details.handle)) {
+    payload.handle = details.handle
+  }
+  if (typeof details.scope === 'string' && /^[^/\\:\x00-\x1f]+$/.test(details.scope)) payload.scope = details.scope
+  for (const key of [...SKILL_TOOL_NUMERIC_DETAILS, 'expected_version', 'current_version']) {
+    if (Number.isSafeInteger(details[key]) && details[key] >= 0) payload[key] = details[key]
+  }
+  return payload
+}
 
 function buildSanitizedSkillToolErrorPayload(toolErr) {
   const rawCode = typeof toolErr?.code === 'string' ? toolErr.code : ''
@@ -337,7 +361,7 @@ export function callTool(store, name, args, skillOptions = undefined) {
     case 'skill_get':
       return getSkillContent(safeArgs, skillOptions)
     default:
-      throw createStoreError('UNKNOWN_TOOL', `Unknown tool: ${name}`)
+      throw createStoreError('UNKNOWN_TOOL', 'Unknown tool.')
   }
 }
 
@@ -724,18 +748,13 @@ export function handleJsonRpcMessage(store, message, session = createSessionStat
               error: {
                 code: -32602,
                 message: isSkillTool ? 'Invalid skill tool arguments.'
-                  : code === 'UNKNOWN_TOOL' ? 'Unknown tool.' : toolErr.message,
-                ...(!isSkillTool && toolErr?.details ? { data: toolErr.details } : {})
+                  : code === 'UNKNOWN_TOOL' ? 'Unknown tool.' : 'Invalid context tool arguments.'
               }
             }
           }
           const errPayload = isSkillTool
             ? buildSanitizedSkillToolErrorPayload(toolErr)
-            : LEGACY_TOOL_ERROR_CODES.has(code) ? {
-                error_code: code,
-                message: toolErr.message,
-                ...(toolErr?.details && typeof toolErr.details === 'object' ? toolErr.details : {})
-              } : { error_code: 'TOOL_ERROR', message: 'Context storage operation failed.' }
+            : buildSanitizedContextToolError(toolErr)
           const errResult = {
             isError: true,
             content: [{ type: 'text', text: JSON.stringify(errPayload) }]
@@ -825,7 +844,7 @@ function parseStrictContentLengthHeaders(headerBuf) {
     const rawName = line.slice(0, colonIdx)
     const name = trimHorizontalWs(rawName).toLowerCase()
     if (!/^[!#$%&'*+\-.^_`|~0-9a-z]+$/.test(name)) {
-      return { ok: false, error: `Invalid header field name: "${rawName}"` }
+      return { ok: false, error: 'Invalid header field name' }
     }
     const value = trimHorizontalWs(line.slice(colonIdx + 1))
     if (name === 'content-length') {
@@ -834,16 +853,16 @@ function parseStrictContentLengthHeaders(headerBuf) {
       }
       sawContentLength = true
       if (!/^\d+$/.test(value)) {
-        return { ok: false, error: `Invalid Content-Length header value: "${value}"` }
+        return { ok: false, error: 'Invalid Content-Length header value' }
       }
       const num = Number(value)
       if (!Number.isSafeInteger(num) || num < 0) {
-        return { ok: false, error: `Out-of-range Content-Length: "${value}"` }
+        return { ok: false, error: 'Out-of-range Content-Length' }
       }
       if (num > MAX_FRAME_BYTES) {
         return {
           ok: false,
-          error: `Frame size ${num} bytes exceeds hard limit of ${MAX_FRAME_BYTES} bytes`
+          error: `Frame size exceeds hard limit of ${MAX_FRAME_BYTES} bytes`
         }
       }
       contentLength = num
@@ -896,6 +915,7 @@ export function startStdioServer(options = {}) {
   const maxResponseFrameBytes = options.maxResponseFrameBytes ?? MAX_RESPONSE_FRAME_BYTES
   const skillStoreOptions = options.skillStoreOptions
   const onFatalClose = typeof options.onFatalClose === 'function' ? options.onFatalClose : null
+  const onDiagnostic = typeof options.onDiagnostic === 'function' ? options.onDiagnostic : null
   const store = options.store ?? openStore({ dbPath: options.dbPath })
   const ownsStore = !options.store
   const session = createSessionState()
@@ -906,22 +926,46 @@ export function startStdioServer(options = {}) {
   let eofSeen = false
   let failClosedMode = false
   let closed = false
+  let fatalReported = false
+  let transportFailed = false
+
+  function diagnostic(message) {
+    try { onDiagnostic?.(message) } catch { /* Diagnostics must not interrupt shutdown. */ }
+  }
+
+  function notifyFatal(code) {
+    if (fatalReported) return
+    fatalReported = true
+    try { onFatalClose?.(code) } catch { diagnostic('Context Hub shutdown callback failed.') }
+  }
+
+  function transportFailure(message) {
+    if (transportFailed) return
+    transportFailed = true
+    diagnostic(message)
+    close()
+    notifyFatal(1)
+  }
+
+  const onInputError = () => transportFailure('Context Hub input stream failed.')
+  const onOutputError = () => transportFailure('Context Hub output stream failed.')
 
   function onDrain() {
-    waitingForDrain = false
-    flushWriteQueue()
-    if (waitingForDrain || closed) return
-    if (failClosedMode) {
-      close(true)
-      return
-    }
-    drainBuffer()
-    if (!waitingForDrain && !closed) {
-      if (eofSeen) {
-        finalizeEof()
-      } else if (typeof input.resume === 'function') {
-        input.resume()
+    try {
+      waitingForDrain = false
+      flushWriteQueue()
+      if (waitingForDrain || closed) return
+      if (failClosedMode) {
+        close(true)
+        return
       }
+      drainBuffer()
+      if (!waitingForDrain && !closed) {
+        if (eofSeen) finalizeEof()
+        else if (typeof input.resume === 'function') input.resume()
+      }
+    } catch {
+      onOutputError()
     }
   }
 
@@ -929,7 +973,9 @@ export function startStdioServer(options = {}) {
     if (waitingForDrain || closed) return
     while (writeQueue.length > 0) {
       const wireBuf = writeQueue.shift()
-      const ok = output.write(wireBuf)
+      let ok
+      try { ok = output.write(wireBuf) } catch { onOutputError(); return }
+      if (closed) return
       if (!ok) {
         waitingForDrain = true
         if (typeof input.pause === 'function') {
@@ -1231,31 +1277,44 @@ export function startStdioServer(options = {}) {
   }
 
   const onData = (chunk) => {
-    const chunkBuf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8')
-    if (buffer.length + chunkBuf.length > MAX_BUFFER_BYTES) {
-      failClosedWithParseError(`input buffer exceeds ${MAX_BUFFER_BYTES} bytes`, 'ndjson')
-      return
+    try {
+      const chunkBuf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8')
+      if (buffer.length + chunkBuf.length > MAX_BUFFER_BYTES) {
+        failClosedWithParseError(`input buffer exceeds ${MAX_BUFFER_BYTES} bytes`, 'ndjson')
+        return
+      }
+      buffer = buffer.length === 0 ? chunkBuf : Buffer.concat([buffer, chunkBuf])
+      drainBuffer()
+    } catch {
+      onInputError()
     }
-    buffer = buffer.length === 0 ? chunkBuf : Buffer.concat([buffer, chunkBuf])
-    drainBuffer()
   }
 
   const close = (endOutput = false) => {
     if (closed) return
     closed = true
     input.off('data', onData)
+    input.off('end', onEnd)
+    buffer = Buffer.alloc(0)
+    writeQueue.length = 0
     if (typeof output.off === 'function') {
       output.off('drain', onDrain)
     }
-    if (ownsStore) {
-      store.close()
+    let exitCode = 0
+    try {
+      if (ownsStore) store.close()
+    } catch {
+      exitCode = 1
+      diagnostic('Context Hub storage close failed.')
     }
     if (endOutput && typeof output.end === 'function') {
-      output.end(() => {
-        if (onFatalClose) onFatalClose()
-      })
-    } else if (endOutput && onFatalClose) {
-      onFatalClose()
+      try {
+        output.end((err) => err ? onOutputError() : notifyFatal(exitCode))
+      } catch {
+        onOutputError()
+      }
+    } else if (endOutput || exitCode) {
+      notifyFatal(exitCode)
     }
   }
 
@@ -1279,13 +1338,17 @@ export function startStdioServer(options = {}) {
   }
 
   const onEnd = () => {
-    eofSeen = true
-    drainBuffer()
-    if (!waitingForDrain) {
-      finalizeEof()
+    try {
+      eofSeen = true
+      drainBuffer()
+      if (!waitingForDrain && !closed) finalizeEof()
+    } catch {
+      onInputError()
     }
   }
 
+  input.on('error', onInputError)
+  output.on('error', onOutputError)
   input.on('data', onData)
   input.once('end', onEnd)
 
@@ -1307,16 +1370,18 @@ function isExecutedDirectly() {
 }
 
 if (isExecutedDirectly()) {
+  process.stderr.on('error', () => {})
   try {
     const srv = startStdioServer({
-      onFatalClose: () => {
+      onDiagnostic: (message) => process.stderr.write(`${message}\n`, () => {}),
+      onFatalClose: (code) => {
         if (typeof process.stdin.destroy === 'function') process.stdin.destroy()
-        process.exit(0)
+        process.exitCode = code
       }
     })
     const shutdown = () => {
       srv.close()
-      process.exit(0)
+      process.stdin.destroy()
     }
     process.once('SIGINT', shutdown)
     process.once('SIGTERM', shutdown)

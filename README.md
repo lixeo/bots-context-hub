@@ -14,6 +14,7 @@
 
 - **Node.js >= 24**（需支持内置 `node:sqlite` 与 `node:test`；如本机同时安装多个 Node 版本，挂载 MCP 时请显式使用 Node 24 的绝对路径）
 - **Orca >= 1.4.246**（用于加载侧边栏插件与运行 `orca plugin` 门禁命令）
+- **Skill 治理写操作**使用支持硬链接与独占目录移动的文件系统。同一次目录发布或回收须在同一卷内完成。Windows 使用系统 PowerShell，Linux 使用 `/usr/bin/python3` 调用 `renameat2`，macOS 使用 `/usr/bin/ruby` 调用 `renamex_np`。原语不可用时停止该操作并保留可核验副本。只读盘点和 MCP 按需加载仍可使用。
 
 ---
 
@@ -69,7 +70,8 @@ bots-context-hub/
 - **Tab 2 · Token 体检**：按本机本地日历（与 Orca `usage-calendar-range.ts` 对齐）只读聚合近 7 天 Claude / Codex 用量与缓存指标，拒绝不存在日期（如 `2026-02-30`），Claude 1h 缓存写按子集不重复累加，并检测全局技能数且支持一键跳转至 **Tab 4 · Skill 治理**。
 - **Tab 3 · 规范与接入**：仅扫描含合法对象 `bot.json` 的真实 Bot 目录，结合只读 `orca bot list --json` 区分当前活跃可挂载 Bot 与磁盘遗留目录，校验 `SOUL.md` 非注释/非围栏 Markdown 纪律标题与可读常规 `SKILL.md`，展示接入命令（仅展示，不自动执行）。
 - **Tab 4 · Skill 治理（v0.2.0 新增）**：
-  - **三层治理模型**：Tier 0 全局核心（≤12 健康 / 13–30 提醒 / >30 超标）、Tier 1 Bot 角色受管实目录副本投影（`<botDir>/skills/<skill-id>/` + `.orca-skill-managed.json`，兼容 Windows Antigravity `agy`）、Tier 2 `~/.orca/skill-vault` 归档与一键无损回滚（含 `vault-manifest.json` 别名链接重建）。
+  - **三层治理模型**：Tier 0 全局核心（≤12 健康 / 13–30 提醒 / >30 超标）、Tier 1 Bot 角色受管实目录副本投影（`<botDir>/skills/<skill-id>/` + `.orca-skill-managed.json`，兼容 Windows Antigravity `agy`）、Tier 2 `~/.orca/skill-vault` 归档和预览后还原。还原核验文件相对路径、字节与完整目录树，包括空目录，并重建已登记且可核验的别名。权限、ACL、所有者和时间戳不在指纹范围内。
+  - **恢复与旧记录**：面板提供续做预览和已提交操作的私有副本清扫。旧记录具备可核验的提交和归属证据时可续做清扫。缺少目录树指纹或操作归属证据的旧记录保留现有数据并显示待人工核对。磁盘操作失败和进程中断可重试，断电耐久未承诺。
   - **角色 Profile 模板**：内置 `group-common`、`lead`、`researcher`、`builder`、`reviewer`、`verifier`（支持 `<vault>/profiles.json` 覆盖），遇到未托管同名手工技能自动拒绝覆盖并报告冲突。
   - **隔离环境变量**：支持 `BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR`、`BOTS_CONTEXT_HUB_ALIAS_DIRS`、`BOTS_CONTEXT_HUB_SKILL_VAULT`、`BOTS_CONTEXT_HUB_BOTS_DIR` 覆盖全部路径。
 

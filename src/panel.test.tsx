@@ -428,6 +428,7 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
         activeInOrca: true,
         profile: null,
         pendingAction: null,
+        registeredManagedCount: 0,
         manifestRevision: 0,
         managedSkills: [],
         manualSkills: ['typescript-best-practices']
@@ -493,6 +494,7 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
         manifestRevision: 0,
         toArchive: input.skillIds.map((skillId) => ({
           skillId,
+          cleanupOnly: false,
           name: skillId,
           category: 'pstack-principle' as const,
           sha256: 'abc',
@@ -526,6 +528,7 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
           items: [{ skillId: 'principle-fix-root-causes', status: 'committed' as const }],
           conflicts: [],
           errors: [],
+          cleanupPending: [],
           estimatedSavedTokens: 25
         }
       },
@@ -567,6 +570,7 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
           removed: [],
           missing: [],
           items: [{ skillId: 'tdd', status: 'committed' as const }],
+          cleanupPending: [],
           manualConflicts: [
             {
               skillId: 'typescript-best-practices',

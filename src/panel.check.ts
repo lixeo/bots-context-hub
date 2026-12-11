@@ -348,6 +348,7 @@ const sampleSkillInventory: SkillGovernanceInventory = {
       activeInOrca: true,
       profile: 'reviewer',
       pendingAction: null,
+      registeredManagedCount: 1,
       manifestRevision: 1,
       managedSkills: [
         {

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
-import { spawn, spawnSync } from 'node:child_process'
+import childProcess, { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { syncBuiltinESMExports } from 'node:module'
 import { PassThrough, Writable } from 'node:stream'
 import { after, describe, test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -23,10 +25,12 @@ import {
   applyBotProjection,
   archiveSkills,
   clearBotProjection,
+  computePackageManifestAndHash,
   previewArchiveSkills,
   previewBotProjection,
   previewClearBotProjection,
   previewRestoreSkills,
+  readVaultManifest,
   restoreSkills,
   scanSkillInventory
 } from './skills-store.mjs'
@@ -686,88 +690,174 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
     return dir
   }
 
-  test('Round 3: restore never replaces an empty racing directory and resumes a crashed publication using its owned copy', (t) => {
+  function abortSkillOperation(fx, operation, kind, target) {
+    async function childMain() {
+      const { default: fs } = await import('node:fs')
+      const { default: path } = await import('node:path')
+      const { default: childProcess } = await import('node:child_process')
+      const { syncBuiltinESMExports } = await import('node:module')
+      const [moduleUrl, opts, kind, target, action, selection] = JSON.parse(process.argv[1])
+      const skills = await import(moduleUrl)
+      const mkdir = fs.mkdirSync
+      const write = fs.writeFileSync
+      const rename = fs.renameSync
+      const move = childProcess.spawnSync
+      fs.mkdirSync = (dir, ...args) => {
+        const result = mkdir(dir, ...args)
+        if (kind === 'workspace' && path.basename(dir).startsWith('.orca-skill-txn-')) process.exit(41)
+        return result
+      }
+      fs.writeFileSync = (file, ...args) => {
+        const result = write(file, ...args)
+        if (kind === 'copy' && typeof file === 'string' && path.basename(file) === 'SKILL.md') process.exit(41)
+        return result
+      }
+      fs.renameSync = (from, to) => {
+        if (kind === 'intent-temp' && to === target) process.exit(41)
+        const result = rename(from, to)
+        if (kind === 'intent' && to === target &&
+            JSON.parse(fs.readFileSync(to, 'utf8')).archived[selection[0][0]]?.operation) process.exit(41)
+        return result
+      }
+      childProcess.spawnSync = (...args) => {
+        const result = move(...args)
+        if (kind === 'publish' && result.status === 0 && args[2]?.env?.BCH_MOVE_DESTINATION === target) process.exit(41)
+        return result
+      }
+      syncBuiltinESMExports()
+      skills[action](...selection, opts)
+    }
+    const moduleUrl = new URL('./skills-store.mjs', import.meta.url).href
+    const crash = spawnSync(process.execPath, ['--input-type=module', '--eval', '(' + childMain.toString() + ')()',
+      JSON.stringify([moduleUrl, fx.opts, kind, target, ...operation])], { timeout: 15000, windowsHide: true })
+    assert.equal(crash.status, 41)
+  }
+
+  function interceptNativeMove(t, target, beforeMove) {
+    const original = childProcess.spawnSync
+    const mock = t.mock.method(childProcess, 'spawnSync', (...args) => {
+      if (args[2]?.env?.BCH_MOVE_DESTINATION === target) {
+        const result = beforeMove()
+        if (result) return result
+      }
+      return original(...args)
+    })
+    syncBuiltinESMExports()
+    return () => {
+      mock.mock.restore()
+      syncBuiltinESMExports()
+    }
+  }
+
+  test('Round 4: Vault resumes durable intent, workspace creation, partial copying and atomic publication', (t) => {
     const fx = createIsolatedSkillEnv()
     const id = 'restore-proof'
     const target = seedSkill(fx.globalSkillsDir, id, '# Original', { references: { 'note.md': 'reference bytes' } })
     const source = path.join(fx.vaultDir, 'skills', id)
+    const manifestFile = path.join(fx.vaultDir, 'vault-manifest.json')
     assert.equal(archiveSkills([id], fx.opts).items[0].status, 'committed')
-    const mkdir = fs.mkdirSync
-    const race = t.mock.method(fs, 'mkdirSync', (file, ...args) => {
-      if (file === target && !fs.existsSync(file)) mkdir(file)
-      return mkdir(file, ...args)
-    })
-    try {
-      const res = restoreSkills([id], fx.opts)
-      assert.deepEqual(res.restored, [])
-      assert.equal(res.items[0].status, 'recoverable_error')
-      assert.equal(res.errors[0].reason, 'DESTINATION_EXISTS')
-      assert.deepEqual(fs.readdirSync(target), [])
-      assert.equal(fs.readFileSync(path.join(source, 'SKILL.md'), 'utf8'), '# Original')
-    } finally {
-      race.mock.restore()
-    }
+    const restore = ['restoreSkills', [[id]]]
 
-    // Even an independently recreated package with identical bytes is unowned.
+    abortSkillOperation(fx, restore, 'intent-temp', manifestFile)
+    const tempRecord = fs.readdirSync(fx.vaultDir).find((name) => name.startsWith('vault-manifest.json.tmp.'))
+    assert.ok(tempRecord)
+    const unrelatedRecord = path.join(fx.vaultDir, 'vault-manifest.json.tmp.manual')
+    fs.writeFileSync(unrelatedRecord, 'unverified file')
+    assert.equal(readVaultManifest(fx.opts).archived[id].operation, undefined)
+    abortSkillOperation(fx, restore, 'intent', manifestFile)
+    assert.equal(fs.existsSync(path.join(fx.vaultDir, tempRecord)), false)
+    assert.equal(fs.readFileSync(unrelatedRecord, 'utf8'), 'unverified file')
+    assert.equal(readVaultManifest(fx.opts).archived[id].operation.workspace.id, null)
+    assert.deepEqual(fs.readdirSync(fx.globalSkillsDir), [])
+
+    abortSkillOperation(fx, restore, 'workspace')
+    const reserved = readVaultManifest(fx.opts).archived[id].operation.backupWorkspace
+    assert.equal(reserved.id, null)
+    const unproved = path.join(fx.vaultDir, 'skills', reserved.name)
+    fs.writeFileSync(path.join(unproved, 'manual.txt'), 'retained scratch')
+
+    abortSkillOperation(fx, restore, 'copy')
+    assert.equal(fs.existsSync(target), false)
+    assert.equal(readVaultManifest(fx.opts).archived[id].operation.targetId, null)
+
+    const stopRace = interceptNativeMove(t, target, () => fs.mkdirSync(target))
+    try {
+      const result = restoreSkills([id], fx.opts)
+      assert.equal(result.items[0].status, 'recoverable_error')
+      assert.equal(result.errors[0].reason, 'DESTINATION_EXISTS')
+      assert.deepEqual(fs.readdirSync(target), [])
+    } finally {
+      stopRace()
+    }
     seedSkill(fx.globalSkillsDir, id, '# Original', { references: { 'note.md': 'reference bytes' } })
     assert.equal(previewRestoreSkills([id], fx.opts).conflicts[0].reason, 'already_exists_in_global')
     fs.rmSync(target, { recursive: true })
 
-    const manifestFile = path.join(fx.vaultDir, 'vault-manifest.json')
-    const rename = fs.renameSync
-    const stopReservationWrite = t.mock.method(fs, 'renameSync', (from, to) => {
-      if (to === manifestFile && JSON.parse(fs.readFileSync(from, 'utf8')).archived[id]?.operation?.targetId) {
-        throw Object.assign(new Error('synthetic reservation write failure'), { code: 'EPERM' })
-      }
-      return rename(from, to)
+    abortSkillOperation(fx, restore, 'publish', target)
+    assert.equal(fs.readFileSync(path.join(target, 'SKILL.md'), 'utf8'), '# Original')
+    assert.equal(fs.readFileSync(path.join(target, 'references', 'note.md'), 'utf8'), 'reference bytes')
+    assert.equal(fs.existsSync(source), true)
+    const result = restoreSkills([id], fx.opts)
+    assert.equal(result.items[0].status, 'committed')
+    assert.equal(result.items[0].reason, 'UNVERIFIED_SCRATCH_RETAINED')
+    assert.deepEqual(result.cleanupPending, [])
+    assert.equal(fs.existsSync(source), false)
+    assert.equal(fs.readFileSync(path.join(unproved, 'manual.txt'), 'utf8'), 'retained scratch')
+    assert.deepEqual(fs.readdirSync(fx.globalSkillsDir), [id])
+  })
+
+  test('Round 4: Vault cleanup ignores committed package and alias edits and removes only owned private backups', (t) => {
+    const fx = createIsolatedSkillEnv()
+    const id = 'restore-clean'
+    const target = seedSkill(fx.globalSkillsDir, id, '# Original')
+    const alias = path.join(fx.aliasClaudeDir, id)
+    fs.symlinkSync(target, alias, process.platform === 'win32' ? 'junction' : 'dir')
+    assert.equal(archiveSkills([id], fx.opts).items[0].status, 'committed')
+    const remove = fs.rmSync
+    const stopCleanup = t.mock.method(fs, 'rmSync', (file, options) => {
+      if (path.basename(file) === 'old') throw Object.assign(new Error('synthetic cleanup failure'), { code: 'EPERM' })
+      return remove(file, options)
     })
     try {
-      assert.equal(restoreSkills([id], fx.opts).items[0].status, 'recoverable_error')
-      assert.equal(fs.existsSync(path.join(target, 'SKILL.md')), false)
-      assert.equal(previewRestoreSkills([id], fx.opts).toRestore.length, 1)
+      const result = restoreSkills([id], fx.opts)
+      assert.equal(result.restored[0].status, 'committed')
+      assert.deepEqual(result.partial, [])
+      assert.deepEqual(result.cleanupPending, [id])
     } finally {
-      stopReservationWrite.mock.restore()
+      stopCleanup.mock.restore()
     }
+    const { backupWorkspace } = readVaultManifest(fx.opts).archived[id].operation
+    const backup = path.join(fx.vaultDir, 'skills', backupWorkspace.name, 'old')
+    fs.writeFileSync(path.join(target, 'SKILL.md'), '# Manually edited after commit')
+    assert.equal(fs.readFileSync(path.join(backup, 'SKILL.md'), 'utf8'), '# Original')
+    fs.unlinkSync(alias)
+    fs.writeFileSync(alias, 'manual alias content')
+    const preview = previewRestoreSkills('all', fx.opts)
+    assert.equal(preview.toRestore[0].cleanupOnly, true)
+    assert.deepEqual(preview.aliasLinksToRestore, [])
+    assert.deepEqual(preview.conflicts, [])
 
-    const moduleUrl = new URL('./skills-store.mjs', import.meta.url).href
-    const crash = spawnSync(process.execPath, ['--input-type=module', '--eval', `
-      import fs from 'node:fs'
-      import path from 'node:path'
-      import { restoreSkills } from ${JSON.stringify(moduleUrl)}
-      const link = fs.linkSync
-      fs.linkSync = (from, to) => {
-        link(from, to)
-        if (path.basename(to) === 'note.md') process.exit(41)
-      }
-      restoreSkills(['restore-proof'], JSON.parse(process.argv[1]))
-    `, JSON.stringify(fx.opts)], { timeout: 10000, windowsHide: true })
-    assert.equal(crash.status, 41)
-    assert.equal(fs.existsSync(path.join(target, 'SKILL.md')), false)
-    assert.equal(fs.readFileSync(path.join(target, 'references', 'note.md'), 'utf8'), 'reference bytes')
-
+    const rename = fs.renameSync
+    const manifestFile = path.join(fx.vaultDir, 'vault-manifest.json')
     const stopFinalize = t.mock.method(fs, 'renameSync', (from, to) => {
       if (to === manifestFile && !JSON.parse(fs.readFileSync(from, 'utf8')).archived[id]) {
-        throw Object.assign(new Error('synthetic manifest write failure'), { code: 'EPERM' })
+        throw Object.assign(new Error('synthetic final record failure'), { code: 'EPERM' })
       }
       return rename(from, to)
     })
     try {
-      const res = restoreSkills([id], fx.opts)
-      assert.equal(res.items[0].status, 'recoverable_error')
-      assert.deepEqual(res.restored, [])
-      assert.equal(res.partial.length, 1)
+      assert.deepEqual(restoreSkills([id], fx.opts).cleanupPending, [id])
+      assert.equal(fs.existsSync(backup), false)
     } finally {
       stopFinalize.mock.restore()
     }
-    assert.equal(fs.existsSync(source), false)
-    assert.equal(previewRestoreSkills('all', fx.opts).toRestore.length, 1)
-    assert.equal(restoreSkills('all', fx.opts).restored[0].status, 'committed')
-    assert.equal(fs.readFileSync(path.join(target, 'SKILL.md'), 'utf8'), '# Original')
-    assert.deepEqual(fs.readdirSync(fx.globalSkillsDir), [id])
-    assert.deepEqual(fs.readdirSync(path.dirname(source)), [])
+    assert.deepEqual(restoreSkills([id], fx.opts).cleanupPending, [])
+    assert.deepEqual(restoreSkills('all', fx.opts).restored, [])
+    assert.equal(fs.readFileSync(path.join(target, 'SKILL.md'), 'utf8'), '# Manually edited after commit')
+    assert.equal(fs.readFileSync(alias, 'utf8'), 'manual alias content')
   })
 
-  test('Round 3: Bot update and clear recover interrupted writes and preserve old and manual bytes', (t) => {
+  test('Round 4: Bot resumes initial reservation, update and committed cleanup while preserving manual contents', (t) => {
     const fx = createIsolatedSkillEnv()
     const bot = path.join(fx.botsDir, 'fixture-bot')
     const skills = path.join(bot, 'skills')
@@ -776,16 +866,14 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
     fs.mkdirSync(bot)
     const metadata = JSON.stringify({ id: 'synthetic-private-id', name: 'Fixture Bot' })
     fs.writeFileSync(path.join(bot, 'bot.json'), metadata)
+    abortSkillOperation(fx, ['applyBotProjection', ['fixture-bot', ['managed'], null]], 'publish', skills)
+    assert.deepEqual(fs.readdirSync(skills), [])
     assert.deepEqual(applyBotProjection('fixture-bot', ['managed'], null, fx.opts).added, ['managed'])
+
     const manual = seedSkill(skills, 'manual', '# Hand written')
     const entryPoint = path.join(skills, 'managed', 'SKILL.md')
     fs.writeFileSync(path.join(source, 'SKILL.md'), '# New')
-
-    const link = fs.linkSync
-    const failedPublication = t.mock.method(fs, 'linkSync', (from, to) => {
-      if (to === entryPoint) throw Object.assign(new Error('synthetic file publication failure'), { code: 'EACCES' })
-      return link(from, to)
-    })
+    const stopPublication = interceptNativeMove(t, path.dirname(entryPoint), () => ({ status: 13 }))
     try {
       const result = applyBotProjection('fixture-bot', ['managed', 'extra'], null, fx.opts)
       assert.deepEqual(result.updated, [])
@@ -794,41 +882,176 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
       assert.equal(fs.readFileSync(path.join(bot, workspace, 'old', 'SKILL.md'), 'utf8'), '# Old')
       assert.equal(fs.existsSync(path.join(skills, 'extra')), false)
     } finally {
-      failedPublication.mock.restore()
+      stopPublication()
     }
 
     const preview = previewBotProjection('fixture-bot', ['managed', 'extra'], null, fx.opts)
     assert.deepEqual(preview.recovery, { skillId: 'managed', kind: 'update' })
     assert.throws(() => previewClearBotProjection('fixture-bot', fx.opts), { code: 'RECOVERY_PENDING' })
-    assert.deepEqual(applyBotProjection('fixture-bot', ['managed', 'extra'], null, {
-      ...fx.opts, expectedPlanHash: preview.planHash
-    }).updated, ['managed'])
-    assert.equal(fs.readFileSync(entryPoint, 'utf8'), '# New')
-
-    const manifestFile = path.join(skills, '.orca-skill-managed.json')
+    const journal = path.join(bot, '.orca-skill-transaction.json')
     const rename = fs.renameSync
-    const failedManifest = t.mock.method(fs, 'renameSync', (from, to) => {
-      if (to === manifestFile) throw Object.assign(new Error('synthetic manifest failure'), { code: 'EPERM' })
+    const stopCleanupRecord = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (to === journal && JSON.parse(fs.readFileSync(from, 'utf8')).phase === 'cleanup') {
+        throw Object.assign(new Error('synthetic cleanup record failure'), { code: 'EPERM' })
+      }
       return rename(from, to)
     })
     try {
-      const result = clearBotProjection('fixture-bot', fx.opts)
-      assert.deepEqual(result.removed, [])
-      assert.equal(result.items[0].status, 'recoverable_error')
-      assert.equal(fs.existsSync(entryPoint), false)
+      const result = applyBotProjection('fixture-bot', ['managed', 'extra'], null, {
+        ...fx.opts, expectedPlanHash: preview.planHash
+      })
+      assert.deepEqual(result.updated, ['managed'])
+      assert.deepEqual(result.cleanupPending, ['managed'])
+      assert.equal(result.items[0].status, 'committed')
     } finally {
-      failedManifest.mock.restore()
+      stopCleanupRecord.mock.restore()
     }
+    const pending = JSON.parse(fs.readFileSync(journal, 'utf8'))
+    const backup = path.join(bot, pending.workspace.name, 'old', 'SKILL.md')
+    fs.writeFileSync(entryPoint, '# Bot manual edit')
+    assert.equal(fs.readFileSync(backup, 'utf8'), '# Old')
+    assert.equal(fs.readFileSync(path.join(source, 'SKILL.md'), 'utf8'), '# New')
+    const resume = previewBotProjection('fixture-bot', ['managed'], null, fx.opts)
+    assert.deepEqual(resume.recovery, { skillId: 'managed', kind: 'cleanup' })
+    assert.deepEqual(resume.toUpdate, [])
+    assert.deepEqual(applyBotProjection('fixture-bot', ['managed'], null, {
+      ...fx.opts, expectedPlanHash: resume.planHash
+    }).cleanupPending, [])
+    assert.equal(fs.readFileSync(entryPoint, 'utf8'), '# Bot manual edit')
+    assert.equal(fs.existsSync(journal), false)
+    assert.equal(previewClearBotProjection('fixture-bot', fx.opts).manualConflicts[0].reason, 'MANUAL_MODIFICATION_CONFLICT')
 
-    seedSkill(skills, 'managed', '# Manual replacement')
+    assert.deepEqual(applyBotProjection('fixture-bot', ['managed', 'extra'], null, fx.opts).added, ['extra'])
+    const manifestFile = path.join(skills, '.orca-skill-managed.json')
+    const stopClear = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (to === manifestFile) throw Object.assign(new Error('synthetic clear commit failure'), { code: 'EPERM' })
+      return rename(from, to)
+    })
+    try {
+      const clear = clearBotProjection('fixture-bot', fx.opts)
+      assert.deepEqual(clear.removed, [])
+      assert.equal(clear.items[0].status, 'recoverable_error')
+      assert.equal(fs.existsSync(path.join(skills, 'extra')), false)
+    } finally {
+      stopClear.mock.restore()
+    }
+    const replacement = seedSkill(skills, 'extra', '# Manual replacement')
+    const resumeClear = previewClearBotProjection('fixture-bot', fx.opts)
+    assert.deepEqual(resumeClear.recovery, { skillId: 'extra', kind: 'remove' })
+    assert.deepEqual(clearBotProjection('fixture-bot', fx.opts).removed, ['extra'])
+    assert.equal(fs.readFileSync(path.join(replacement, 'SKILL.md'), 'utf8'), '# Manual replacement')
+
+    fs.rmSync(path.dirname(entryPoint), { recursive: true })
     const clear = previewClearBotProjection('fixture-bot', fx.opts)
-    assert.deepEqual(clear.recovery, { skillId: 'managed', kind: 'remove' })
-    const cleared = clearBotProjection('fixture-bot', { ...fx.opts, expectedPlanHash: clear.planHash })
-    assert.deepEqual(cleared.removed, ['managed'])
-    assert.equal(fs.readFileSync(entryPoint, 'utf8'), '# Manual replacement')
+    assert.equal(clear.toRemove[0].registryOnly, true)
+    assert.deepEqual(clearBotProjection('fixture-bot', { ...fx.opts, expectedPlanHash: clear.planHash }).removed, ['managed'])
     assert.equal(fs.readFileSync(path.join(manual, 'SKILL.md'), 'utf8'), '# Hand written')
     assert.equal(fs.readFileSync(path.join(bot, 'bot.json'), 'utf8'), metadata)
     assert.deepEqual(fs.readdirSync(bot), ['bot.json', 'skills'])
+  })
+
+  test('Round 4: committed Vault fingerprints cover empty directories and legacy records stay visible and untouched', () => {
+    const fx = createIsolatedSkillEnv()
+    const primary = seedSkill(fx.globalSkillsDir, 'tree-fixture', '# Tree bytes')
+    fs.mkdirSync(path.join(primary, 'empty'))
+    assert.equal(archiveSkills(['tree-fixture'], fx.opts).items[0].status, 'committed')
+    const manifestFile = path.join(fx.vaultDir, 'vault-manifest.json')
+    const committed = readVaultManifest(fx.opts).archived['tree-fixture']
+    assert.equal(committed.fingerprintVersion, 1)
+    assert.match(committed.treeFingerprint, /^[a-f0-9]{64}$/)
+    assert.equal(committed.operation, undefined)
+
+    const vaultSkills = path.join(fx.vaultDir, 'skills')
+    const stored = path.join(vaultSkills, 'tree-fixture')
+    fs.rmdirSync(path.join(stored, 'empty'))
+    assert.equal(computePackageManifestAndHash(stored).packageSha256, committed.packageSha256)
+    const edited = previewRestoreSkills(['tree-fixture'], fx.opts)
+    assert.deepEqual(edited.toRestore, [])
+    assert.equal(edited.conflicts[0].reason, 'RECOVERY_CONFLICT')
+    assert.deepEqual(restoreSkills(['tree-fixture'], fx.opts).restored, [])
+    assert.equal(fs.existsSync(primary), false)
+    const bot = path.join(fx.botsDir, 'tree-bot')
+    fs.mkdirSync(bot)
+    fs.writeFileSync(path.join(bot, 'bot.json'), '{}')
+    assert.equal(previewBotProjection('tree-bot', ['tree-fixture'], null, fx.opts).manualConflicts[0].reason, 'RECOVERY_CONFLICT')
+    assert.equal(fs.existsSync(path.join(bot, 'skills')), false)
+    fs.mkdirSync(path.join(stored, 'empty'))
+    assert.equal(restoreSkills(['tree-fixture'], fx.opts).restored[0].status, 'committed')
+    assert.deepEqual(fs.readdirSync(path.join(primary, 'empty')), [])
+
+    const legacy = [
+      ['legacy-v1', undefined, 'committed'],
+      ['legacy-pending-archive', true, 'pending_cleanup'],
+      ['legacy-pending-restore', true, 'pending_alias_restore']
+    ]
+    const archived = {}
+    for (const [id, hasFileDigest, state] of legacy) {
+      const pkg = seedSkill(vaultSkills, id, '# Historical package')
+      const hashes = computePackageManifestAndHash(pkg)
+      archived[id] = { skillId: id, state, sha256: hashes.skillMdSha256,
+        packageSha256: hasFileDigest ? hashes.packageSha256 : undefined }
+    }
+    seedSkill(fx.globalSkillsDir, 'legacy-pending-restore', '# Manually kept historical copy')
+    fs.writeFileSync(manifestFile, JSON.stringify({ version: 2, revision: 1, archived }))
+    const originalManifest = fs.readFileSync(manifestFile)
+    const inventory = scanSkillInventory(fx.opts)
+    assert.deepEqual(inventory.pendingVaultOperations, [
+      { skillId: 'legacy-pending-archive', action: 'archive', phase: 'legacy' },
+      { skillId: 'legacy-pending-restore', action: 'restore', phase: 'legacy' }
+    ])
+    assert.equal(inventory.vaultSkills.find(({ skillId }) => skillId === 'legacy-v1').manifestState, 'legacy')
+    assert.ok(previewRestoreSkills('all', fx.opts).conflicts.every(({ reason }) => reason === 'LEGACY_MANIFEST'))
+    assert.deepEqual(restoreSkills('all', fx.opts).restored, [])
+    assert.deepEqual(fs.readFileSync(manifestFile), originalManifest)
+    assert.equal(fs.readFileSync(path.join(fx.globalSkillsDir, 'legacy-pending-restore', 'SKILL.md'), 'utf8'),
+      '# Manually kept historical copy')
+  })
+
+  test('Round 4: an older finalizing archive with recorded ownership can finish cleanup and retain its recorded tree digest', (t) => {
+    const fx = createIsolatedSkillEnv()
+    const id = 'previous-finalizing'
+    const original = seedSkill(fx.globalSkillsDir, id, '# Archived before upgrade')
+    fs.mkdirSync(path.join(original, 'empty'))
+    const remove = fs.rmdirSync
+    const stopCleanup = t.mock.method(fs, 'rmdirSync', (file, options) => {
+      if (path.basename(file).startsWith('.orca-skill-txn-')) throw Object.assign(new Error('synthetic old cleanup failure'), { code: 'EPERM' })
+      return remove(file, options)
+    })
+    try {
+      assert.deepEqual(archiveSkills([id], fx.opts).cleanupPending, [id])
+    } finally {
+      stopCleanup.mock.restore()
+    }
+    const vaultSkills = path.join(fx.vaultDir, 'skills')
+    const manifest = readVaultManifest(fx.opts)
+    const entry = manifest.archived[id]
+    const { operation } = entry
+    const pkg = computePackageManifestAndHash(path.join(vaultSkills, id))
+    const digest = createHash('sha256').update(JSON.stringify([pkg.packageSha256, pkg.directories])).digest('hex')
+    entry.state = 'pending_cleanup'
+    delete entry.fingerprintVersion
+    delete entry.treeFingerprint
+    delete operation.version
+    delete operation.staging
+    operation.phase = 'finalizing'
+    operation.fingerprint = digest
+    const unknown = path.join(vaultSkills, operation.workspace.name, 'new')
+    fs.mkdirSync(unknown)
+    fs.writeFileSync(path.join(unknown, 'manual.txt'), 'unverified legacy scratch')
+    const manifestFile = path.join(fx.vaultDir, 'vault-manifest.json')
+    fs.writeFileSync(manifestFile, JSON.stringify(manifest))
+
+    const plan = previewArchiveSkills([id], fx.opts)
+    assert.equal(plan.toArchive[0].cleanupOnly, true)
+    assert.equal(archiveSkills([id], fx.opts).items[0].reason, 'UNVERIFIED_SCRATCH_RETAINED')
+    const upgraded = readVaultManifest(fx.opts).archived[id]
+    assert.equal(upgraded.state, 'committed')
+    assert.equal(upgraded.fingerprintVersion, 0)
+    assert.equal(upgraded.treeFingerprint, digest)
+    assert.equal(upgraded.operation, undefined)
+    assert.equal(fs.readFileSync(path.join(unknown, 'manual.txt'), 'utf8'), 'unverified legacy scratch')
+    assert.equal(restoreSkills([id], fx.opts).restored[0].status, 'committed')
+    assert.deepEqual(fs.readdirSync(path.join(original, 'empty')), [])
   })
 
   test('Round 3: real Stdio preserves all eight tools, error privacy, and cursor progress across both protocols and framings', async () => {
@@ -894,7 +1117,20 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
           assert.equal((await tool('ctx_search', { query: 'fixture', scope })).text.hits[0].handle, handle)
           assert.equal((await tool('ctx_ssot_patch', { scope, expected_version: 0, goal: 'Wire fixture' })).text.version, 1)
           assert.equal((await tool('ctx_ssot_get', { scope })).text.goal, 'Wire fixture')
-          assert.equal((await tool('ctx_ssot_patch', { scope, expected_version: 0, goal: 'Must not replace' })).text.error_code, 'VERSION_CONFLICT')
+          const conflict = (await tool('ctx_ssot_patch', { scope, expected_version: 0, goal: 'Must not replace' })).text
+          assert.equal(conflict.error_code, 'VERSION_CONFLICT')
+          assert.deepEqual([conflict.scope, conflict.expected_version, conflict.current_version], [scope, 0, 1])
+          assert.equal((await tool('ctx_get', { handle: 'ctx://wire-sample/missing' })).text.handle, 'ctx://wire-sample/missing')
+          const contextError = await tool('ctx_get', { handle, section: privateMarker })
+          assert.equal(contextError.text.error_code, 'SECTION_NOT_FOUND')
+          assert.equal(contextError.text.handle, handle)
+          const invalidHandle = await tool('ctx_get', { handle: 'C:/secret/' + privateMarker })
+          const invalidKey = await tool('ctx_index', { [privateMarker]: 'caller bytes' })
+          for (const reply of [contextError, invalidHandle, invalidKey]) {
+            assert.ok(!JSON.stringify(reply).includes(privateMarker))
+          }
+          assert.equal(invalidHandle.error.code, -32602)
+          assert.equal(invalidKey.error.code, -32602)
           assert.equal((await tool('skill_search', { query: 'wire-skill', limit: 10 })).text.hits[0].skill_id, 'wire-skill')
           assert.equal((await tool('skill_search', { query: 'wire-skill', limit: 11 })).error.code, -32602)
 
@@ -938,6 +1174,56 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
           assert.ok(!stderr.includes(privateMarker))
         }
       }
+    }
+  })
+
+  test('Round 4: real Stdio redacts malformed frames and input, output and storage shutdown faults', () => {
+    const fx = createIsolatedSkillEnv()
+    const privateMarker = 'synthetic-private-path-and-request'
+    const env = { ...process.env, ...fx.env, BOTS_CONTEXT_HUB_DB: fx.dbPath, BCH_DIAGNOSTIC_MARKER: privateMarker }
+    const ping = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) + '\n'
+    for (const frame of [
+      'Bad Name ' + privateMarker + ': ignored\r\nContent-Length: 0\r\n\r\n',
+      'Content-Length: ' + privateMarker + '\r\n\r\n',
+      '{"invalid" ' + privateMarker + '\n'
+    ]) {
+      const result = spawnSync(process.execPath, [SERVER_PATH], { env, input: frame, encoding: 'utf8', timeout: 5000 })
+      assert.equal(result.status, 0)
+      assert.match(result.stdout, /-32700/)
+      assert.ok(!result.stdout.includes(privateMarker))
+      assert.equal(result.stderr, '')
+    }
+
+    const preload = path.join(fx.root, 'diagnostic-fixture.mjs')
+    const storeModule = new URL('./store.mjs', import.meta.url).href
+    fs.writeFileSync(preload, `
+      import { ContextHubStore } from ${JSON.stringify(storeModule)}
+      const mode = process.env.BCH_DIAGNOSTIC_MODE
+      const fault = () => new Error('C:/secret/' + process.env.BCH_DIAGNOSTIC_MARKER)
+      if (mode === 'input') {
+        const on = process.stdin.on
+        process.stdin.on = function (event, ...args) {
+          const result = on.call(this, event, ...args)
+          if (event === 'data') queueMicrotask(() => this.emit('error', fault()))
+          return result
+        }
+      }
+      if (mode === 'output') process.stdout.write = () => { throw fault() }
+      if (mode === 'output-end') process.stdout.end = () => { throw fault() }
+      if (mode === 'store-close') ContextHubStore.prototype.close = () => { throw fault() }
+    `)
+    for (const [mode, input, line] of [
+      ['input', ping, 'Context Hub input stream failed.'],
+      ['output', ping, 'Context Hub output stream failed.'],
+      ['output-end', 'Content-Length: abc\r\n\r\n', 'Context Hub output stream failed.'],
+      ['store-close', ping, 'Context Hub storage close failed.']
+    ]) {
+      const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, SERVER_PATH], {
+        env: { ...env, BCH_DIAGNOSTIC_MODE: mode }, input, encoding: 'utf8', timeout: 5000
+      })
+      assert.equal(result.status, 1, mode)
+      assert.equal(result.stderr.trim(), line, mode)
+      assert.ok(!result.stdout.includes(privateMarker), mode)
     }
   })
 
@@ -1237,7 +1523,7 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
     )
   })
 
-  test('Round-2 B1/B2/B3/B4/B6/B7: manual modification conflict, corrupt manifest fail-closed, restore alias recovery, bad vault no global fallback, pre-disk -32602, and 64KiB cursor forward-progress', async () => {
+  test('Round-2 B1/B2/B3/B4/B6/B7: manual modification conflict, corrupt manifest fail-closed, restore alias recovery, bad vault no global fallback, pre-disk -32602, and 64KiB cursor forward-progress', async (t) => {
     const fx = createIsolatedSkillEnv()
 
     // Seed global skills
@@ -1279,16 +1565,33 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
     assert.equal(fs.readFileSync(path.join(s1Dir, 'KEEP.txt'), 'utf8'), 'do not overwrite')
     assert.equal(fs.existsSync(path.join(fx.vaultDir, 'skills', 'tdd', 'SKILL.md')), true)
 
-    // Remove global conflict, but put a blocking file at aliasLink -> global restores, alias fails, Vault copy & manifest RETAINED!
+    // The known alias blocker excludes the entire restore and leaves the original bytes intact.
     fs.rmSync(s1Dir, { recursive: true, force: true })
     fs.writeFileSync(aliasLink, 'blocking file', 'utf8')
-    const partialRestore = restoreSkills(['tdd'], fx.opts)
-    assert.equal(partialRestore.items[0].status, 'recoverable_error')
-    assert.equal(fs.existsSync(path.join(s1Dir, 'SKILL.md')), true)
+    const blocked = previewRestoreSkills(['tdd'], fx.opts)
+    assert.deepEqual(blocked.toRestore, [])
+    assert.equal(blocked.conflicts[0].reason, 'alias_target_exists')
+    assert.equal(restoreSkills(['tdd'], fx.opts).items[0].status, 'conflict')
+    assert.equal(fs.existsSync(s1Dir), false)
+    assert.equal(fs.readFileSync(aliasLink, 'utf8'), 'blocking file')
     assert.equal(fs.existsSync(path.join(fx.vaultDir, 'skills', 'tdd', 'SKILL.md')), true)
 
-    // Remove blocking alias file and retry restore -> alias recreated & Vault copy cleaned up!
+    // A link error during an otherwise permitted restore keeps a retryable copy.
     fs.unlinkSync(aliasLink)
+    const symlink = fs.symlinkSync
+    const failAlias = t.mock.method(fs, 'symlinkSync', (target, dest, kind) => {
+      if (dest === aliasLink) throw Object.assign(new Error('synthetic alias failure'), { code: 'EPERM' })
+      return symlink(target, dest, kind)
+    })
+    try {
+      const partial = restoreSkills(['tdd'], fx.opts)
+      assert.equal(partial.items[0].status, 'recoverable_error')
+      assert.equal(partial.partial[0].pendingAliasCount, 1)
+      assert.equal(fs.existsSync(path.join(s1Dir, 'SKILL.md')), true)
+      assert.equal(fs.existsSync(path.join(fx.vaultDir, 'skills', 'tdd', 'SKILL.md')), true)
+    } finally {
+      failAlias.mock.restore()
+    }
     const retryRestore = restoreSkills(['tdd'], fx.opts)
     assert.equal(retryRestore.items[0].status, 'committed')
     assert.equal(fs.lstatSync(aliasLink).isSymbolicLink(), true)

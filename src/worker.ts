@@ -702,12 +702,7 @@ function getOrAssignBotHandle(botId: string, dirName: string): BotHandleRecord {
   return rec
 }
 
-function botDisplayLabel(record: BotHandleRecord, liveName?: string): string {
-  if (liveName && /^[\p{L}\p{N}][\p{L}\p{N} ._'’()-]{0,63}$/u.test(liveName) &&
-      !liveName.toLowerCase().includes(record.botId.toLowerCase()) &&
-      liveName.toLowerCase() !== record.dirName.toLowerCase()) {
-    return liveName
-  }
+function botDisplayLabel(record: BotHandleRecord): string {
   return `Bot ${record.ordinal}`
 }
 
@@ -829,7 +824,7 @@ function resolveActiveBotByHandle(botHandle: string): BotPreviewIntent['target']
   if (disk.botDirName !== rec.dirName) {
     throw Object.assign(new Error('Bot directory changed'), { code: 'BOT_IDENTITY_MISMATCH' })
   }
-  return { ...rec, displayName: botDisplayLabel(rec, live.name) }
+  return { ...rec, displayName: botDisplayLabel(rec) }
 }
 
 function assertBotStillActive(target: BotPreviewIntent['target']): void {
@@ -862,10 +857,11 @@ export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
         const handleRec = getOrAssignBotHandle(resolvedId, bot.dirName)
         return {
           botHandle: handleRec.botHandle,
-          displayName: botDisplayLabel(handleRec, matchedLive?.name),
+          displayName: botDisplayLabel(handleRec),
           activeInOrca: Boolean(matchedLive) && isUnique,
           profile: bot.profile,
           pendingAction: bot.pendingAction,
+          registeredManagedCount: bot.registeredManagedCount,
           manifestRevision: bot.manifestRevision,
           managedSkills: bot.managedSkills,
           manualSkills: bot.manualSkills
@@ -936,6 +932,7 @@ export function applyArchiveAction(input: { previewToken: string }): SkillArchiv
         items: [],
         conflicts: [],
         errors: [],
+        cleanupPending: [],
         estimatedSavedTokens: 0
       }
     }
@@ -979,6 +976,7 @@ export function applyRestoreAction(input: { previewToken: string }): SkillRestor
         partial: [],
         conflicts: [],
         errors: [],
+        cleanupPending: [],
         restoredAliasLabels: [],
         items: []
       }
@@ -1040,7 +1038,8 @@ export function applyProjectionAction(input: { previewToken: string }): SkillPro
       removed: res.removed,
       missing: res.missing,
       manualConflicts: res.manualConflicts,
-      items: res.items
+      items: res.items,
+      cleanupPending: res.cleanupPending
     }
   })
 }
@@ -1086,7 +1085,8 @@ export function applyClearProjectionAction(input: { previewToken: string }): Ski
       removed: res.removed,
       manualConflicts: res.manualConflicts,
       preservedManualSkills: res.preservedManualSkills,
-      items: res.items
+      items: res.items,
+      cleanupPending: res.cleanupPending
     }
   })
 }

@@ -345,10 +345,14 @@ function showSkillReceipt(message: string, items: SkillOperationItem[], conflict
   const pending = items.filter((item) => item.status === 'recoverable_error')
   const skipped = items.filter((item) => item.status === 'skipped')
   const rejected = items.filter((item) => item.status === 'conflict')
+  const cleanup = items.filter((item) => item.reason === 'CLEANUP_PENDING')
+  const retained = items.filter((item) => item.reason === 'UNVERIFIED_SCRATCH_RETAINED')
   const details = [
     pending.length ? `待重试 ${pending.map((item) => item.skillId).join('、')}` : '',
     skipped.length ? `未执行 ${skipped.map((item) => item.skillId).join('、')}` : '',
-    rejected.length ? `有冲突 ${rejected.map((item) => item.skillId).join('、')}` : ''
+    rejected.length ? `有冲突 ${rejected.map((item) => item.skillId).join('、')}` : '',
+    cleanup.length ? `数据已提交，私有副本待清扫 ${cleanup.map((item) => item.skillId).join('、')}` : '',
+    retained.length ? `已保留无法核验归属的暂存内容 ${retained.map((item) => item.skillId).join('、')}` : ''
   ].filter(Boolean)
   set(skillsActionNotice, {
     message: details.length ? `${message} ${details.join('。')}。` : message,
@@ -571,7 +575,7 @@ async function requestProjectionPreview(botHandle: string, profileName: string):
 async function confirmProjection(): Promise<void> {
   if (skillActionsUnavailable()) return
   const preview = read(pendingProjectionPreview)
-  if (!preview) return
+  if (!preview || preview.recovery?.kind === 'legacy') return
   if (isPreviewExpired(preview.expiresAt)) {
     invalidatePendingSkillPreviews()
     set(skillsActionError, '投影预览已过期，请重新预览后再确认。')
@@ -619,7 +623,7 @@ async function requestClearProjectionPreview(botHandle: string): Promise<void> {
 async function confirmClearProjection(): Promise<void> {
   if (skillActionsUnavailable()) return
   const preview = read(pendingClearPreview)
-  if (!preview) return
+  if (!preview || (!preview.toRemove.length && preview.recovery?.kind !== 'cleanup')) return
   if (isPreviewExpired(preview.expiresAt)) {
     invalidatePendingSkillPreviews()
     set(skillsActionError, '清理预览已过期，请重新预览后再确认。')
@@ -1516,11 +1520,11 @@ function renderSkillGovernanceTab() {
                 <Callout tone="warning" title={`Dry-Run 归档预览（${archivePreview.toArchive.length} 项）`}>
                   <Stack gap="xs">
                     <Text size="xs">
-                      {`将迁移 ${archivePreview.toArchive.length} 项至 Vault，移除 ${archivePreview.aliasLinksToRemove.length} 个已核验别名链接，预计节省 ~${formatNumber(archivePreview.estimatedSavedTokens)} tokens。`}
+                      {`将迁移 ${archivePreview.toArchive.filter((i) => !i.cleanupOnly).length} 项至 Vault，移除 ${archivePreview.aliasLinksToRemove.length} 个已核验别名链接，预计节省 ~${formatNumber(archivePreview.estimatedSavedTokens)} tokens。`}
                     </Text>
                     {archivePreview.toArchive.length > 0 ? (
                       <Text size="xs">
-                        {`归档项：${archivePreview.toArchive.map((i) => i.skillId).join(', ')}`}
+                        {archivePreview.toArchive.map((i) => `${i.skillId}${i.cleanupOnly ? '（只清扫私有副本）' : ''}`).join('、')}
                       </Text>
                     ) : null}
                     {archivePreview.conflicts.length > 0 ? (
@@ -1548,10 +1552,12 @@ function renderSkillGovernanceTab() {
               {inv.pendingVaultOperations.length ? (
                 <Callout tone="warning" title="Vault 有待恢复的操作">
                   <Stack gap="xs">
-                    {inv.pendingVaultOperations.map(({ skillId, action }) => (
+                    {inv.pendingVaultOperations.map(({ skillId, action, phase }) => phase === 'legacy' ? (
+                      <Text key={`${action}-${skillId}`} size="xs">{`${skillId} 的旧记录缺少归属证据，文件已保留待人工核对。`}</Text>
+                    ) : (
                       <Button key={`${action}-${skillId}`} size="xs" variant="outline" disabled={busy}
                         onPress={() => void (action === 'archive' ? requestArchivePreview([skillId]) : requestRestorePreview([skillId]))}>
-                        {`预览${action === 'archive' ? '续做归档' : '续做还原'} · ${skillId}`}
+                        {`预览${phase === 'cleanup' ? '清扫私有副本' : action === 'archive' ? '续做归档' : '续做还原'} · ${skillId}`}
                       </Button>
                     ))}
                   </Stack>
@@ -1585,7 +1591,7 @@ function renderSkillGovernanceTab() {
                       key={skill.skillId}
                       icon="file-text"
                       title={skill.skillId}
-                      description={`${CATEGORY_LABELS[skill.category]} · ~${skill.estimatedMetadataTokens} tok · 记录 ${skill.recordedAliasCount} 个别名链接`}
+                      description={`${CATEGORY_LABELS[skill.category]} · ~${skill.estimatedMetadataTokens} tok · 记录 ${skill.recordedAliasCount} 个别名链接${skill.manifestState === 'legacy' ? ' · 旧记录待核对' : ''}`}
                     >
                       <Button
                         size="xs"
@@ -1604,11 +1610,11 @@ function renderSkillGovernanceTab() {
                 <Callout tone="warning" title={`Dry-Run 还原预览（${restorePreview.toRestore.length} 项）`}>
                   <Stack gap="xs">
                     <Text size="xs">
-                      {`将无损还原 ${restorePreview.toRestore.length} 项至全局目录，并重建 ${restorePreview.aliasLinksToRestore.length} 个别名链接。`}
+                      {`将按登记的文件内容与目录树还原 ${restorePreview.toRestore.filter((i) => !i.cleanupOnly).length} 项，并重建 ${restorePreview.aliasLinksToRestore.length} 个别名链接。`}
                     </Text>
                     {restorePreview.toRestore.length > 0 ? (
                       <Text size="xs">
-                        {`还原项：${restorePreview.toRestore.map((i) => i.skillId).join(', ')}`}
+                        {restorePreview.toRestore.map((i) => `${i.skillId}${i.cleanupOnly ? '（只清扫私有副本）' : ''}`).join('、')}
                       </Text>
                     ) : null}
                     {restorePreview.conflicts.length > 0 ? (
@@ -1717,7 +1723,7 @@ function renderSkillGovernanceTab() {
                       size="xs"
                       variant="ghost"
                       disabled={busy || !effectiveBotHandle || !selectedBotObj || selectedBotObj.pendingAction === 'projection' ||
-                        (selectedBotObj.managedSkills.length === 0 && selectedBotObj.pendingAction !== 'clear_projection')}
+                        (selectedBotObj.registeredManagedCount === 0 && selectedBotObj.pendingAction !== 'clear_projection')}
                       onPress={() => void requestClearProjectionPreview(effectiveBotHandle)}
                     >
                       {selectedBotObj?.pendingAction === 'clear_projection' ? '预览续做清理' : '预览清理受管投影'}
@@ -1744,7 +1750,7 @@ function renderSkillGovernanceTab() {
                           </Text>
                         ) : null}
                         <Row gap="xs" wrap>
-                          <Button size="xs" variant="outline" disabled={busy} onPress={() => void confirmProjection()}>
+                          <Button size="xs" variant="outline" disabled={busy || projPreview.recovery?.kind === 'legacy'} onPress={() => void confirmProjection()}>
                             确认应用投影
                           </Button>
                           <Button
@@ -1764,7 +1770,8 @@ function renderSkillGovernanceTab() {
                     <Callout tone="warning" title={`Dry-Run ${clearPreview.recovery ? '续做' : ''}清理预览 · ${clearPreview.displayName}`}>
                       <Stack gap="xs">
                         <Text size="xs">
-                          {`将移除受管技能：${clearPreview.toRemove.map((i) => i.skillId).join(', ') || '无'}；保留手工技能：${clearPreview.preservedManualSkills.join(', ') || '无'}`}
+                          {clearPreview.recovery?.kind === 'cleanup' ? `只清扫 ${clearPreview.recovery.skillId} 的事务私有副本。` :
+                            `将移除 ${clearPreview.toRemove.map((i) => i.registryOnly ? `${i.skillId}（仅清理登记）` : i.skillId).join('、') || '无'}。保留手工技能 ${clearPreview.preservedManualSkills.join('、') || '无'}。`}
                         </Text>
                         {clearPreview.manualConflicts.length > 0 ? (
                           <Text size="xs">
@@ -1775,7 +1782,7 @@ function renderSkillGovernanceTab() {
                           <Button
                             size="xs"
                             variant="outline"
-                            disabled={busy || clearPreview.toRemove.length === 0}
+                            disabled={busy || (clearPreview.toRemove.length === 0 && clearPreview.recovery?.kind !== 'cleanup')}
                             onPress={() => void confirmClearProjection()}
                           >
                             确认清理受管投影
