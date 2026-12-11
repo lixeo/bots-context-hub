@@ -1,0 +1,1641 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+
+export const DEFAULT_MAX_CHARS = 4000
+export const HARD_MAX_CHARS = 16000
+export const MAX_SNIPPET_CHARS = 400
+
+export const MAX_SCOPE_CHARS = 128
+export const MAX_KEY_CHARS = 256
+export const MAX_TITLE_CHARS = 256
+export const MAX_SUMMARY_CHARS = 2000
+export const MAX_AUTHOR_CHARS = 128
+export const MAX_ITEM_REF_CHARS = 128
+export const MAX_CONTENT_CHARS = 1_000_000
+export const MAX_SECTIONS_IN_RESPONSE = 100
+export const MAX_SECTIONS_RESPONSE_BYTES = 4096
+export const MAX_SECTION_HEADING_PREVIEW_CHARS = 160
+export const MAX_QUERY_CHARS = 500
+export const MAX_SSOT_GOAL_CHARS = 2000
+export const MAX_SSOT_ITEM_CHARS = 500
+export const MAX_SSOT_LIST_ITEMS = 100
+
+// Per-tool payload UTF-8 byte budget (kept <= 26 KiB so even 2025-06-18 dual content+structuredContent stays < 64 KiB).
+export const MAX_TOOL_PAYLOAD_BYTES = 24 * 1024
+
+const BUSY_RETRY_MAX_ATTEMPTS = 14
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4))
+
+function sleepSync(ms) {
+  Atomics.wait(SLEEP_BUFFER, 0, 0, Math.max(1, Math.floor(ms)))
+}
+
+function isRetryableBusyError(err) {
+  const msg = String(err?.message || err || '').toLowerCase()
+  const code = String(err?.code || '').toUpperCase()
+  return (
+    code === 'SQLITE_BUSY' ||
+    (code === 'ERR_SQLITE_ERROR' && (msg.includes('locked') || msg.includes('busy'))) ||
+    msg.includes('database is locked') ||
+    msg.includes('database schema is locked') ||
+    msg.includes('sqlite_busy')
+  )
+}
+
+function runWithBusyRetry(fn) {
+  let lastErr
+  for (let attempt = 0; attempt < BUSY_RETRY_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      return fn()
+    } catch (err) {
+      if (!isRetryableBusyError(err) || attempt === BUSY_RETRY_MAX_ATTEMPTS - 1) {
+        throw err
+      }
+      lastErr = err
+      const jitter = Math.floor(Math.random() * 40)
+      sleepSync(15 + attempt * 20 + jitter)
+    }
+  }
+  throw lastErr
+}
+
+export function createStoreError(code, message, details = undefined) {
+  const err = new Error(message)
+  err.code = code
+  if (details !== undefined) {
+    err.details = details
+  }
+  return err
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function assertPlainObject(value, label = 'arguments') {
+  if (!isPlainObject(value)) {
+    throw createStoreError('INVALID_PARAMS', `${label} must be a JSON object`)
+  }
+}
+
+function assertAllowedKeys(obj, allowedKeys, contextName) {
+  const allowed = new Set(allowedKeys)
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      throw createStoreError('INVALID_PARAMS', `Unknown property "${key}" in ${contextName}`)
+    }
+  }
+}
+
+/**
+ * Count Unicode code points (matches JSON Schema `maxLength` semantics).
+ */
+export function codePointLength(str) {
+  let count = 0
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1
+      }
+    }
+    count += 1
+  }
+  return count
+}
+
+/**
+ * Validate raw string length in Unicode code points BEFORE trimming (matches JSON Schema `maxLength`),
+ * then require non-empty trimmed content.
+ */
+function assertNonEmptyString(value, fieldName, maxCodePoints) {
+  if (typeof value !== 'string') {
+    throw createStoreError('INVALID_PARAMS', `Field "${fieldName}" must be a string`)
+  }
+  if (maxCodePoints !== undefined && codePointLength(value) > maxCodePoints) {
+    throw createStoreError('INVALID_PARAMS', `Field "${fieldName}" exceeds max length of ${maxCodePoints} characters`)
+  }
+  const trimmed = value.trim()
+  if (trimmed.length === 0) {
+    throw createStoreError('INVALID_PARAMS', `Field "${fieldName}" must be a non-empty string`)
+  }
+  return trimmed
+}
+
+function assertOptionalNonEmptyString(value, fieldName, maxCodePoints) {
+  if (value === undefined) return null
+  return assertNonEmptyString(value, fieldName, maxCodePoints)
+}
+
+function assertSafeIntegerRange(value, fieldName, min, max) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw createStoreError(
+      'INVALID_PARAMS',
+      `Field "${fieldName}" must be an integer between ${min} and ${max}`
+    )
+  }
+  return value
+}
+
+function assertStringArray(value, fieldName, maxItemChars, maxItems) {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value)) {
+    throw createStoreError('INVALID_PARAMS', `Field "${fieldName}" must be an array of strings`)
+  }
+  if (value.length > maxItems) {
+    throw createStoreError('INVALID_PARAMS', `Field "${fieldName}" exceeds max item count of ${maxItems}`)
+  }
+  const out = []
+  for (let i = 0; i < value.length; i += 1) {
+    const item = value[i]
+    if (typeof item !== 'string') {
+      throw createStoreError('INVALID_PARAMS', `Field "${fieldName}[${i}]" must be a non-empty string`)
+    }
+    if (codePointLength(item) > maxItemChars) {
+      throw createStoreError(
+        'INVALID_PARAMS',
+        `Field "${fieldName}[${i}]" exceeds max length of ${maxItemChars} characters`
+      )
+    }
+    const trimmed = item.trim()
+    if (trimmed.length === 0) {
+      throw createStoreError('INVALID_PARAMS', `Field "${fieldName}[${i}]" must be a non-empty string`)
+    }
+    out.push(trimmed)
+  }
+  return out
+}
+
+function validateScope(scope) {
+  const s = assertNonEmptyString(scope, 'scope', MAX_SCOPE_CHARS)
+  if (s.includes('/')) {
+    throw createStoreError('INVALID_PARAMS', 'Field "scope" must not contain "/"')
+  }
+  return s
+}
+
+/**
+ * Resolve the SQLite database path.
+ * Priority: explicit override > BOTS_CONTEXT_HUB_DB env > ~/.orca/context-hub/hub.sqlite
+ */
+export function resolveDbPath(overridePath) {
+  if (typeof overridePath === 'string' && overridePath.trim().length > 0) {
+    return path.resolve(overridePath.trim())
+  }
+  if (typeof process.env.BOTS_CONTEXT_HUB_DB === 'string' && process.env.BOTS_CONTEXT_HUB_DB.trim().length > 0) {
+    return path.resolve(process.env.BOTS_CONTEXT_HUB_DB.trim())
+  }
+  return path.join(os.homedir(), '.orca', 'context-hub', 'hub.sqlite')
+}
+
+export function formatHandle(scope, key) {
+  return `ctx://${scope}/${key}`
+}
+
+export function parseHandle(handle) {
+  if (typeof handle !== 'string') {
+    throw createStoreError('INVALID_PARAMS', 'Invalid handle: expected a string like ctx://<scope>/<key>')
+  }
+  const trimmed = handle.trim()
+  if (!trimmed.startsWith('ctx://')) {
+    throw createStoreError('INVALID_PARAMS', `Invalid handle "${handle}": must start with "ctx://"`)
+  }
+  const rest = trimmed.slice('ctx://'.length)
+  const slashIdx = rest.indexOf('/')
+  if (slashIdx <= 0 || slashIdx === rest.length - 1) {
+    throw createStoreError('INVALID_PARAMS', `Invalid handle "${handle}": expected format ctx://<scope>/<key>`)
+  }
+  const scope = rest.slice(0, slashIdx).trim()
+  const key = rest.slice(slashIdx + 1).trim()
+  if (!scope || !key) {
+    throw createStoreError('INVALID_PARAMS', `Invalid handle "${handle}": scope and key must be non-empty`)
+  }
+  return { scope, key }
+}
+
+function isHighSurrogate(code) {
+  return code >= 0xd800 && code <= 0xdbff
+}
+
+function isLowSurrogate(code) {
+  return code >= 0xdc00 && code <= 0xdfff
+}
+
+/**
+ * Clamp slice boundaries so UTF-16 surrogate pairs are never split.
+ */
+export function safeSliceRange(text, rawStart, rawEnd) {
+  const len = text.length
+  let start = Math.max(0, Math.min(len, Number.isFinite(rawStart) ? Math.floor(rawStart) : 0))
+  let end = Math.max(start, Math.min(len, Number.isFinite(rawEnd) ? Math.floor(rawEnd) : len))
+
+  if (start > 0 && start < len && isLowSurrogate(text.charCodeAt(start)) && isHighSurrogate(text.charCodeAt(start - 1))) {
+    start += 1
+  }
+  if (end < start) {
+    end = start
+  }
+  if (end > start && end < len && isHighSurrogate(text.charCodeAt(end - 1)) && isLowSurrogate(text.charCodeAt(end))) {
+    end -= 1
+  }
+  return { start, end, text: text.slice(start, end) }
+}
+
+export function safeTruncate(text, maxChars) {
+  const limit = Math.max(0, Math.floor(maxChars))
+  if (text.length <= limit) return text
+  return safeSliceRange(text, 0, limit).text
+}
+
+function truncateUtf8ToBytes(text, maxBytes) {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  let lo = 0
+  let hi = text.length
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2)
+    const candidate = safeSliceRange(text, 0, mid).text
+    if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
+      lo = mid
+    } else {
+      hi = mid - 1
+    }
+  }
+  return safeSliceRange(text, 0, lo).text
+}
+
+export function clampMaxChars(value) {
+  if (value === undefined) return DEFAULT_MAX_CHARS
+  return assertSafeIntegerRange(value, 'max_chars', 1, HARD_MAX_CHARS)
+}
+
+/**
+ * Split Markdown content by CommonMark ATX headings (#, ##, ###) while respecting:
+ * - CRLF, LF, and standalone CR line endings (preserving exact UTF-16 offsets)
+ * - 0-3 space indentation and closing # whitespace rules
+ * - CommonMark fenced code blocks (backtick/tilde, 0-3 indent, valid closing fence)
+ * - HTML comments (<!-- ... -->, including multi-line and unclosed comments)
+ * - Empty ATX headings preserved as "(untitled)"
+ * Always returns at least 1 section.
+ */
+const HTML_TYPE1_OPEN_RE = /^ {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)/i
+// CommonMark 0.31.2 §4.6 HTML block type 1: any of the 4 exact closing tags (no whitespace before '>').
+const HTML_TYPE1_CLOSE_RE = /<\/(?:pre|script|style|textarea)>/i
+// CommonMark 0.31.2 §4.6 HTML block type 6: block-level HTML tags terminated by a blank line.
+const HTML_TYPE6_OPEN_RE =
+  /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[ \t]|\/?>|$)/i
+
+export function parseMarkdownSections(content) {
+  const text = typeof content === 'string' ? content : ''
+  if (text.length === 0) {
+    return [{ index: 1, level: 0, heading: '(empty)', start: 0, end: 0, chars: 0 }]
+  }
+
+  const headings = []
+  let inFence = false
+  let fenceChar = ''
+  let fenceLen = 0
+  let inHtmlType1 = false
+  let inHtmlComment = false
+  let inHtmlType6 = false
+
+  let pos = 0
+  const len = text.length
+  while (pos < len) {
+    const lineStart = pos
+    let lineEnd = pos
+    while (lineEnd < len && text.charCodeAt(lineEnd) !== 0x0a && text.charCodeAt(lineEnd) !== 0x0d) {
+      lineEnd += 1
+    }
+    let nextPos = lineEnd
+    if (lineEnd < len) {
+      if (text.charCodeAt(lineEnd) === 0x0d && lineEnd + 1 < len && text.charCodeAt(lineEnd + 1) === 0x0a) {
+        nextPos = lineEnd + 2
+      } else {
+        nextPos = lineEnd + 1
+      }
+    }
+
+    const line = text.slice(lineStart, lineEnd)
+    pos = nextPos
+
+    if (inFence) {
+      const closeMatch = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/)
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        inFence = false
+        fenceChar = ''
+        fenceLen = 0
+      }
+      continue
+    }
+
+    if (inHtmlType1) {
+      if (HTML_TYPE1_CLOSE_RE.test(line)) {
+        inHtmlType1 = false
+      }
+      continue
+    }
+
+    if (inHtmlComment) {
+      if (line.includes('-->')) {
+        inHtmlComment = false
+      }
+      continue
+    }
+
+    if (inHtmlType6) {
+      if (/^[ \t]*$/.test(line)) {
+        inHtmlType6 = false
+      }
+      continue
+    }
+
+    // CommonMark HTML block type 1: <pre>, <script>, <style>, <textarea> at 0-3 leading spaces.
+    if (HTML_TYPE1_OPEN_RE.test(line)) {
+      if (!HTML_TYPE1_CLOSE_RE.test(line)) {
+        inHtmlType1 = true
+      }
+      continue
+    }
+
+    // CommonMark HTML block type 2: <!-- ... --> at 0-3 leading spaces.
+    if (/^ {0,3}<!--/.test(line)) {
+      if (!line.includes('-->')) {
+        inHtmlComment = true
+      }
+      continue
+    }
+
+    // CommonMark HTML block type 6: block-level HTML tags (e.g. <div>) ending on a blank line.
+    if (HTML_TYPE6_OPEN_RE.test(line)) {
+      inHtmlType6 = true
+      continue
+    }
+
+    // CommonMark opening fence: 0-3 leading spaces (4+ is indented code, NOT a fence).
+    const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/)
+    if (openMatch) {
+      const marker = openMatch[1]
+      const info = openMatch[2]
+      if (marker[0] === '~' || !info.includes('`')) {
+        inFence = true
+        fenceChar = marker[0]
+        fenceLen = marker.length
+        continue
+      }
+    }
+
+    // CommonMark ATX heading levels 1..3: 0-3 leading spaces, 1-3 #, followed by space/tab or EOL.
+    const headingMatch = line.match(/^ {0,3}(#{1,3})(?:[ \t]+(.*))?$/)
+    if (headingMatch) {
+      const level = headingMatch[1].length
+      let headingText = (headingMatch[2] ?? '').replace(/[ \t]+$/, '')
+      headingText = headingText.replace(/(?:^|[ \t]+)#+$/, '').trim()
+      headings.push({
+        level,
+        heading: headingText.length > 0 ? headingText : '(untitled)',
+        start: lineStart
+      })
+    }
+  }
+
+  if (headings.length === 0) {
+    return [
+      {
+        index: 1,
+        level: 0,
+        heading: '(full)',
+        start: 0,
+        end: text.length,
+        chars: text.length
+      }
+    ]
+  }
+
+  const sections = []
+  if (headings[0].start > 0 && text.slice(0, headings[0].start).trim().length > 0) {
+    sections.push({
+      index: 1,
+      level: 0,
+      heading: '(preamble)',
+      start: 0,
+      end: headings[0].start,
+      chars: headings[0].start
+    })
+  }
+
+  for (let i = 0; i < headings.length; i += 1) {
+    const cur = headings[i]
+    const nextStart = i + 1 < headings.length ? headings[i + 1].start : text.length
+    sections.push({
+      index: sections.length + 1,
+      level: cur.level,
+      heading: cur.heading,
+      start: cur.start,
+      end: nextStart,
+      chars: nextStart - cur.start
+    })
+  }
+
+  return sections
+}
+
+function escapeFtsQuery(rawQuery) {
+  const cleaned = String(rawQuery || '').trim()
+  if (!cleaned) return ''
+  const tokens = cleaned
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+  if (tokens.length === 0) return ''
+  return tokens.map((token) => `"${token.replace(/"/g, '""')}"`).join(' ')
+}
+
+function escapeLikePattern(raw) {
+  return String(raw).replace(/[\\%_]/g, '\\$&')
+}
+
+function escapeRegExp(raw) {
+  return String(raw).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function queryNeedsLiteralSearch(query) {
+  // Full Han script (including CJK Extension B like 𠀀), Kana, Hangul, or non-letter/non-number symbols.
+  return /\p{Script=Han}|[\u3040-\u30ff\uac00-\ud7af]|[^\p{L}\p{N}\s]/u.test(query)
+}
+
+function stripCombiningMarks(str) {
+  return str.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
+}
+
+/**
+ * Find the original UTF-16 offset of `needle` inside `haystack` (case-insensitive)
+ * without suffering from case-folding length drift (e.g. Turkish İ -> i + combining dot),
+ * and with diacritic-insensitive fallback (e.g. `istanbul` matching `İstanbul`).
+ */
+export function findCaseInsensitiveUtf16Index(haystack, needle) {
+  if (!needle) return -1
+  const exactIdx = haystack.indexOf(needle)
+  if (exactIdx >= 0) return exactIdx
+  try {
+    const re = new RegExp(escapeRegExp(needle), 'i')
+    const match = re.exec(haystack)
+    if (match) return match.index
+  } catch {
+    // Continue to diacritic-insensitive scan
+  }
+
+  // Diacritic-insensitive fallback mapping normalized chars back to original UTF-16 offsets.
+  const normNeedle = stripCombiningMarks(needle)
+  if (!normNeedle) return -1
+  const origOffsets = []
+  let normHaystack = ''
+  for (let i = 0; i < haystack.length; ) {
+    const cp = haystack.codePointAt(i)
+    const chLen = cp > 0xffff ? 2 : 1
+    const ch = haystack.slice(i, i + chLen)
+    const folded = stripCombiningMarks(ch)
+    for (let k = 0; k < folded.length; k += 1) {
+      origOffsets.push(i)
+    }
+    normHaystack += folded
+    i += chLen
+  }
+  const normIdx = normHaystack.indexOf(normNeedle)
+  return normIdx >= 0 ? origOffsets[normIdx] : -1
+}
+
+function parseJsonArray(raw) {
+  try {
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function truncateHeadingPreview(heading, maxChars = MAX_SECTION_HEADING_PREVIEW_CHARS) {
+  const str = String(heading ?? '')
+  if (str.length <= maxChars) return str
+  return `${safeTruncate(str, maxChars - 3)}...`
+}
+
+function buildSnippet(row, query) {
+  const needle = String(query || '').trim()
+  const content = String(row.content || '')
+  const sections = parseMarkdownSections(content)
+
+  let matchIdx = findCaseInsensitiveUtf16Index(content, needle)
+  if (matchIdx < 0 && needle) {
+    const tokens = needle.split(/\s+/).filter(Boolean)
+    for (const token of tokens) {
+      const idx = findCaseInsensitiveUtf16Index(content, token)
+      if (idx >= 0) {
+        matchIdx = idx
+        break
+      }
+    }
+  }
+
+  let matchedSection = null
+  let snippetSource = ''
+
+  if (matchIdx >= 0) {
+    for (const sec of sections) {
+      if (matchIdx >= sec.start && matchIdx < sec.end) {
+        matchedSection = { index: sec.index, heading: truncateHeadingPreview(sec.heading) }
+        break
+      }
+    }
+    const windowRadius = 150
+    const sliceStart = Math.max(0, matchIdx - windowRadius)
+    const sliceEnd = Math.min(content.length, matchIdx + Math.max(needle.length, 40) + windowRadius)
+    const sliced = safeSliceRange(content, sliceStart, sliceEnd)
+    const prefix = sliced.start > 0 ? '...' : ''
+    const suffix = sliced.end < content.length ? '...' : ''
+    snippetSource = `${prefix}${sliced.text.replace(/\s+/g, ' ').trim()}${suffix}`
+  } else {
+    const fallback = `${row.summary || ''} ${content}`.replace(/\s+/g, ' ').trim()
+    snippetSource = fallback
+  }
+
+  const snippet =
+    snippetSource.length > MAX_SNIPPET_CHARS
+      ? `${safeTruncate(snippetSource, MAX_SNIPPET_CHARS - 3)}...`
+      : snippetSource
+
+  return { matchedSection, snippet }
+}
+
+function capSectionsForResponse(sections, maxBytes = MAX_SECTIONS_RESPONSE_BYTES) {
+  const capped = []
+  let bytesUsed = 2 // []
+  let truncated = false
+
+  for (let i = 0; i < sections.length; i += 1) {
+    if (capped.length >= MAX_SECTIONS_IN_RESPONSE) {
+      truncated = true
+      break
+    }
+    const sec = sections[i]
+    const heading =
+      sec.heading.length > MAX_SECTION_HEADING_PREVIEW_CHARS
+        ? `${safeTruncate(sec.heading, MAX_SECTION_HEADING_PREVIEW_CHARS - 3)}...`
+        : sec.heading
+    const item = {
+      index: sec.index,
+      level: sec.level,
+      heading,
+      start: sec.start,
+      end: sec.end,
+      chars: sec.chars
+    }
+    const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8') + (capped.length > 0 ? 1 : 0)
+    if (capped.length > 0 && bytesUsed + itemBytes > maxBytes) {
+      truncated = true
+      break
+    }
+    capped.push(item)
+    bytesUsed += itemBytes
+  }
+
+  if (capped.length < sections.length) {
+    truncated = true
+  }
+
+  return {
+    sections: capped,
+    total_sections: sections.length,
+    sections_truncated: truncated
+  }
+}
+
+function capSsotForResponse(record, listOffset = 0, listLimit = MAX_SSOT_LIST_ITEMS, maxBytes = 18 * 1024) {
+  const fullDecisions = record.decisions
+  const fullConstraints = record.constraints
+  const fullQuestions = record.open_questions
+
+  const decisions = []
+  const constraints = []
+  const openQuestions = []
+
+  const baseObj = {
+    scope: record.scope,
+    exists: record.exists,
+    version: record.version,
+    goal: record.goal,
+    decision_count: fullDecisions.length,
+    constraint_count: fullConstraints.length,
+    open_question_count: fullQuestions.length,
+    list_offset: listOffset,
+    truncated_by_budget: false,
+    updated_at: record.updated_at
+  }
+
+  let usedBytes = Buffer.byteLength(JSON.stringify(baseObj), 'utf8') + 128
+  let truncated = false
+
+  const takeSlice = (source, target) => {
+    const start = Math.min(source.length, listOffset)
+    const end = Math.min(source.length, start + listLimit)
+    if (end < source.length) truncated = true
+    for (let i = start; i < end; i += 1) {
+      const item = source[i]
+      const cost = Buffer.byteLength(JSON.stringify(item), 'utf8') + 1
+      if (usedBytes + cost > maxBytes) {
+        truncated = true
+        break
+      }
+      target.push(item)
+      usedBytes += cost
+    }
+  }
+
+  takeSlice(fullDecisions, decisions)
+  takeSlice(fullConstraints, constraints)
+  takeSlice(fullQuestions, openQuestions)
+
+  return {
+    scope: record.scope,
+    exists: record.exists,
+    version: record.version,
+    goal: record.goal,
+    decisions,
+    constraints,
+    open_questions: openQuestions,
+    decision_count: fullDecisions.length,
+    constraint_count: fullConstraints.length,
+    open_question_count: fullQuestions.length,
+    list_offset: listOffset,
+    truncated_by_budget: truncated,
+    updated_at: record.updated_at
+  }
+}
+
+function estimatePointerSavings(handle, summary, charCount) {
+  const pointerCost = handle.length + String(summary || '').length + 32
+  return Math.max(0, charCount - pointerCost)
+}
+
+export class ContextHubStore {
+  constructor(options = {}) {
+    this.dbPath = resolveDbPath(options.dbPath)
+    this.readonly = Boolean(options.readonly)
+    this.db = null
+    this.missingReadonlyDb = false
+
+    if (this.readonly) {
+      if (!fs.existsSync(this.dbPath)) {
+        this.missingReadonlyDb = true
+        return
+      }
+      this.db = new DatabaseSync(this.dbPath, { readOnly: true })
+      try {
+        this.db.exec('PRAGMA busy_timeout = 5000;')
+      } catch {
+        // Ignore PRAGMA errors in strict read-only mode.
+      }
+      return
+    }
+
+    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true })
+    this.db = new DatabaseSync(this.dbPath)
+    // Set busy_timeout BEFORE switching journal_mode or creating tables to prevent cold-start SQLITE_BUSY.
+    this.db.exec('PRAGMA busy_timeout = 5000;')
+    runWithBusyRetry(() => {
+      this.db.exec('PRAGMA journal_mode = WAL;')
+    })
+    runWithBusyRetry(() => {
+      this.#initSchema()
+    })
+  }
+
+  #initSchema() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS entries (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        content TEXT NOT NULL,
+        sections_json TEXT NOT NULL,
+        char_count INTEGER NOT NULL,
+        author_bot TEXT,
+        item_ref TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(scope, key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_entries_scope_updated
+        ON entries(scope, updated_at DESC);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+        entry_id UNINDEXED,
+        scope,
+        key,
+        title,
+        summary,
+        content
+      );
+
+      CREATE TABLE IF NOT EXISTS ssot (
+        scope TEXT PRIMARY KEY,
+        goal TEXT NOT NULL DEFAULT '',
+        decisions_json TEXT NOT NULL DEFAULT '[]',
+        constraints_json TEXT NOT NULL DEFAULT '[]',
+        open_questions_json TEXT NOT NULL DEFAULT '[]',
+        updated_at INTEGER NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1
+      );
+    `)
+  }
+
+  #assertWritable() {
+    if (this.readonly || !this.db) {
+      throw createStoreError('READONLY_STORE', 'ContextHubStore is opened in read-only mode')
+    }
+  }
+
+  #safeRollback() {
+    if (!this.db) return
+    try {
+      if (this.db.isTransaction) {
+        this.db.exec('ROLLBACK')
+      }
+    } catch {
+      // Never mask the original SQLite error when a transaction was already auto-rolled back.
+    }
+  }
+
+  #hasTable(tableName) {
+    if (!this.db) return false
+    const row = this.db
+      .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?")
+      .get(tableName)
+    return Boolean(row)
+  }
+
+  close() {
+    if (this.db) {
+      this.db.close()
+      this.db = null
+    }
+  }
+
+  putEntry(params) {
+    this.#assertWritable()
+    assertPlainObject(params, 'ctx_put arguments')
+    assertAllowedKeys(
+      params,
+      ['scope', 'key', 'title', 'summary', 'content', 'author_bot', 'item_ref'],
+      'ctx_put'
+    )
+
+    const scope = validateScope(params.scope)
+    const key = assertNonEmptyString(params.key, 'key', MAX_KEY_CHARS)
+    const title = assertNonEmptyString(params.title, 'title', MAX_TITLE_CHARS)
+    const summary = assertNonEmptyString(params.summary, 'summary', MAX_SUMMARY_CHARS)
+    if (typeof params.content !== 'string') {
+      throw createStoreError('INVALID_PARAMS', 'Field "content" must be a string')
+    }
+    const content = params.content
+    if (codePointLength(content) > MAX_CONTENT_CHARS) {
+      throw createStoreError('INVALID_PARAMS', `Field "content" exceeds max length of ${MAX_CONTENT_CHARS} characters`)
+    }
+    const authorBot = assertOptionalNonEmptyString(params.author_bot, 'author_bot', MAX_AUTHOR_CHARS)
+    const itemRef = assertOptionalNonEmptyString(params.item_ref, 'item_ref', MAX_ITEM_REF_CHARS)
+
+    const sections = parseMarkdownSections(content)
+    const sectionsJson = JSON.stringify(sections)
+    const charCount = content.length
+    const now = Date.now()
+    const handle = formatHandle(scope, key)
+
+    return runWithBusyRetry(() => {
+      this.db.exec('BEGIN IMMEDIATE')
+      try {
+        const existing = this.db
+          .prepare('SELECT id, created_at FROM entries WHERE scope = ? AND key = ?')
+          .get(scope, key)
+
+        const id = existing ? existing.id : crypto.randomUUID()
+        const createdAt = existing ? existing.created_at : now
+
+        if (existing) {
+          this.db
+            .prepare(
+              `UPDATE entries
+               SET title = ?, summary = ?, content = ?, sections_json = ?, char_count = ?,
+                   author_bot = ?, item_ref = ?, updated_at = ?
+               WHERE id = ?`
+            )
+            .run(title, summary, content, sectionsJson, charCount, authorBot, itemRef, now, id)
+          this.db.prepare('DELETE FROM entries_fts WHERE entry_id = ?').run(id)
+        } else {
+          this.db
+            .prepare(
+              `INSERT INTO entries (
+                 id, scope, key, title, summary, content, sections_json, char_count,
+                 author_bot, item_ref, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .run(id, scope, key, title, summary, content, sectionsJson, charCount, authorBot, itemRef, createdAt, now)
+        }
+
+        this.db
+          .prepare(
+            `INSERT INTO entries_fts (entry_id, scope, key, title, summary, content)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          )
+          .run(id, scope, key, title, summary, content)
+
+        this.db.exec('COMMIT')
+
+        // Stable, byte-bounded write receipt so a committed write NEVER exceeds the 64 KiB wire frame.
+        const sectionView = capSectionsForResponse(sections, MAX_SECTIONS_RESPONSE_BYTES)
+        const summaryPreview = truncateUtf8ToBytes(summary, 2048)
+        return {
+          handle,
+          id,
+          scope,
+          key,
+          title,
+          summary: summaryPreview,
+          char_count: charCount,
+          sections: sectionView.sections,
+          total_sections: sectionView.total_sections,
+          sections_truncated: sectionView.sections_truncated,
+          estimated_saved_chars: estimatePointerSavings(handle, summary, charCount),
+          author_bot: authorBot,
+          item_ref: itemRef,
+          created_at: createdAt,
+          updated_at: now
+        }
+      } catch (err) {
+        this.#safeRollback()
+        throw err
+      }
+    })
+  }
+
+  deleteEntry(handle) {
+    this.#assertWritable()
+    const { scope, key } = parseHandle(handle)
+    return runWithBusyRetry(() => {
+      this.db.exec('BEGIN IMMEDIATE')
+      try {
+        const existing = this.db.prepare('SELECT id FROM entries WHERE scope = ? AND key = ?').get(scope, key)
+        if (!existing) {
+          this.db.exec('COMMIT')
+          return { deleted: false, handle: formatHandle(scope, key) }
+        }
+        this.db.prepare('DELETE FROM entries WHERE id = ?').run(existing.id)
+        this.db.prepare('DELETE FROM entries_fts WHERE entry_id = ?').run(existing.id)
+        this.db.exec('COMMIT')
+        return { deleted: true, handle: formatHandle(scope, key) }
+      } catch (err) {
+        this.#safeRollback()
+        throw err
+      }
+    })
+  }
+
+  /**
+   * Exact full-DB (or per-scope) aggregates using consistent JS UTF-16 length units.
+   */
+  getAggregates(scope = null) {
+    if (this.missingReadonlyDb || !this.#hasTable('entries')) {
+      return { total_entries: 0, total_chars: 0, total_estimated_saved_chars: 0 }
+    }
+    const rows = scope
+      ? this.db.prepare('SELECT scope, key, summary, char_count FROM entries WHERE scope = ?').all(scope)
+      : this.db.prepare('SELECT scope, key, summary, char_count FROM entries').all()
+
+    let totalChars = 0
+    let totalSaved = 0
+    for (const row of rows) {
+      const cc = Number(row.char_count ?? 0)
+      totalChars += cc
+      totalSaved += estimatePointerSavings(formatHandle(row.scope, row.key), row.summary, cc)
+    }
+
+    return {
+      total_entries: rows.length,
+      total_chars: totalChars,
+      total_estimated_saved_chars: totalSaved
+    }
+  }
+
+  hasEntryInScope(scope, exactKeys) {
+    if (this.missingReadonlyDb || !this.#hasTable('entries')) return false
+    if (!scope || !Array.isArray(exactKeys) || exactKeys.length === 0) return false
+    const cleaned = exactKeys.map((c) => String(c)).filter(Boolean)
+    if (cleaned.length === 0) return false
+    const placeholders = cleaned.map(() => '?').join(', ')
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found
+         FROM entries
+         WHERE scope = ? AND key IN (${placeholders})
+         LIMIT 1`
+      )
+      .get(scope, ...cleaned)
+    return Boolean(row?.found)
+  }
+
+  listIndex(params = {}) {
+    assertPlainObject(params, 'ctx_index arguments')
+    assertAllowedKeys(params, ['scope', 'limit', 'offset'], 'ctx_index')
+
+    const scope = params.scope === undefined ? null : validateScope(params.scope)
+    const limit = params.limit === undefined ? 50 : assertSafeIntegerRange(params.limit, 'limit', 1, 200)
+    const offset =
+      params.offset === undefined
+        ? 0
+        : assertSafeIntegerRange(params.offset, 'offset', 0, Number.MAX_SAFE_INTEGER)
+
+    if (this.missingReadonlyDb || !this.#hasTable('entries')) {
+      return {
+        scope,
+        count: 0,
+        total_count: 0,
+        offset,
+        has_more: false,
+        next_offset: null,
+        truncated_by_budget: false,
+        entries: []
+      }
+    }
+
+    const agg = this.getAggregates(scope)
+
+    const rows = scope
+      ? this.db
+          .prepare(
+            `SELECT scope, key, title, summary, content, char_count, author_bot, item_ref, created_at, updated_at
+             FROM entries
+             WHERE scope = ?
+             ORDER BY updated_at DESC, key ASC
+             LIMIT ? OFFSET ?`
+          )
+          .all(scope, limit, offset)
+      : this.db
+          .prepare(
+            `SELECT scope, key, title, summary, content, char_count, author_bot, item_ref, created_at, updated_at
+             FROM entries
+             ORDER BY updated_at DESC, scope ASC, key ASC
+             LIMIT ? OFFSET ?`
+          )
+          .all(limit, offset)
+
+    const entries = []
+    let bytesUsed = 256
+    let truncatedByBudget = false
+
+    for (const row of rows) {
+      // Recompute section_count consistently with getEntry so legacy rows match.
+      const sections = parseMarkdownSections(String(row.content || ''))
+      const handle = formatHandle(row.scope, row.key)
+      const item = {
+        handle,
+        scope: row.scope,
+        key: row.key,
+        title: row.title,
+        summary: row.summary,
+        char_count: row.char_count,
+        section_count: sections.length,
+        author_bot: row.author_bot ?? null,
+        item_ref: row.item_ref ?? null,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        estimated_saved_chars: estimatePointerSavings(handle, row.summary, row.char_count)
+      }
+      const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8') + 1
+      if (entries.length > 0 && bytesUsed + itemBytes > MAX_TOOL_PAYLOAD_BYTES) {
+        truncatedByBudget = true
+        break
+      }
+      if (entries.length === 0 && bytesUsed + itemBytes > MAX_TOOL_PAYLOAD_BYTES) {
+        item.summary = `${truncateUtf8ToBytes(item.summary, 4096)}...`
+        truncatedByBudget = true
+      }
+      entries.push(item)
+      bytesUsed += Buffer.byteLength(JSON.stringify(item), 'utf8') + 1
+    }
+
+    const hasMore = offset + entries.length < agg.total_entries
+    return {
+      scope,
+      count: entries.length,
+      total_count: agg.total_entries,
+      offset,
+      has_more: hasMore,
+      next_offset: hasMore ? offset + entries.length : null,
+      truncated_by_budget: truncatedByBudget,
+      entries
+    }
+  }
+
+  getEntry(params) {
+    assertPlainObject(params, 'ctx_get arguments')
+    assertAllowedKeys(params, ['handle', 'section', 'offset', 'max_chars'], 'ctx_get')
+
+    const { scope, key } = parseHandle(params.handle)
+    const maxChars = clampMaxChars(params.max_chars)
+    const relOffset =
+      params.offset === undefined
+        ? 0
+        : assertSafeIntegerRange(params.offset, 'offset', 0, Number.MAX_SAFE_INTEGER)
+
+    let sectionQuery = null
+    if (params.section !== undefined) {
+      if (typeof params.section === 'number') {
+        if (!Number.isSafeInteger(params.section) || params.section < 1) {
+          throw createStoreError('INVALID_PARAMS', 'Field "section" number must be a positive integer >= 1')
+        }
+        sectionQuery = { kind: 'index', value: params.section }
+      } else if (typeof params.section === 'string') {
+        const trimmed = params.section.trim()
+        if (!trimmed) {
+          throw createStoreError('INVALID_PARAMS', 'Field "section" string must be non-empty')
+        }
+        sectionQuery = { kind: 'heading', value: trimmed }
+      } else {
+        throw createStoreError('INVALID_PARAMS', 'Field "section" must be a positive integer or a non-empty string')
+      }
+    }
+
+    if (this.missingReadonlyDb || !this.#hasTable('entries')) {
+      throw createStoreError('NOT_FOUND', `Entry not found: ${formatHandle(scope, key)}`, {
+        error_code: 'NOT_FOUND',
+        handle: formatHandle(scope, key)
+      })
+    }
+
+    const row = this.db
+      .prepare(
+        `SELECT id, scope, key, title, summary, content, sections_json, char_count,
+                author_bot, item_ref, created_at, updated_at
+         FROM entries
+         WHERE scope = ? AND key = ?`
+      )
+      .get(scope, key)
+
+    if (!row) {
+      throw createStoreError('NOT_FOUND', `Entry not found: ${formatHandle(scope, key)}`, {
+        error_code: 'NOT_FOUND',
+        handle: formatHandle(scope, key)
+      })
+    }
+
+    const content = String(row.content || '')
+    const sections = parseMarkdownSections(content)
+    const handle = formatHandle(row.scope, row.key)
+
+    let targetStart = 0
+    let targetEnd = content.length
+    let selectedSection = null
+
+    if (sectionQuery) {
+      if (sectionQuery.kind === 'index') {
+        const found = sections.find((s) => s.index === sectionQuery.value)
+        if (!found) {
+          throw createStoreError(
+            'SECTION_NOT_FOUND',
+            `Section ${sectionQuery.value} not found in ${handle} (available: 1..${sections.length})`,
+            { error_code: 'SECTION_NOT_FOUND', handle, section: sectionQuery.value, total_sections: sections.length }
+          )
+        }
+        selectedSection = found
+      } else {
+        const found = sections.find((s) => findCaseInsensitiveUtf16Index(String(s.heading || ''), sectionQuery.value) >= 0)
+        if (!found) {
+          throw createStoreError(
+            'SECTION_NOT_FOUND',
+            `Section matching "${sectionQuery.value}" not found in ${handle}`,
+            { error_code: 'SECTION_NOT_FOUND', handle, section: sectionQuery.value }
+          )
+        }
+        selectedSection = found
+      }
+      targetStart = selectedSection.start
+      targetEnd = selectedSection.end
+    }
+
+    const sectionLength = targetEnd - targetStart
+    let sliceStart = Math.min(targetEnd, targetStart + relOffset)
+    if (
+      sliceStart > targetStart &&
+      sliceStart < targetEnd &&
+      isLowSurrogate(content.charCodeAt(sliceStart)) &&
+      isHighSurrogate(content.charCodeAt(sliceStart - 1))
+    ) {
+      sliceStart += 1
+    }
+
+    if (sliceStart < targetEnd) {
+      const nextCodePoint = content.codePointAt(sliceStart)
+      const minRequired = nextCodePoint !== undefined && nextCodePoint > 0xffff ? 2 : 1
+      if (maxChars < minRequired) {
+        throw createStoreError(
+          'BUDGET_TOO_SMALL',
+          `max_chars=${maxChars} is too small for the next Unicode code point at offset ${sliceStart - targetStart} (requires at least ${minRequired} UTF-16 code units)`,
+          {
+            error_code: 'BUDGET_TOO_SMALL',
+            handle,
+            offset: sliceStart - targetStart,
+            requested_max_chars: maxChars,
+            min_required_chars: minRequired
+          }
+        )
+      }
+    }
+
+    const sliceEnd = Math.min(targetEnd, sliceStart + maxChars)
+    let sliced = safeSliceRange(content, sliceStart, sliceEnd)
+
+    // Ensure returned text + metadata fits safely inside MAX_TOOL_PAYLOAD_BYTES UTF-8.
+    const maxTextBytes = 16 * 1024
+    if (Buffer.byteLength(sliced.text, 'utf8') > maxTextBytes) {
+      const fitted = truncateUtf8ToBytes(sliced.text, maxTextBytes)
+      sliced = { start: sliced.start, end: sliced.start + fitted.length, text: fitted }
+    }
+
+    const hasMore = sliced.end < targetEnd
+    const nextOffset = hasMore ? sliced.end - targetStart : null
+    const truncationNotice = hasMore
+      ? `Truncated output (${sliced.text.length} of ${sectionLength} chars shown; max_chars=${maxChars}). Call ctx_get with offset=${nextOffset} to continue.`
+      : null
+
+    const sectionView = capSectionsForResponse(sections, MAX_SECTIONS_RESPONSE_BYTES)
+    const summaryPreview = truncateUtf8ToBytes(String(row.summary || ''), 2048)
+    const selectedSectionPreview = selectedSection
+      ? { ...selectedSection, heading: truncateHeadingPreview(selectedSection.heading) }
+      : null
+
+    return {
+      handle,
+      scope: row.scope,
+      key: row.key,
+      title: row.title,
+      summary: summaryPreview,
+      text: sliced.text,
+      offset: sliced.start - targetStart,
+      returned_chars: sliced.text.length,
+      total_chars: row.char_count,
+      section_chars: sectionLength,
+      selected_section: selectedSectionPreview,
+      truncated: hasMore,
+      next_offset: nextOffset,
+      truncation_notice: truncationNotice,
+      sections: sectionView.sections,
+      total_sections: sectionView.total_sections,
+      sections_truncated: sectionView.sections_truncated,
+      author_bot: row.author_bot ?? null,
+      item_ref: row.item_ref ?? null,
+      updated_at: row.updated_at
+    }
+  }
+
+  searchEntries(params) {
+    assertPlainObject(params, 'ctx_search arguments')
+    assertAllowedKeys(params, ['scope', 'query', 'limit'], 'ctx_search')
+
+    const query = assertNonEmptyString(params.query, 'query', MAX_QUERY_CHARS)
+    const scope = params.scope === undefined ? null : validateScope(params.scope)
+    const limit = params.limit === undefined ? 10 : assertSafeIntegerRange(params.limit, 'limit', 1, 50)
+
+    if (this.missingReadonlyDb || !this.#hasTable('entries')) {
+      return { query, scope, count: 0, mode: 'empty', truncated_by_budget: false, hits: [] }
+    }
+
+    const needsLiteral = queryNeedsLiteralSearch(query)
+    let ftsRows = []
+    let literalRows = []
+
+    const ftsQuery = escapeFtsQuery(query)
+    if (ftsQuery && this.#hasTable('entries_fts')) {
+      try {
+        ftsRows = scope
+          ? this.db
+              .prepare(
+                `SELECT e.scope, e.key, e.title, e.summary, e.content, e.sections_json, e.char_count, e.updated_at
+                 FROM entries_fts f
+                 JOIN entries e ON e.id = f.entry_id
+                 WHERE entries_fts MATCH ? AND e.scope = ?
+                 ORDER BY bm25(entries_fts), e.updated_at DESC
+                 LIMIT ?`
+              )
+              .all(ftsQuery, scope, limit)
+          : this.db
+              .prepare(
+                `SELECT e.scope, e.key, e.title, e.summary, e.content, e.sections_json, e.char_count, e.updated_at
+                 FROM entries_fts f
+                 JOIN entries e ON e.id = f.entry_id
+                 WHERE entries_fts MATCH ?
+                 ORDER BY bm25(entries_fts), e.updated_at DESC
+                 LIMIT ?`
+              )
+              .all(ftsQuery, limit)
+      } catch {
+        ftsRows = []
+      }
+    }
+
+    if (needsLiteral || ftsRows.length === 0) {
+      const likeArg = `%${escapeLikePattern(query)}%`
+      literalRows = scope
+        ? this.db
+            .prepare(
+              `SELECT scope, key, title, summary, content, sections_json, char_count, updated_at
+               FROM entries
+               WHERE scope = ? AND (
+                 title LIKE ? ESCAPE '\\' OR
+                 summary LIKE ? ESCAPE '\\' OR
+                 content LIKE ? ESCAPE '\\' OR
+                 key LIKE ? ESCAPE '\\'
+               )
+               ORDER BY updated_at DESC
+               LIMIT ?`
+            )
+            .all(scope, likeArg, likeArg, likeArg, likeArg, limit)
+        : this.db
+            .prepare(
+              `SELECT scope, key, title, summary, content, sections_json, char_count, updated_at
+               FROM entries
+               WHERE (
+                 title LIKE ? ESCAPE '\\' OR
+                 summary LIKE ? ESCAPE '\\' OR
+                 content LIKE ? ESCAPE '\\' OR
+                 key LIKE ? ESCAPE '\\' OR
+                 scope LIKE ? ESCAPE '\\'
+               )
+               ORDER BY updated_at DESC
+               LIMIT ?`
+            )
+            .all(likeArg, likeArg, likeArg, likeArg, likeArg, limit)
+    }
+
+    const merged = []
+    const seen = new Set()
+    const pushUnique = (row, matchKind) => {
+      const idKey = `${row.scope}\0${row.key}`
+      if (seen.has(idKey)) return
+      seen.add(idKey)
+      merged.push({ row, matchKind })
+    }
+
+    for (const row of literalRows) pushUnique(row, 'literal')
+    for (const row of ftsRows) pushUnique(row, 'fts5')
+
+    const finalRows = merged.slice(0, limit)
+    const mode =
+      literalRows.length > 0 && ftsRows.length > 0
+        ? 'hybrid'
+        : literalRows.length > 0
+          ? 'literal'
+          : ftsRows.length > 0
+            ? 'fts5'
+            : 'empty'
+
+    const hits = []
+    let bytesUsed = 256
+    let truncatedByBudget = false
+
+    for (const { row } of finalRows) {
+      const { matchedSection, snippet } = buildSnippet(row, query)
+      const hit = {
+        handle: formatHandle(row.scope, row.key),
+        scope: row.scope,
+        key: row.key,
+        title: row.title,
+        matched_section: matchedSection,
+        snippet,
+        char_count: row.char_count,
+        updated_at: row.updated_at
+      }
+      const hitBytes = Buffer.byteLength(JSON.stringify(hit), 'utf8') + 1
+      if (hits.length > 0 && bytesUsed + hitBytes > MAX_TOOL_PAYLOAD_BYTES) {
+        truncatedByBudget = true
+        break
+      }
+      hits.push(hit)
+      bytesUsed += hitBytes
+    }
+
+    return {
+      query,
+      scope,
+      mode,
+      count: hits.length,
+      truncated_by_budget: truncatedByBudget,
+      hits
+    }
+  }
+
+  getSsot(scopeOrParams) {
+    let scopeParam
+    let listOffset = 0
+    let listLimit = MAX_SSOT_LIST_ITEMS
+
+    if (isPlainObject(scopeOrParams)) {
+      assertAllowedKeys(scopeOrParams, ['scope', 'list_offset', 'list_limit'], 'ctx_ssot_get')
+      scopeParam = scopeOrParams.scope
+      if (scopeOrParams.list_offset !== undefined) {
+        listOffset = assertSafeIntegerRange(scopeOrParams.list_offset, 'list_offset', 0, Number.MAX_SAFE_INTEGER)
+      }
+      if (scopeOrParams.list_limit !== undefined) {
+        listLimit = assertSafeIntegerRange(scopeOrParams.list_limit, 'list_limit', 1, MAX_SSOT_LIST_ITEMS)
+      }
+    } else {
+      scopeParam = scopeOrParams
+    }
+    const scope = validateScope(scopeParam)
+
+    if (this.missingReadonlyDb || !this.#hasTable('ssot')) {
+      return capSsotForResponse(
+        {
+          scope,
+          exists: false,
+          version: 0,
+          goal: '',
+          decisions: [],
+          constraints: [],
+          open_questions: [],
+          updated_at: 0
+        },
+        listOffset,
+        listLimit
+      )
+    }
+    const row = this.db
+      .prepare(
+        `SELECT scope, goal, decisions_json, constraints_json, open_questions_json, updated_at, version
+         FROM ssot
+         WHERE scope = ?`
+      )
+      .get(scope)
+
+    if (!row) {
+      return capSsotForResponse(
+        {
+          scope,
+          exists: false,
+          version: 0,
+          goal: '',
+          decisions: [],
+          constraints: [],
+          open_questions: [],
+          updated_at: 0
+        },
+        listOffset,
+        listLimit
+      )
+    }
+
+    return capSsotForResponse(
+      {
+        scope: row.scope,
+        exists: true,
+        version: row.version,
+        goal: row.goal,
+        decisions: parseJsonArray(row.decisions_json),
+        constraints: parseJsonArray(row.constraints_json),
+        open_questions: parseJsonArray(row.open_questions_json),
+        updated_at: row.updated_at
+      },
+      listOffset,
+      listLimit
+    )
+  }
+
+  listSsots() {
+    if (this.missingReadonlyDb || !this.#hasTable('ssot')) {
+      return []
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT scope, goal, decisions_json, constraints_json, open_questions_json, updated_at, version
+         FROM ssot
+         ORDER BY updated_at DESC`
+      )
+      .all()
+
+    return rows.map((row) => ({
+      scope: row.scope,
+      exists: true,
+      version: row.version,
+      goal: row.goal,
+      decisions: parseJsonArray(row.decisions_json),
+      constraints: parseJsonArray(row.constraints_json),
+      open_questions: parseJsonArray(row.open_questions_json),
+      updated_at: row.updated_at
+    }))
+  }
+
+  listScopes() {
+    if (this.missingReadonlyDb) return []
+    const scopeSet = new Set()
+    if (this.#hasTable('entries')) {
+      for (const row of this.db.prepare('SELECT DISTINCT scope FROM entries').all()) {
+        scopeSet.add(row.scope)
+      }
+    }
+    if (this.#hasTable('ssot')) {
+      for (const row of this.db.prepare('SELECT DISTINCT scope FROM ssot').all()) {
+        scopeSet.add(row.scope)
+      }
+    }
+    return Array.from(scopeSet).sort()
+  }
+
+  patchSsot(params) {
+    this.#assertWritable()
+    assertPlainObject(params, 'ctx_ssot_patch arguments')
+    assertAllowedKeys(
+      params,
+      [
+        'scope',
+        'expected_version',
+        'goal',
+        'add_decisions',
+        'remove_decisions',
+        'add_constraints',
+        'remove_constraints',
+        'add_open_questions',
+        'remove_open_questions'
+      ],
+      'ctx_ssot_patch'
+    )
+
+    const scope = validateScope(params.scope)
+    if (params.expected_version === undefined || params.expected_version === null) {
+      throw createStoreError(
+        'INVALID_PARAMS',
+        'Field "expected_version" is required and must be a non-negative integer (use 0 when creating a new SSOT)'
+      )
+    }
+    const expectedVersion = assertSafeIntegerRange(
+      params.expected_version,
+      'expected_version',
+      0,
+      Number.MAX_SAFE_INTEGER
+    )
+
+    let nextGoalParam
+    if (params.goal !== undefined) {
+      if (typeof params.goal !== 'string') {
+        throw createStoreError('INVALID_PARAMS', 'Field "goal" must be a string')
+      }
+      if (codePointLength(params.goal) > MAX_SSOT_GOAL_CHARS) {
+        throw createStoreError(
+          'INVALID_PARAMS',
+          `Field "goal" exceeds max length of ${MAX_SSOT_GOAL_CHARS} characters`
+        )
+      }
+      nextGoalParam = params.goal
+    }
+
+    const addDecisions = assertStringArray(params.add_decisions, 'add_decisions', MAX_SSOT_ITEM_CHARS, MAX_SSOT_LIST_ITEMS)
+    // Allow removing legacy oversized items (> MAX_SSOT_ITEM_CHARS) so historical SSOTs can always be cleaned up.
+    const removeDecisions = assertStringArray(params.remove_decisions, 'remove_decisions', MAX_CONTENT_CHARS, MAX_SSOT_LIST_ITEMS)
+    const addConstraints = assertStringArray(params.add_constraints, 'add_constraints', MAX_SSOT_ITEM_CHARS, MAX_SSOT_LIST_ITEMS)
+    const removeConstraints = assertStringArray(params.remove_constraints, 'remove_constraints', MAX_CONTENT_CHARS, MAX_SSOT_LIST_ITEMS)
+    const addOpenQuestions = assertStringArray(params.add_open_questions, 'add_open_questions', MAX_SSOT_ITEM_CHARS, MAX_SSOT_LIST_ITEMS)
+    const removeOpenQuestions = assertStringArray(params.remove_open_questions, 'remove_open_questions', MAX_CONTENT_CHARS, MAX_SSOT_LIST_ITEMS)
+
+    const applyListPatch = (current, toAdd, toRemove, fieldName) => {
+      const removeSet = new Set(toRemove ?? [])
+      const next = current.filter((item) => !removeSet.has(item))
+      const seen = new Set(next)
+      if (toAdd) {
+        for (const val of toAdd) {
+          if (!seen.has(val)) {
+            seen.add(val)
+            next.push(val)
+          }
+        }
+      }
+      // Allow legacy oversized SSOT lists (>100 items) to stay same size or shrink monotonically so they can be cleaned up.
+      const limit = current.length > MAX_SSOT_LIST_ITEMS ? current.length : MAX_SSOT_LIST_ITEMS
+      if (next.length > limit) {
+        throw createStoreError(
+          'INVALID_PARAMS',
+          `SSOT "${fieldName}" exceeds max item count of ${MAX_SSOT_LIST_ITEMS}`
+        )
+      }
+      return next
+    }
+
+    return runWithBusyRetry(() => {
+      this.db.exec('BEGIN IMMEDIATE')
+      try {
+        const existing = this.db
+          .prepare(
+            `SELECT scope, goal, decisions_json, constraints_json, open_questions_json, updated_at, version
+             FROM ssot
+             WHERE scope = ?`
+          )
+          .get(scope)
+
+        const currentVersion = existing ? existing.version : 0
+        if (currentVersion !== expectedVersion) {
+          throw createStoreError(
+            'VERSION_CONFLICT',
+            `SSOT version conflict for scope "${scope}": expected version ${expectedVersion}, but current version is ${currentVersion}`,
+            {
+              error_code: 'VERSION_CONFLICT',
+              scope,
+              expected_version: expectedVersion,
+              current_version: currentVersion
+            }
+          )
+        }
+
+        const goal = nextGoalParam !== undefined ? nextGoalParam : existing ? existing.goal : ''
+        const decisions = applyListPatch(
+          existing ? parseJsonArray(existing.decisions_json) : [],
+          addDecisions,
+          removeDecisions,
+          'decisions'
+        )
+        const constraints = applyListPatch(
+          existing ? parseJsonArray(existing.constraints_json) : [],
+          addConstraints,
+          removeConstraints,
+          'constraints'
+        )
+        const openQuestions = applyListPatch(
+          existing ? parseJsonArray(existing.open_questions_json) : [],
+          addOpenQuestions,
+          removeOpenQuestions,
+          'open_questions'
+        )
+
+        const nextVersion = currentVersion + 1
+        const now = Date.now()
+
+        if (existing) {
+          this.db
+            .prepare(
+              `UPDATE ssot
+               SET goal = ?, decisions_json = ?, constraints_json = ?, open_questions_json = ?,
+                   updated_at = ?, version = ?
+               WHERE scope = ?`
+            )
+            .run(
+              goal,
+              JSON.stringify(decisions),
+              JSON.stringify(constraints),
+              JSON.stringify(openQuestions),
+              now,
+              nextVersion,
+              scope
+            )
+        } else {
+          this.db
+            .prepare(
+              `INSERT INTO ssot (
+                 scope, goal, decisions_json, constraints_json, open_questions_json, updated_at, version
+               ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+            )
+            .run(
+              scope,
+              goal,
+              JSON.stringify(decisions),
+              JSON.stringify(constraints),
+              JSON.stringify(openQuestions),
+              now,
+              nextVersion
+            )
+        }
+
+        this.db.exec('COMMIT')
+
+        // Fixed-size compact write confirmation (independent of legacy long goal or large lists).
+        return {
+          scope,
+          exists: true,
+          version: nextVersion,
+          updated_at: now,
+          goal_chars: goal.length,
+          decision_count: decisions.length,
+          constraint_count: constraints.length,
+          open_question_count: openQuestions.length
+        }
+      } catch (err) {
+        this.#safeRollback()
+        throw err
+      }
+    })
+  }
+}
+
+export function openStore(options = {}) {
+  return new ContextHubStore(options)
+}

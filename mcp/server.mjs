@@ -1,0 +1,1139 @@
+#!/usr/bin/env node
+import fs from 'node:fs'
+import process from 'node:process'
+import { fileURLToPath } from 'node:url'
+import {
+  createStoreError,
+  DEFAULT_MAX_CHARS,
+  HARD_MAX_CHARS,
+  MAX_AUTHOR_CHARS,
+  MAX_CONTENT_CHARS,
+  MAX_ITEM_REF_CHARS,
+  MAX_KEY_CHARS,
+  MAX_QUERY_CHARS,
+  MAX_SCOPE_CHARS,
+  MAX_SSOT_GOAL_CHARS,
+  MAX_SSOT_ITEM_CHARS,
+  MAX_SSOT_LIST_ITEMS,
+  MAX_SUMMARY_CHARS,
+  MAX_TITLE_CHARS,
+  openStore,
+  safeSliceRange
+} from './store.mjs'
+
+export const SERVER_INFO = {
+  name: 'bots-context-hub',
+  version: '0.1.0'
+}
+
+export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2024-11-05']
+export const LATEST_PROTOCOL_VERSION = '2025-06-18'
+
+export const MAX_HEADER_BYTES = 4096
+export const MAX_FRAME_BYTES = 2 * 1024 * 1024
+export const MAX_BUFFER_BYTES = 4 * 1024 * 1024
+export const MAX_RESPONSE_FRAME_BYTES = 64 * 1024
+export const MAX_REQUEST_ID_BYTES = 256
+export const MAX_BATCH_SIZE = 16
+
+const MUTATING_TOOLS = new Set(['ctx_put', 'ctx_ssot_patch'])
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true })
+
+export const TOOLS = [
+  {
+    name: 'ctx_put',
+    description:
+      'Store or update a shared context document in SQLite and return a compact ctx://<scope>/<key> receipt, section table of contents, and estimated saved chars.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Logical scope / project / group namespace (no "/").' },
+        key: { type: 'string', minLength: 1, maxLength: MAX_KEY_CHARS, description: 'Unique document key within the scope.' },
+        title: { type: 'string', minLength: 1, maxLength: MAX_TITLE_CHARS, description: 'Human-readable document title.' },
+        summary: { type: 'string', minLength: 1, maxLength: MAX_SUMMARY_CHARS, description: 'Concise summary returned in ctx_index.' },
+        content: { type: 'string', maxLength: MAX_CONTENT_CHARS, description: 'Full Markdown or plain-text document content.' },
+        author_bot: { type: 'string', minLength: 1, maxLength: MAX_AUTHOR_CHARS, description: 'Optional bot identifier that authored the entry.' },
+        item_ref: { type: 'string', minLength: 1, maxLength: MAX_ITEM_REF_CHARS, description: 'Optional item or ticket reference (e.g., Item 26).' }
+      },
+      required: ['scope', 'key', 'title', 'summary', 'content'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'ctx_index',
+    description:
+      'List stored context entry handles, titles, summaries, char counts, section counts, authors, and timestamps without returning full document content.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Optional scope filter.' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum number of entries to return (default 50).' },
+        offset: { type: 'integer', minimum: 0, description: 'Optional pagination offset (default 0).' }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'ctx_get',
+    description:
+      'Fetch content from a ctx://<scope>/<key> handle by 1-based section integer, heading keyword string, or character offset with hard output budget truncation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        handle: { type: 'string', minLength: 1, description: 'Document handle in ctx://<scope>/<key> format.' },
+        section: {
+          oneOf: [{ type: 'integer', minimum: 1 }, { type: 'string', minLength: 1 }],
+          description: 'Optional 1-based section integer or heading keyword string (strings are always matched against heading text).'
+        },
+        offset: { type: 'integer', minimum: 0, description: 'Optional UTF-16 character offset within the document or selected section.' },
+        max_chars: {
+          type: 'integer',
+          minimum: 1,
+          maximum: HARD_MAX_CHARS,
+          description: `Maximum characters to return (default ${DEFAULT_MAX_CHARS}, hard cap ${HARD_MAX_CHARS}).`
+        }
+      },
+      required: ['handle'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'ctx_search',
+    description:
+      'Search across stored context documents (FTS5 + literal CJK/symbol search with deduplication and exact-match priority), returning handles, section hints, and <= 400 char snippets.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Optional scope filter.' },
+        query: { type: 'string', minLength: 1, maxLength: MAX_QUERY_CHARS, description: 'Search query (supports Chinese, English, punctuation, slashes).' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum hits to return (default 10).' }
+      },
+      required: ['query'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'ctx_ssot_get',
+    description: 'Read the Single Source of Truth (SSOT) record for a scope (version, goal, decisions, constraints, open_questions, updated_at).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Target scope name.' },
+        list_offset: { type: 'integer', minimum: 0, description: 'Optional list slice offset for large SSOT arrays.' },
+        list_limit: { type: 'integer', minimum: 1, maximum: MAX_SSOT_LIST_ITEMS, description: 'Optional list slice limit.' }
+      },
+      required: ['scope'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'ctx_ssot_patch',
+    description:
+      'Update a scope SSOT with mandatory optimistic locking (expected_version required; use 0 for initial creation) and return a compact fixed-size confirmation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Target scope name.' },
+        expected_version: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Required expected current version for optimistic lock check (pass 0 when creating a new SSOT).'
+        },
+        goal: { type: 'string', maxLength: MAX_SSOT_GOAL_CHARS, description: 'Replace the current goal text.' },
+        add_decisions: { type: 'array', maxItems: MAX_SSOT_LIST_ITEMS, items: { type: 'string', minLength: 1, maxLength: MAX_SSOT_ITEM_CHARS } },
+        remove_decisions: { type: 'array', maxItems: MAX_SSOT_LIST_ITEMS, items: { type: 'string', minLength: 1 } },
+        add_constraints: { type: 'array', maxItems: MAX_SSOT_LIST_ITEMS, items: { type: 'string', minLength: 1, maxLength: MAX_SSOT_ITEM_CHARS } },
+        remove_constraints: { type: 'array', maxItems: MAX_SSOT_LIST_ITEMS, items: { type: 'string', minLength: 1 } },
+        add_open_questions: { type: 'array', maxItems: MAX_SSOT_LIST_ITEMS, items: { type: 'string', minLength: 1, maxLength: MAX_SSOT_ITEM_CHARS } },
+        remove_open_questions: { type: 'array', maxItems: MAX_SSOT_LIST_ITEMS, items: { type: 'string', minLength: 1 } }
+      },
+      required: ['scope', 'expected_version'],
+      additionalProperties: false
+    }
+  }
+]
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isValidMcpRequestId(id) {
+  if (typeof id === 'number') {
+    return Number.isSafeInteger(id)
+  }
+  if (typeof id === 'string') {
+    return id.length > 0 && Buffer.byteLength(id, 'utf8') <= MAX_REQUEST_ID_BYTES
+  }
+  return false
+}
+
+function safeFallbackId(id) {
+  return isValidMcpRequestId(id) ? id : null
+}
+
+export function callTool(store, name, args) {
+  const safeArgs = args === undefined ? {} : args
+  if (!isPlainObject(safeArgs)) {
+    throw createStoreError('INVALID_PARAMS', 'Tool arguments must be a JSON object')
+  }
+  switch (name) {
+    case 'ctx_put':
+      return store.putEntry(safeArgs)
+    case 'ctx_index':
+      return store.listIndex(safeArgs)
+    case 'ctx_get':
+      return store.getEntry(safeArgs)
+    case 'ctx_search':
+      return store.searchEntries(safeArgs)
+    case 'ctx_ssot_get':
+      return store.getSsot(safeArgs)
+    case 'ctx_ssot_patch':
+      return store.patchSsot(safeArgs)
+    default:
+      throw createStoreError('UNKNOWN_TOOL', `Unknown tool: ${name}`)
+  }
+}
+
+export function createSessionState() {
+  return {
+    state: 'uninitialized', // 'uninitialized' | 'initializing' | 'ready'
+    negotiatedProtocolVersion: '2024-11-05'
+  }
+}
+
+function supportsStructuredContent(protocolVersion) {
+  return typeof protocolVersion === 'string' && protocolVersion >= '2025-06-18'
+}
+
+function encodeWireFrame(payload, framing) {
+  const json = JSON.stringify(payload)
+  if (framing === 'content-length') {
+    const bodyBytes = Buffer.byteLength(json, 'utf8')
+    return Buffer.from(`Content-Length: ${bodyBytes}\r\n\r\n${json}`, 'utf8')
+  }
+  return Buffer.from(`${json}\n`, 'utf8')
+}
+
+function buildToolSuccessEnvelope(id, resultObj, useStructured) {
+  const text = JSON.stringify(resultObj)
+  const res = { content: [{ type: 'text', text }] }
+  if (useStructured) {
+    res.structuredContent = resultObj
+  }
+  return { jsonrpc: '2.0', id, result: res }
+}
+
+/**
+ * Dynamically fit a read-tool result inside the exact encoded stdout wire frame budget,
+ * accounting for JSON escape expansion (e.g. \t, "), dual content+structuredContent, request ID, and framing header.
+ */
+function fitToolResultToWireBudget(toolName, id, resultObj, useStructured, framing, maxBytes) {
+  let envelope = buildToolSuccessEnvelope(id, resultObj, useStructured)
+  if (encodeWireFrame(envelope, framing).length <= maxBytes) {
+    return envelope
+  }
+
+  const fits = (candidate) => {
+    const env = buildToolSuccessEnvelope(id, candidate, useStructured)
+    return encodeWireFrame(env, framing).length <= maxBytes
+  }
+
+  if (toolName === 'ctx_get') {
+    const working = { ...resultObj }
+    // First shrink sections/summary if they alone consume too much budget.
+    if (!fits({ ...working, text: '' })) {
+      working.sections = []
+      working.sections_truncated = working.total_sections > 0
+      working.summary = ''
+    }
+    const origText = String(working.text || '')
+    let lo = 0
+    let hi = origText.length
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2)
+      const sliced = safeSliceRange(origText, 0, mid).text
+      const nextOff = working.offset + sliced.length
+      const cand = {
+        ...working,
+        text: sliced,
+        returned_chars: sliced.length,
+        truncated: true,
+        next_offset: nextOff,
+        truncation_notice: `Truncated to fit wire budget (${sliced.length} of ${working.section_chars} chars shown). Call ctx_get with offset=${nextOff} to continue.`
+      }
+      if (fits(cand)) {
+        lo = mid
+      } else {
+        hi = mid - 1
+      }
+    }
+    const finalText = safeSliceRange(origText, 0, lo).text
+    const nextOff = working.offset + finalText.length
+    const finalObj = {
+      ...working,
+      text: finalText,
+      returned_chars: finalText.length,
+      truncated: true,
+      next_offset: nextOff,
+      truncation_notice: `Truncated to fit wire budget (${finalText.length} of ${working.section_chars} chars shown). Call ctx_get with offset=${nextOff} to continue.`
+    }
+    return buildToolSuccessEnvelope(id, finalObj, useStructured)
+  }
+
+  if (toolName === 'ctx_index') {
+    const entries = Array.isArray(resultObj.entries) ? resultObj.entries.slice() : []
+    while (entries.length > 1) {
+      entries.pop()
+      const cand = {
+        ...resultObj,
+        entries,
+        count: entries.length,
+        has_more: true,
+        next_offset: resultObj.offset + entries.length,
+        truncated_by_budget: true
+      }
+      if (fits(cand)) return buildToolSuccessEnvelope(id, cand, useStructured)
+    }
+    if (entries.length === 1) {
+      const single = { ...entries[0] }
+      let lo = 0
+      let hi = String(single.summary || '').length
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2)
+        const candEntry = { ...single, summary: `${safeSliceRange(single.summary, 0, mid).text}...` }
+        const cand = {
+          ...resultObj,
+          entries: [candEntry],
+          count: 1,
+          has_more: resultObj.offset + 1 < resultObj.total_count,
+          next_offset: resultObj.offset + 1 < resultObj.total_count ? resultObj.offset + 1 : null,
+          truncated_by_budget: true
+        }
+        if (fits(cand)) lo = mid
+        else hi = mid - 1
+      }
+      const finalEntry = { ...single, summary: `${safeSliceRange(single.summary, 0, lo).text}...` }
+      const hasMore = resultObj.offset + 1 < resultObj.total_count
+      return buildToolSuccessEnvelope(
+        id,
+        {
+          ...resultObj,
+          entries: [finalEntry],
+          count: 1,
+          has_more: hasMore,
+          next_offset: hasMore ? resultObj.offset + 1 : null,
+          truncated_by_budget: true
+        },
+        useStructured
+      )
+    }
+  }
+
+  if (toolName === 'ctx_search') {
+    const hits = Array.isArray(resultObj.hits) ? resultObj.hits.slice() : []
+    while (hits.length > 1) {
+      hits.pop()
+      const cand = { ...resultObj, hits, count: hits.length, truncated_by_budget: true }
+      if (fits(cand)) return buildToolSuccessEnvelope(id, cand, useStructured)
+    }
+    if (hits.length === 1) {
+      const single = { ...hits[0], snippet: safeSliceRange(String(hits[0].snippet || ''), 0, 120).text }
+      const cand = { ...resultObj, hits: [single], count: 1, truncated_by_budget: true }
+      if (fits(cand)) return buildToolSuccessEnvelope(id, cand, useStructured)
+    }
+  }
+
+  if (toolName === 'ctx_ssot_get') {
+    const working = {
+      ...resultObj,
+      decisions: Array.isArray(resultObj.decisions) ? resultObj.decisions.slice() : [],
+      constraints: Array.isArray(resultObj.constraints) ? resultObj.constraints.slice() : [],
+      open_questions: Array.isArray(resultObj.open_questions) ? resultObj.open_questions.slice() : [],
+      truncated_by_budget: true
+    }
+    for (const key of ['open_questions', 'constraints', 'decisions']) {
+      while (working[key].length > 0 && !fits(working)) {
+        working[key].pop()
+      }
+    }
+    if (!fits(working) && typeof working.goal === 'string' && working.goal.length > 0) {
+      const origGoal = working.goal
+      let lo = 0
+      let hi = origGoal.length
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2)
+        const cand = { ...working, goal: `${safeSliceRange(origGoal, 0, mid).text}...` }
+        if (fits(cand)) lo = mid
+        else hi = mid - 1
+      }
+      working.goal = `${safeSliceRange(origGoal, 0, lo).text}...`
+    }
+    return buildToolSuccessEnvelope(id, working, useStructured)
+  }
+
+  return envelope
+}
+
+export function handleJsonRpcMessage(store, message, session = createSessionState(), options = {}) {
+  const framing = options.framing ?? 'ndjson'
+  const maxResponseFrameBytes = options.maxResponseFrameBytes ?? MAX_RESPONSE_FRAME_BYTES
+
+  if (!isPlainObject(message) || message.jsonrpc !== '2.0') {
+    const rawId =
+      isPlainObject(message) && Object.prototype.hasOwnProperty.call(message, 'id')
+        ? safeFallbackId(message.id)
+        : null
+    return {
+      jsonrpc: '2.0',
+      id: rawId,
+      error: { code: -32600, message: 'Invalid Request: expected JSON-RPC 2.0 object' }
+    }
+  }
+
+  const hasId = Object.prototype.hasOwnProperty.call(message, 'id')
+  if (hasId && !isValidMcpRequestId(message.id)) {
+    return {
+      jsonrpc: '2.0',
+      id: null,
+      error: {
+        code: -32600,
+        message: `Invalid Request: id must be a non-empty string (<= ${MAX_REQUEST_ID_BYTES} bytes) or safe integer`
+      }
+    }
+  }
+
+  const id = hasId ? message.id : null
+  const method = message.method
+  if (typeof method !== 'string' || method.trim().length === 0) {
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32600, message: 'Invalid Request: method must be a non-empty string' }
+    }
+  }
+
+  const hasParams = Object.prototype.hasOwnProperty.call(message, 'params') && message.params !== undefined
+  if (hasParams && !isPlainObject(message.params)) {
+    if (!hasId) return null
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32602, message: 'Invalid params: expected a JSON object' }
+    }
+  }
+  const params = hasParams ? message.params : {}
+
+  // Valid notification (no id property): handle silently without sending a response.
+  if (!hasId) {
+    if (method === 'notifications/initialized' && session.state === 'initializing') {
+      session.state = 'ready'
+    }
+    return null
+  }
+
+  try {
+    switch (method) {
+      case 'initialize': {
+        if (session.state !== 'uninitialized') {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32600,
+              message: 'Invalid Request: server has already been initialized'
+            }
+          }
+        }
+        if (
+          !hasParams ||
+          typeof params.protocolVersion !== 'string' ||
+          params.protocolVersion.trim().length === 0 ||
+          !isPlainObject(params.capabilities) ||
+          !isPlainObject(params.clientInfo) ||
+          typeof params.clientInfo.name !== 'string' ||
+          params.clientInfo.name.trim().length === 0 ||
+          typeof params.clientInfo.version !== 'string' ||
+          params.clientInfo.version.trim().length === 0
+        ) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32602,
+              message:
+                'Invalid params: initialize requires protocolVersion, capabilities object, and clientInfo { name, version }'
+            }
+          }
+        }
+        const requested = params.protocolVersion.trim()
+        const negotiated = SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
+          ? requested
+          : LATEST_PROTOCOL_VERSION
+        session.negotiatedProtocolVersion = negotiated
+        session.state = 'initializing'
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: negotiated,
+            capabilities: {
+              tools: { listChanged: false }
+            },
+            serverInfo: SERVER_INFO
+          }
+        }
+      }
+      case 'ping':
+        return { jsonrpc: '2.0', id, result: {} }
+      case 'tools/list': {
+        if (session.state !== 'ready') {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32002,
+              message: 'Server not ready: complete initialize and send notifications/initialized before tools/list'
+            }
+          }
+        }
+        return { jsonrpc: '2.0', id, result: { tools: TOOLS } }
+      }
+      case 'tools/call': {
+        if (session.state !== 'ready') {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32002,
+              message: 'Server not ready: complete initialize and send notifications/initialized before tools/call'
+            }
+          }
+        }
+        const toolName = params.name
+        const toolArgs = params.arguments
+        if (typeof toolName !== 'string' || !toolName.trim()) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32602, message: 'Invalid params: tools/call requires a non-empty "name"' }
+          }
+        }
+        if (toolArgs !== undefined && !isPlainObject(toolArgs)) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32602, message: 'Invalid params: tools/call "arguments" must be a JSON object' }
+          }
+        }
+        try {
+          const result = callTool(store, toolName, toolArgs ?? {})
+          const useStructured = supportsStructuredContent(session.negotiatedProtocolVersion)
+          return fitToolResultToWireBudget(
+            toolName,
+            id,
+            result,
+            useStructured,
+            framing,
+            maxResponseFrameBytes
+          )
+        } catch (toolErr) {
+          const code = toolErr?.code
+          if (code === 'UNKNOWN_TOOL' || code === 'INVALID_PARAMS') {
+            return {
+              jsonrpc: '2.0',
+              id,
+              error: {
+                code: -32602,
+                message: toolErr instanceof Error ? toolErr.message : String(toolErr),
+                ...(toolErr?.details ? { data: toolErr.details } : {})
+              }
+            }
+          }
+          const errPayload = {
+            error_code: typeof code === 'string' ? code : 'TOOL_ERROR',
+            message: toolErr instanceof Error ? toolErr.message : String(toolErr),
+            ...(toolErr?.details && typeof toolErr.details === 'object' ? toolErr.details : {})
+          }
+          const errResult = {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify(errPayload) }]
+          }
+          if (supportsStructuredContent(session.negotiatedProtocolVersion)) {
+            errResult.structuredContent = errPayload
+          }
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: errResult
+          }
+        }
+      }
+      default:
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32601, message: `Method not found: ${method}` }
+        }
+    }
+  } catch (err) {
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: {
+        code: -32603,
+        message: err instanceof Error ? err.message : String(err)
+      }
+    }
+  }
+}
+
+function isAllowedHeaderLineByte(byte) {
+  // Printable ASCII (0x21..0x7e), SP (0x20), or HTAB (0x09). No bare CR (0x0d) or other control chars.
+  return (byte >= 0x21 && byte <= 0x7e) || byte === 0x20 || byte === 0x09
+}
+
+function hasValidPendingHeaderBytes(buf) {
+  for (let i = 0; i < buf.length; i += 1) {
+    const b = buf[i]
+    if (b === 0x0a) continue
+    if (b === 0x0d) {
+      // Allow CR only when immediately followed by LF (or at the very end of buffer waiting for LF).
+      if (i + 1 < buf.length && buf[i + 1] !== 0x0a) return false
+      continue
+    }
+    if (!isAllowedHeaderLineByte(b)) return false
+  }
+  return true
+}
+
+function trimHorizontalWs(str) {
+  return str.replace(/^[ \t]+|[ \t]+$/g, '')
+}
+
+function parseStrictContentLengthHeaders(headerBuf) {
+  // Split strictly on LF (0x0a); strip at most one trailing CR (0x0d) immediately before LF,
+  // then validate every remaining byte on each line (rejecting any bare CR, control char, or non-ASCII).
+  let contentLength = null
+  let sawContentLength = false
+
+  let pos = 0
+  while (pos <= headerBuf.length) {
+    let nl = headerBuf.indexOf(0x0a, pos)
+    if (nl === -1) nl = headerBuf.length
+
+    let lineEnd = nl
+    if (lineEnd > pos && headerBuf[lineEnd - 1] === 0x0d) {
+      lineEnd -= 1
+    }
+    const lineBuf = headerBuf.subarray(pos, lineEnd)
+    pos = nl + 1
+
+    for (let i = 0; i < lineBuf.length; i += 1) {
+      if (!isAllowedHeaderLineByte(lineBuf[i])) {
+        return { ok: false, error: 'Invalid bare CR, control, or non-ASCII byte in header' }
+      }
+    }
+
+    const line = trimHorizontalWs(lineBuf.toString('ascii'))
+    if (!line) continue
+    const colonIdx = line.indexOf(':')
+    if (colonIdx <= 0) {
+      return { ok: false, error: 'Malformed header line (missing colon)' }
+    }
+    const rawName = line.slice(0, colonIdx)
+    const name = trimHorizontalWs(rawName).toLowerCase()
+    if (!/^[!#$%&'*+\-.^_`|~0-9a-z]+$/.test(name)) {
+      return { ok: false, error: `Invalid header field name: "${rawName}"` }
+    }
+    const value = trimHorizontalWs(line.slice(colonIdx + 1))
+    if (name === 'content-length') {
+      if (sawContentLength) {
+        return { ok: false, error: 'Duplicate Content-Length header' }
+      }
+      sawContentLength = true
+      if (!/^\d+$/.test(value)) {
+        return { ok: false, error: `Invalid Content-Length header value: "${value}"` }
+      }
+      const num = Number(value)
+      if (!Number.isSafeInteger(num) || num < 0) {
+        return { ok: false, error: `Out-of-range Content-Length: "${value}"` }
+      }
+      if (num > MAX_FRAME_BYTES) {
+        return {
+          ok: false,
+          error: `Frame size ${num} bytes exceeds hard limit of ${MAX_FRAME_BYTES} bytes`
+        }
+      }
+      contentLength = num
+    }
+  }
+  if (contentLength === null) {
+    return { ok: false, error: 'Missing Content-Length header' }
+  }
+  return { ok: true, contentLength }
+}
+
+function encodeTooLargeFallback(id, framing, maxResponseFrameBytes) {
+  const full = encodeWireFrame(
+    {
+      jsonrpc: '2.0',
+      id: safeFallbackId(id),
+      error: {
+        code: -32603,
+        message: `Response frame exceeds wire budget of ${maxResponseFrameBytes} UTF-8 bytes`,
+        data: {
+          error_code: 'RESPONSE_TOO_LARGE',
+          max_response_frame_bytes: maxResponseFrameBytes
+        }
+      }
+    },
+    framing
+  )
+  if (full.length <= maxResponseFrameBytes) return full
+
+  const minimal = encodeWireFrame(
+    {
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32603, message: 'Too large' }
+    },
+    framing
+  )
+  if (minimal.length <= maxResponseFrameBytes) return minimal
+  return minimal.subarray(0, Math.max(0, maxResponseFrameBytes))
+}
+
+/**
+ * Create a stdio JSON-RPC 2.0 frame reader/writer supporting both NDJSON and Content-Length framing,
+ * with exact stdout Buffer wire-frame budget, fail-closed Content-Length bad-header handling,
+ * strict MCP lifecycle state machine, and true single-listener output backpressure.
+ */
+export function startStdioServer(options = {}) {
+  const input = options.input ?? process.stdin
+  const output = options.output ?? process.stdout
+  const maxResponseFrameBytes = options.maxResponseFrameBytes ?? MAX_RESPONSE_FRAME_BYTES
+  const onFatalClose = typeof options.onFatalClose === 'function' ? options.onFatalClose : null
+  const store = options.store ?? openStore({ dbPath: options.dbPath })
+  const ownsStore = !options.store
+  const session = createSessionState()
+
+  let buffer = Buffer.alloc(0)
+  const writeQueue = []
+  let waitingForDrain = false
+  let eofSeen = false
+  let failClosedMode = false
+  let closed = false
+
+  function onDrain() {
+    waitingForDrain = false
+    flushWriteQueue()
+    if (waitingForDrain || closed) return
+    if (failClosedMode) {
+      close(true)
+      return
+    }
+    drainBuffer()
+    if (!waitingForDrain && !closed) {
+      if (eofSeen) {
+        finalizeEof()
+      } else if (typeof input.resume === 'function') {
+        input.resume()
+      }
+    }
+  }
+
+  function flushWriteQueue() {
+    if (waitingForDrain || closed) return
+    while (writeQueue.length > 0) {
+      const wireBuf = writeQueue.shift()
+      const ok = output.write(wireBuf)
+      if (!ok) {
+        waitingForDrain = true
+        if (typeof input.pause === 'function') {
+          input.pause()
+        }
+        if (typeof output.once === 'function') {
+          output.once('drain', onDrain)
+        }
+        break
+      }
+    }
+  }
+
+  function enqueuePayload(payload, framing) {
+    let wireBuf = encodeWireFrame(payload, framing)
+    if (wireBuf.length > maxResponseFrameBytes) {
+      if (Array.isArray(payload)) {
+        const shrunk = payload.slice()
+        const indicesBySize = shrunk
+          .map((item, idx) => ({ idx, size: Buffer.byteLength(JSON.stringify(item), 'utf8') }))
+          .sort((a, b) => b.size - a.size)
+
+        for (const { idx } of indicesBySize) {
+          shrunk[idx] = {
+            jsonrpc: '2.0',
+            id: safeFallbackId(shrunk[idx]?.id),
+            error: { code: -32603, message: 'RESPONSE_TOO_LARGE' }
+          }
+          wireBuf = encodeWireFrame(shrunk, framing)
+          if (wireBuf.length <= maxResponseFrameBytes) break
+        }
+        if (wireBuf.length > maxResponseFrameBytes) {
+          wireBuf = encodeTooLargeFallback(null, framing, maxResponseFrameBytes)
+        }
+      } else {
+        const rawId = isPlainObject(payload) && Object.prototype.hasOwnProperty.call(payload, 'id') ? payload.id : null
+        wireBuf = encodeTooLargeFallback(rawId, framing, maxResponseFrameBytes)
+      }
+    }
+    writeQueue.push(wireBuf)
+    flushWriteQueue()
+  }
+
+  function failClosedWithParseError(message, framing) {
+    failClosedMode = true
+    buffer = Buffer.alloc(0)
+    eofSeen = true
+    input.off('data', onData)
+    if (typeof input.pause === 'function') {
+      input.pause()
+    }
+    enqueuePayload(
+      {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: `Parse error: ${message}` }
+      },
+      framing
+    )
+    if (!waitingForDrain && writeQueue.length === 0) {
+      close(true)
+    }
+  }
+
+  function processRawBytes(rawBuf, framing) {
+    let rawText
+    try {
+      rawText = utf8FatalDecoder.decode(rawBuf)
+    } catch {
+      enqueuePayload(
+        {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32700, message: 'Parse error: invalid UTF-8 byte sequence' }
+        },
+        framing
+      )
+      return
+    }
+
+    let parsed
+    try {
+      parsed = JSON.parse(rawText)
+    } catch (err) {
+      enqueuePayload(
+        {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32700, message: `Parse error: ${err instanceof Error ? err.message : String(err)}` }
+        },
+        framing
+      )
+      return
+    }
+
+    if (Array.isArray(parsed)) {
+      if (parsed.length === 0) {
+        enqueuePayload(
+          {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32600, message: 'Invalid Request: empty JSON-RPC batch' }
+          },
+          framing
+        )
+        return
+      }
+      if (session.negotiatedProtocolVersion >= '2025-06-18') {
+        enqueuePayload(
+          {
+            jsonrpc: '2.0',
+            id: null,
+            error: {
+              code: -32600,
+              message: 'Invalid Request: JSON-RPC batching is not supported in MCP 2025-06-18'
+            }
+          },
+          framing
+        )
+        return
+      }
+      if (parsed.length > MAX_BATCH_SIZE) {
+        enqueuePayload(
+          {
+            jsonrpc: '2.0',
+            id: null,
+            error: {
+              code: -32600,
+              message: `Invalid Request: batch size ${parsed.length} exceeds limit of ${MAX_BATCH_SIZE}`
+            }
+          },
+          framing
+        )
+        return
+      }
+      // Pre-check: reject any 2024-11-05 batch containing initialize or mutating tools BEFORE executing any item.
+      for (const item of parsed) {
+        if (!isPlainObject(item)) continue
+        if (item.method === 'initialize') {
+          enqueuePayload(
+            {
+              jsonrpc: '2.0',
+              id: null,
+              error: {
+                code: -32600,
+                message: 'Invalid Request: initialize is not permitted inside a JSON-RPC batch'
+              }
+            },
+            framing
+          )
+          return
+        }
+        if (
+          item.method === 'tools/call' &&
+          isPlainObject(item.params) &&
+          typeof item.params.name === 'string' &&
+          MUTATING_TOOLS.has(item.params.name)
+        ) {
+          enqueuePayload(
+            {
+              jsonrpc: '2.0',
+              id: null,
+              error: {
+                code: -32600,
+                message: `Invalid Request: mutating tool "${item.params.name}" must be called as a single request, not inside a batch`
+              }
+            },
+            framing
+          )
+          return
+        }
+      }
+
+      const responses = []
+      for (const item of parsed) {
+        const res = handleJsonRpcMessage(store, item, session, { framing, maxResponseFrameBytes })
+        if (res !== null) responses.push(res)
+      }
+      if (responses.length > 0) {
+        enqueuePayload(responses, framing)
+      }
+      return
+    }
+
+    const response = handleJsonRpcMessage(store, parsed, session, { framing, maxResponseFrameBytes })
+    if (response !== null) {
+      enqueuePayload(response, framing)
+    }
+  }
+
+  function drainBuffer() {
+    while (buffer.length > 0 && !waitingForDrain && !closed && !failClosedMode) {
+      let leading = 0
+      while (leading < buffer.length && (buffer[leading] === 0x0d || buffer[leading] === 0x0a)) {
+        leading += 1
+      }
+      if (leading > 0) {
+        buffer = buffer.subarray(leading)
+        if (buffer.length === 0) break
+      }
+
+      // Inspect first non-horizontal-whitespace byte (only 0x20 space or 0x09 tab allowed before JSON).
+      let firstNonWs = 0
+      while (firstNonWs < buffer.length && (buffer[firstNonWs] === 0x20 || buffer[firstNonWs] === 0x09)) {
+        firstNonWs += 1
+      }
+      if (firstNonWs === buffer.length) {
+        if (buffer.length > MAX_HEADER_BYTES) {
+          failClosedWithParseError(`header exceeds ${MAX_HEADER_BYTES} bytes`, 'ndjson')
+        }
+        break
+      }
+
+      const firstByte = buffer[firstNonWs]
+      // Only lines starting with JSON object '{' (0x7b) or array '[' (0x5b) enter NDJSON parsing.
+      if (firstByte === 0x7b || firstByte === 0x5b) {
+        const newlineIdx = buffer.indexOf(0x0a)
+        if (newlineIdx === -1) {
+          if (buffer.length > MAX_FRAME_BYTES) {
+            failClosedWithParseError(`line exceeds ${MAX_FRAME_BYTES} bytes`, 'ndjson')
+          }
+          break
+        }
+
+        if (newlineIdx > MAX_FRAME_BYTES) {
+          buffer = buffer.subarray(newlineIdx + 1)
+          enqueuePayload(
+            {
+              jsonrpc: '2.0',
+              id: null,
+              error: { code: -32700, message: `Parse error: line exceeds ${MAX_FRAME_BYTES} bytes` }
+            },
+            'ndjson'
+          )
+          continue
+        }
+
+        const lineBuf = buffer.subarray(0, newlineIdx)
+        buffer = buffer.subarray(newlineIdx + 1)
+        const trimmedLen = trimHorizontalWs(lineBuf.toString('latin1').replace(/\r$/, '')).length
+        if (trimmedLen > 0) {
+          processRawBytes(lineBuf, 'ndjson')
+        }
+        continue
+      }
+
+      // All other non-JSON prefixes are treated strictly as Content-Length framed headers (fail-closed on any ambiguity).
+      const headerEndCrlf = buffer.indexOf('\r\n\r\n')
+      const headerEndLf = buffer.indexOf('\n\n')
+      let headerEnd = -1
+      let sepLen = 4
+      if (headerEndCrlf !== -1 && (headerEndLf === -1 || headerEndCrlf < headerEndLf)) {
+        headerEnd = headerEndCrlf
+        sepLen = 4
+      } else if (headerEndLf !== -1) {
+        headerEnd = headerEndLf
+        sepLen = 2
+      }
+
+      if (headerEnd === -1) {
+        if (!hasValidPendingHeaderBytes(buffer)) {
+          failClosedWithParseError('Invalid bare CR, control, or non-ASCII byte in header', 'content-length')
+          break
+        }
+        // If we already have a full first line without a colon, fail closed immediately instead of waiting forever.
+        const firstNl = buffer.indexOf(0x0a)
+        if (firstNl !== -1) {
+          const firstLine = buffer.subarray(0, firstNl).toString('ascii').replace(/\r$/, '')
+          if (firstLine.indexOf(':') <= 0) {
+            failClosedWithParseError('Malformed header line (missing colon)', 'content-length')
+            break
+          }
+        }
+        if (buffer.length > MAX_HEADER_BYTES) {
+          failClosedWithParseError(`header exceeds ${MAX_HEADER_BYTES} bytes`, 'content-length')
+        }
+        break
+      }
+
+      if (headerEnd > MAX_HEADER_BYTES) {
+        failClosedWithParseError(`header exceeds ${MAX_HEADER_BYTES} bytes`, 'content-length')
+        break
+      }
+
+      const headerBuf = buffer.subarray(0, headerEnd)
+      const headerParsed = parseStrictContentLengthHeaders(headerBuf)
+      if (!headerParsed.ok) {
+        failClosedWithParseError(headerParsed.error, 'content-length')
+        break
+      }
+
+      const bodyStart = headerEnd + sepLen
+      if (buffer.length < bodyStart + headerParsed.contentLength) break
+
+      const bodyBuf = buffer.subarray(bodyStart, bodyStart + headerParsed.contentLength)
+      buffer = buffer.subarray(bodyStart + headerParsed.contentLength)
+      processRawBytes(bodyBuf, 'content-length')
+    }
+  }
+
+  const onData = (chunk) => {
+    const chunkBuf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8')
+    if (buffer.length + chunkBuf.length > MAX_BUFFER_BYTES) {
+      failClosedWithParseError(`input buffer exceeds ${MAX_BUFFER_BYTES} bytes`, 'ndjson')
+      return
+    }
+    buffer = buffer.length === 0 ? chunkBuf : Buffer.concat([buffer, chunkBuf])
+    drainBuffer()
+  }
+
+  const close = (endOutput = false) => {
+    if (closed) return
+    closed = true
+    input.off('data', onData)
+    if (typeof output.off === 'function') {
+      output.off('drain', onDrain)
+    }
+    if (ownsStore) {
+      store.close()
+    }
+    if (endOutput && typeof output.end === 'function') {
+      output.end(() => {
+        if (onFatalClose) onFatalClose()
+      })
+    } else if (endOutput && onFatalClose) {
+      onFatalClose()
+    }
+  }
+
+  function finalizeEof() {
+    const trailing = buffer.toString('latin1').trim()
+    if (trailing.length > 0) {
+      const framing = /^content-length\s*:/i.test(trailing) ? 'content-length' : 'ndjson'
+      buffer = Buffer.alloc(0)
+      enqueuePayload(
+        {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32700, message: 'Parse error: unexpected EOF with incomplete frame' }
+        },
+        framing
+      )
+    }
+    if (!waitingForDrain) {
+      close()
+    }
+  }
+
+  const onEnd = () => {
+    eofSeen = true
+    drainBuffer()
+    if (!waitingForDrain) {
+      finalizeEof()
+    }
+  }
+
+  input.on('data', onData)
+  input.once('end', onEnd)
+
+  return { store, session, close }
+}
+
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false
+  try {
+    const selfReal = fs.realpathSync(fileURLToPath(import.meta.url))
+    const argvReal = fs.realpathSync(process.argv[1])
+    if (process.platform === 'win32') {
+      return selfReal.toLowerCase() === argvReal.toLowerCase()
+    }
+    return selfReal === argvReal
+  } catch {
+    return fileURLToPath(import.meta.url) === process.argv[1]
+  }
+}
+
+if (isExecutedDirectly()) {
+  const srv = startStdioServer({
+    onFatalClose: () => {
+      if (typeof process.stdin.destroy === 'function') process.stdin.destroy()
+      process.exit(0)
+    }
+  })
+  const shutdown = () => {
+    srv.close()
+    process.exit(0)
+  }
+  process.once('SIGINT', shutdown)
+  process.once('SIGTERM', shutdown)
+}

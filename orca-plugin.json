@@ -1,0 +1,25 @@
+{
+  "manifestVersion": 2,
+  "id": "bots-context-hub",
+  "name": "Bots Context Hub",
+  "version": "0.1.0",
+  "description": "L3 Context Hub MCP Server and read-only Orca sidebar panel for shared ctx:// entries, SSOT, token/cache health, and bot L1 compliance.",
+  "engines": {
+    "orca": ">=1.4.246"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "bots-context-hub",
+        "title": "Bots Context Hub",
+        "icon": "blocks",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  },
+  "capabilities": []
+}
