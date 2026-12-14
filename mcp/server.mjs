@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { callReadTool } from './read-tools.mjs'
 import fs from 'node:fs'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
@@ -24,9 +25,7 @@ import {
 } from './store.mjs'
 
 import {
-  getSkillContent,
   MAX_REFERENCE_PATH_CHARS,
-  searchSkills,
   SKILL_CATEGORIES,
   SKILL_ID_RE,
   validateReferencePathInput
@@ -34,7 +33,7 @@ import {
 
 export const SERVER_INFO = {
   name: 'bots-context-hub',
-  version: '0.2.1'
+  version: '0.3.0'
 }
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2024-11-05']
@@ -54,7 +53,7 @@ export const TOOLS = [
   {
     name: 'ctx_put',
     description:
-      'Store or update a shared context document in SQLite and return a compact ctx://<scope>/<key> receipt, section table of contents, and estimated saved chars.',
+      'Store or update a shared context document in SQLite and return a compact ctx://<scope>/<key> receipt, section table of contents, and estimated saved chars. Supply author_bot for attribution. Omission preserves an existing author.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -140,7 +139,7 @@ export const TOOLS = [
   {
     name: 'ctx_ssot_patch',
     description:
-      'Update a scope SSOT with mandatory optimistic locking (expected_version required; use 0 for initial creation) and return a compact fixed-size confirmation.',
+      'Update a scope SSOT with mandatory optimistic locking (expected_version required; use 0 for initial creation) and return a compact fixed-size confirmation. Set goal on creation.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -165,7 +164,7 @@ export const TOOLS = [
   {
     name: 'skill_search',
     description:
-      'Search across archived Vault and Global skills by English keywords, Chinese/CJK literals, or category, returning compact metadata summaries without full SKILL.md bodies.',
+      'For a named rare workflow or a skill absent from resident metadata, first use skill_search(source="vault"), then skill_get by returned ID and section. Search across archived Vault and Global skills by English keywords, Chinese/CJK literals, or category, returning compact metadata summaries without full SKILL.md bodies.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -199,7 +198,7 @@ export const TOOLS = [
   {
     name: 'skill_get',
     description:
-      'Load a specific skill SKILL.md or references/<rel>.md file on demand from Vault or Global storage by 1-based section integer, heading keyword, or UTF-16 offset with hard output budget truncation.',
+      'For non-resident or infrequent workflows, first skill_search(source="vault"), then skill_get by returned ID and section. Load a specific skill SKILL.md or references/<rel>.md file on demand from Vault or Global storage by 1-based section integer, heading keyword, or UTF-16 offset with hard output budget truncation.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -369,22 +368,10 @@ export function callTool(store, name, args, skillOptions = undefined) {
   switch (name) {
     case 'ctx_put':
       return store.putEntry(safeArgs)
-    case 'ctx_index':
-      return store.listIndex(safeArgs)
-    case 'ctx_get':
-      return store.getEntry(safeArgs)
-    case 'ctx_search':
-      return store.searchEntries(safeArgs)
-    case 'ctx_ssot_get':
-      return store.getSsot(safeArgs)
     case 'ctx_ssot_patch':
       return store.patchSsot(safeArgs)
-    case 'skill_search':
-      return searchSkills(safeArgs, skillOptions)
-    case 'skill_get':
-      return getSkillContent(safeArgs, skillOptions)
     default:
-      throw createStoreError('UNKNOWN_TOOL', 'Unknown tool.')
+      return callReadTool(store, name, safeArgs, skillOptions)
   }
 }
 

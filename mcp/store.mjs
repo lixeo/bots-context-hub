@@ -865,7 +865,7 @@ export class ContextHubStore {
     if (codePointLength(content) > MAX_CONTENT_CHARS) {
       throw createStoreError('INVALID_PARAMS', `Field "content" exceeds max length of ${MAX_CONTENT_CHARS} characters`)
     }
-    const authorBot = assertOptionalNonEmptyString(params.author_bot, 'author_bot', MAX_AUTHOR_CHARS)
+    const explicitAuthor = assertOptionalNonEmptyString(params.author_bot, 'author_bot', MAX_AUTHOR_CHARS)
     const itemRef = assertOptionalNonEmptyString(params.item_ref, 'item_ref', MAX_ITEM_REF_CHARS)
 
     const sections = parseMarkdownSections(content)
@@ -878,8 +878,16 @@ export class ContextHubStore {
       this.db.exec('BEGIN IMMEDIATE')
       try {
         const existing = this.db
-          .prepare('SELECT id, created_at FROM entries WHERE scope = ? AND key = ?')
+          .prepare('SELECT id, created_at, author_bot FROM entries WHERE scope = ? AND key = ?')
           .get(scope, key)
+
+        let authorBot = explicitAuthor ?? (existing?.author_bot?.trim() || null)
+        if (!authorBot) {
+          const fallback = process.env.BOTS_CONTEXT_HUB_DEFAULT_AUTHOR
+          if (fallback?.trim() && codePointLength(fallback) <= MAX_AUTHOR_CHARS && !/[\x00-\x1f\x7f]/.test(fallback)) {
+            authorBot = fallback.trim()
+          }
+        }
 
         const id = existing ? existing.id : crypto.randomUUID()
         const createdAt = existing ? existing.created_at : now
@@ -930,6 +938,7 @@ export class ContextHubStore {
           sections_truncated: sectionView.sections_truncated,
           estimated_saved_chars: estimatePointerSavings(handle, summary, charCount),
           author_bot: authorBot,
+          ...(!authorBot && { metadata_warnings: ['AUTHOR_BOT_MISSING'] }),
           item_ref: itemRef,
           created_at: createdAt,
           updated_at: now
@@ -1682,6 +1691,7 @@ export class ContextHubStore {
           version: nextVersion,
           updated_at: now,
           goal_chars: goal.length,
+          ...(!goal.trim() && { metadata_warnings: ['SSOT_GOAL_MISSING'] }),
           decision_count: decisions.length,
           constraint_count: constraints.length,
           open_question_count: openQuestions.length

@@ -138,6 +138,7 @@ export class ContextHubStore {
     total_sections: number
     sections_truncated: boolean
     estimated_saved_chars: number
+    metadata_warnings?: ['AUTHOR_BOT_MISSING']
     author_bot: string | null
     item_ref: string | null
     created_at: number
@@ -188,6 +189,7 @@ export class ContextHubStore {
     exists: boolean
     version: number
     updated_at: number
+    metadata_warnings?: ['SSOT_GOAL_MISSING']
     goal_chars: number
     decision_count: number
     constraint_count: number

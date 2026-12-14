@@ -1573,7 +1573,7 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
     const client = createMcpClient(fx.dbPath, fx.env)
     try {
       const init = await client.request('initialize', VALID_INIT_2025)
-      assert.equal(init.msg.result.serverInfo.version, '0.2.1')
+      assert.equal(init.msg.result.serverInfo.version, '0.3.0')
       client.notify('notifications/initialized', {})
 
       const listRes = await client.request('tools/list', {})
@@ -2072,4 +2072,30 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
       'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
     )
   })
+})
+
+test('metadata hints preserve authors and optimistic locking while allowing incomplete records', t => {
+  const store = openStore({ dbPath: makeTempDb() })
+  const old = process.env.BOTS_CONTEXT_HUB_DEFAULT_AUTHOR
+  t.after(() => {
+    store.close()
+    if (old === undefined) delete process.env.BOTS_CONTEXT_HUB_DEFAULT_AUTHOR
+    else process.env.BOTS_CONTEXT_HUB_DEFAULT_AUTHOR = old
+  })
+  const doc = { scope: 'test', key: 'one', title: 'title', summary: 'summary', content: 'body' }
+  delete process.env.BOTS_CONTEXT_HUB_DEFAULT_AUTHOR
+  assert.deepEqual(store.putEntry(doc).metadata_warnings, ['AUTHOR_BOT_MISSING'])
+  process.env.BOTS_CONTEXT_HUB_DEFAULT_AUTHOR = 'parent'
+  assert.equal(store.putEntry(doc).author_bot, 'parent')
+  assert.equal(store.putEntry({ ...doc, key: 'new' }).author_bot, 'parent')
+  assert.equal(store.putEntry({ ...doc, author_bot: 'explicit' }).author_bot, 'explicit')
+  assert.equal(store.putEntry(doc).author_bot, 'explicit')
+  process.env.BOTS_CONTEXT_HUB_DEFAULT_AUTHOR = 'a'.repeat(129)
+  assert.deepEqual(store.putEntry({ ...doc, key: 'other' }).metadata_warnings, ['AUTHOR_BOT_MISSING'])
+  const patch = { scope: 'test', expected_version: 0 }
+  assert.deepEqual(store.patchSsot(patch).metadata_warnings, ['SSOT_GOAL_MISSING'])
+  assert.throws(() => store.patchSsot(patch), { code: 'VERSION_CONFLICT' })
+  assert.equal(store.patchSsot({ ...patch, expected_version: 1, goal: 'ship' }).metadata_warnings, undefined)
+  assert.equal(store.patchSsot({ ...patch, expected_version: 2 }).metadata_warnings, undefined)
+  assert.deepEqual(store.patchSsot({ ...patch, expected_version: 3, goal: '  ' }).metadata_warnings, ['SSOT_GOAL_MISSING'])
 })
