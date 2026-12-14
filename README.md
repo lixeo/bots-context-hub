@@ -4,7 +4,7 @@
 
 - **L1（群聊表达纪律）**：≤ 400 字群内微格式、`SOUL.md` 标准条款与通用协作 Skill（[SKILL.md](skills/bots-group-context-discipline/SKILL.md)）。
 - **L2（会话与缓存护航）**：Prompt Cache 护航、`host-idle-compaction`、里程碑 `/compact` 与全局 Skills 瘦身（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
-- **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.2.1**（默认只读、Dry-Run 预览确认后写入），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
+- **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.3.0**（默认只读、Dry-Run 预览确认后写入），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
 
 > 实测数据与已知边界见 [实测验证摘要](docs/validation-summary.md)（单测 9/9、插件测试 14/14；跨 Antigravity / Codex / Claude 三运行时 69K 行 Rust 实战群发压缩率 97.1%，MCP 工具固定开销 1,082 tokens）。
 
@@ -28,7 +28,10 @@ bots-context-hub/
 │   ├── skills-store.mjs         # 三层 Skill 治理存储层（盘点分类、Vault 归档与无损回滚、角色 Profile 受管实副本投影、按需检索与分段读取）
 │   ├── skills-store.d.mts       # skills-store.mjs 的 ESM TypeScript 类型声明
 │   ├── skill-publish.mjs        # 跨平台同卷独占目录移动原语（Windows PowerShell / Linux renameat2 / macOS renamex_np）
-│   ├── server.mjs               # 纯标准库 JSON-RPC 2.0 Stdio MCP Server（v0.2.1，8 个固定顺序工具，严格 64 KiB 整帧预算与单 drain 背压）
+│   ├── cli.mjs                  # 子 Worker 六个只读命令
+│   ├── cli.test.mjs             # 洁净环境、活跃 WAL、只读连接与 Vault 验证
+│   ├── read-tools.mjs           # CLI 与 MCP 共用的只读分发
+│   ├── server.mjs               # 纯标准库 JSON-RPC 2.0 Stdio MCP Server（v0.3.0，8 个固定顺序工具，严格 64 KiB 整帧预算与单 drain 背压）
 │   └── server.test.mjs          # store.mjs + skills-store.mjs + server.mjs 端到端全隔离测试
 ├── src/
 │   ├── protocol.ts              # Panel <-> Worker 请求类型契约（含 Tab 4 Skill 治理 Dry-Run / Apply 协议）
@@ -51,6 +54,24 @@ bots-context-hub/
 
 ## 核心能力
 
+### 派工速查 · 父 Bot 写，子 Worker 只读
+
+父 Bot 通过 `ctx_put` 发布证据，传递句柄、章节和验收标准。显式 `author_bot` 优先，省略时保留已有作者。记录无作者时可用可信进程环境 `BOTS_CONTEXT_HUB_DEFAULT_AUTHOR` 补全，仅作归因，不授予权限。仍缺作者会收到 `metadata_warnings: ["AUTHOR_BOT_MISSING"]`。首建 SSOT 用 `expected_version: 0` 并填写 `goal`，最终目标为空时回执含 `SSOT_GOAL_MISSING`。这两类提示均表示写入成功，无需重试。
+
+无私有 MCP 时，从 Tab 3 复制一行只读调用，把已验证的 Node 24+ 与插件安装目录绝对路径随任务下发。若显示 `<node24-absolute-path>`，先按面板原因修复或替换。以下为 POSIX Shell 示例，PowerShell 使用 Tab 3 生成的 `& '…' '…'` 前缀。将示例 ID 换成搜索结果中的 `skill_id`。
+
+```sh
+'/abs/node' '/plugin/mcp/cli.mjs' index --scope release --limit 5
+'/abs/node' '/plugin/mcp/cli.mjs' search '验收' --scope release
+'/abs/node' '/plugin/mcp/cli.mjs' get 'ctx://release/report' --section 2 --offset 0 --max-chars 2000
+'/abs/node' '/plugin/mcp/cli.mjs' ssot-get release
+'/abs/node' '/plugin/mcp/cli.mjs' skill-search 'review' --source vault --limit 3
+'/abs/node' '/plugin/mcp/cli.mjs' skill-get review --section 1
+'/abs/node' '/plugin/mcp/cli.mjs' skill-get review --ref references/guide.md
+```
+
+用 `-h` 或 `--help` 查看参数。成功时查询结果为 JSON，失败时退出码非零并在 stderr 返回结构化错误。Hub 查询使用只读短事务，支持读取活跃 WAL，缺库、权限或边文件异常请交父 Bot 排查。两个技能命令不打开 SQLite。父子进程如使用自定义库或 Vault，应使用相同的路径配置。
+
 ### 1. MCP 工具（`mcp/server.mjs`）
 
 默认数据库路径为 `~/.orca/context-hub/hub.sqlite`，可通过环境变量 `BOTS_CONTEXT_HUB_DB` 覆盖：
@@ -66,11 +87,13 @@ bots-context-hub/
 
 ### 2. 侧边栏面板（`src/panel.tsx`）
 
-- **权限与安全红线**：`orca-plugin.json`（v0.2.1）保持 `execution: "trusted-worker"` 与 `capabilities: []`、零 npm 运行时依赖；打开或刷新面板**默认只读**，所有归档/还原/投影写操作必须先通过 Dry-Run 预览并由用户点击确认按钮后才执行；绝不修改 `<botDir>/bot.json`、`<botDir>/.agents/skills`、`<botDir>/.claude/skills` 或未托管的手工技能目录；文件读取与打包严格校验常规文件且 `nlink === 1`，阻止符号链接与同卷硬链接越界。
-- **Tab 1 · 上下文与 SSOT**：支持 Scope 切换、消失 Scope 自动回退全库、条目列表分批翻页（单 Scope >200 条全部可浏览）、章节预览（章节失效时自动或一键回退全文）、历史偏移栈无漂移翻页、异步乱序防护，以及切换/失败时立即清空旧态防止复制错句柄。
-- **Tab 2 · Token 体检**：按本机本地日历（与 Orca `usage-calendar-range.ts` 对齐）只读聚合近 7 天 Claude / Codex 用量与缓存指标，拒绝不存在日期（如 `2026-02-30`），Claude 1h 缓存写按子集不重复累加，并检测全局技能数且支持一键跳转至 **Tab 4 · Skill 治理**。
-- **Tab 3 · 规范与接入**：仅扫描含合法对象 `bot.json` 的真实 Bot 目录，结合只读 `orca bot list --json` 严格按注册表 ID 区分当前活跃 Bot 与重名遗留目录，校验 `SOUL.md` 非注释/非围栏 Markdown 纪律标题与可读常规 `SKILL.md`；自动识别本机 Node 24 绝对路径，按平台生成 POSIX (`bash/zsh`) 或 Windows (`PowerShell 5.1+`) 单 Bot 及全量活跃 Bot 批量接入命令（仅展示，不自动执行）。
-- **Tab 4 · Skill 治理（v0.2.0 新增，v0.2.1 去匿名化）**：
+- **权限与安全红线**：`orca-plugin.json`（v0.3.0）保持 `execution: "trusted-worker"` 与 `capabilities: []`、零 npm 运行时依赖；打开或刷新面板**默认只读**，所有归档/还原/投影写操作必须先通过 Dry-Run 预览并由用户点击确认按钮后才执行；绝不修改 `<botDir>/bot.json`、`<botDir>/.agents/skills`、`<botDir>/.claude/skills` 或未托管的手工技能目录；文件读取与打包严格校验常规文件且 `nlink === 1`，阻止符号链接与同卷硬链接越界。
+- **Tab 1 · 上下文与 SSOT**提示缺 `goal` 的 Scope 和当前筛选内缺 `author_bot` 的文档数。支持 Scope 切换、消失 Scope 自动回退全库、条目列表分批翻页（单 Scope >200 条全部可浏览）、章节预览（章节失效时自动或一键回退全文）、历史偏移栈无漂移翻页、异步乱序防护，以及切换/失败时立即清空旧态防止复制错句柄。
+- **Tab 2 · Token 体检**按本地日历聚合近七天 Claude / Codex 快照。优先看扫描完成时间，缺失时注明文件修改时间。超过 24 小时警示，超过 48 小时突出提示。保留旧记录与缺日，区分扫描关闭、失败、时间异常和近期无活动。刷新仅重读快照，请从 Orca 原生用量入口触发采集。
+  - L3 独立按 UTC 日历日统计现存条目的首次创建和最近变更（含新建，同一键多次更新只保留最后一次）。总字符和指针净省按 JS UTF-16 计算，每篇扣除句柄、摘要和 32 字符，最低计零。另列作者分布、未标注数及 SSOT 状态。统计上限为 20,000 篇、200 位作者和 200 份 SSOT，超出时间或数量预算会提示，避免把部分结果当成总计。
+- **Tab 3 · 规范与接入**按本机注册表 ID 读取 `bot tools`，并发上限 3，探测预算 8 秒，缓存 15 秒，点击刷新重新核验。仅已选且确认缺 MCP 的活跃 Bot 进入批量命令。其他来源、异常配置和未知状态应人工检查。私有配置文件仅作提示。L1 单独显示受管匹配、手动安装、缺失、漂移或未知。缺失时可带目标跳到 Tab 4 预览，SOUL 标题仅作提醒。
+- **Tab 4 · Skill 治理**
+  - 按分类与 ID 或名称前缀筛选，分组选取或取消，跨筛选保留选择并显示隐藏数量。即时估算剩余项和每轮元数据节省。核对实际可归档数、已核验别名与冲突后再确认。预览令牌五分钟内单次有效，勾选变化或刷新后重新预览。
   - **可辨识目标选择**：下拉与 Dry-Run 预览均展示真实 Bot 名称、目录名与稳定注册表 ID（如 `Builder-Bot (builder · <bot-id>)`），避免多 Bot 场景下误选目标。
   - **三层治理模型**：Tier 0 全局核心（≤12 健康 / 13–30 提醒 / >30 超标）、Tier 1 Bot 角色受管实目录副本投影（`<botDir>/skills/<skill-id>/` + `.orca-skill-managed.json`，兼容 Windows Antigravity `agy`）、Tier 2 `~/.orca/skill-vault` 归档和预览后还原。还原核验文件相对路径、字节与完整目录树，包括空目录，并重建已登记且可核验的别名。权限、ACL、所有者和时间戳不在指纹范围内。
   - **Vault 来源准入**：还原和 Bot 投影都要求归档时保存的带版本整树指纹。缺少历史指纹的条目会在写入预览中显示阻塞。只有能用可信的独立全局对照包核验历史摘要和现有整树时，才可预览并确认迁移。
@@ -99,7 +122,8 @@ bots-context-hub/
 git clone https://github.com/lixeo/plugings.git <local-plugings-dir>
 orca-ide plugin install <local-plugings-dir>/bots-context-hub
 # 后续更新：
-git -C <local-plugings-dir> pull && orca-ide plugin install <local-plugings-dir>/bots-context-hub
+git -C <local-plugings-dir> pull
+orca-ide plugin install <local-plugings-dir>/bots-context-hub
 ```
 
 #### macOS / Windows
@@ -108,14 +132,15 @@ git -C <local-plugings-dir> pull && orca-ide plugin install <local-plugings-dir>
 git clone https://github.com/lixeo/plugings.git <local-plugings-dir>
 orca plugin install <local-plugings-dir>/bots-context-hub
 # 后续更新：
-git -C <local-plugings-dir> pull && orca plugin install <local-plugings-dir>/bots-context-hub
+git -C <local-plugings-dir> pull
+orca plugin install <local-plugings-dir>/bots-context-hub
 ```
 
 首次安装带 `trusted-worker` 的插件时，Orca 会返回审批指纹并提示附带 `--approve <fingerprint>` 重跑同一条安装命令。
 
 ### 3. 为 Bot 挂载 Stdio MCP Server
 
-先查询当前活跃 Bot ID 或名称（也可直接在侧边栏 **Tab 3 · 规范与接入** 复制单 Bot 或全部活跃 Bot 的批量命令）：
+先查询当前活跃 Bot ID 或名称（也可直接在侧边栏 **Tab 3 · 规范与接入** 勾选确认缺 MCP 的 Bot 并复制增量接入命令）：
 
 ```bash
 # Linux（外部终端与 Orca 内置终端均可用）
@@ -167,7 +192,7 @@ orca bot tools add '''<node24-absolute-path>'' ''<local-plugings-dir>\bots-conte
 在仓库根目录执行（Linux 外部终端将 `orca` 替换为 `orca-ide`）：
 
 ```sh
-node --test --test-timeout=15000 bots-context-hub/mcp/server.test.mjs
+node --test --test-timeout=15000 bots-context-hub/mcp/server.test.mjs bots-context-hub/mcp/cli.test.mjs
 orca plugin validate bots-context-hub --json
 orca plugin test bots-context-hub --json
 orca plugin check bots-context-hub --json

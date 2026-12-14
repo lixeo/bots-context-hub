@@ -37,3 +37,18 @@ description: Bots Group 低 Token 高保真协作模板：400 字群内微格式
 ```text
 /compact 仅保留当前议题的目标、已拍板决策、SSOT 句柄与关键证据路径以及未闭环阻塞项，丢弃已结束的中间搜索与试错细节。
 ```
+
+## 5. 父 Bot 写，子 Worker 只读
+
+父 Bot 用 `ctx_put` 写证据并注明 `author_bot`，用 `ctx_ssot_patch` 维护目标和版本。派工时给出句柄、章节、验收标准及 Tab 3 的只读命令。子 Worker 返回结论和证据位置，由父 Bot 汇总写回。
+
+常驻技能未包含或任务点名低频流程时，先调用 `skill_search(query="review", source="vault")`，按返回 ID 调用 `skill_get(skill_id="review", source="vault", section=1)`。仅在需要时用 `reference_path="references/guide.md"` 补读附件。
+
+没有私有 MCP 时，复用 Tab 3 的 Node 24 和插件绝对路径。以下为 POSIX 示例，PowerShell 保留模板开头的 `&`。替换示例句柄和技能 ID，截断时按返回的 `next_offset` 续读。
+
+```sh
+'/abs/node' '/plugin/mcp/cli.mjs' get 'ctx://release/report' --section 2 --max-chars 2000
+'/abs/node' '/plugin/mcp/cli.mjs' skill-search review --source vault
+'/abs/node' '/plugin/mcp/cli.mjs' skill-get review --section 1
+'/abs/node' '/plugin/mcp/cli.mjs' skill-get review --ref references/guide.md
+```

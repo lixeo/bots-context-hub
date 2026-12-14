@@ -74,3 +74,12 @@ L1 控制群消息膨胀，L2 则保护单次对话与多轮推理的 **Prompt C
 - **Tier 1 · Bot 角色受管实副本投影**：在侧边栏 **Tab 4 · Skill 治理** 中按角色模板（`group-common` / `lead` / `researcher` / `builder` / `reviewer` / `verifier`）向活跃 Bot 的 `~/.orca/bots/<bot-name>/skills/<skill-id>/` 写入受管真实目录副本，并由 `.orca-skill-managed.json` 登记托管清单；遇到未登记的同名手工技能严格拒绝覆盖，绝不触碰 `bot.json` 或 Orca 自管链接目录。
 - **Tier 2 · `~/.orca/skill-vault` 归档与一键无损回滚**：将低频技能（如 `principle-*` 或低频平台技能）经 Dry-Run 预览确认后归档至 Vault，自动记录原路径与 `~/.claude/skills`、`~/.gemini/config/skills` 中的已核验别名链接，随时可单条或一键全量无损回滚。
 - **MCP 懒加载兜底**：归档至 Vault 的技能无需常驻全局目录，Bot 可在需要时通过 `skill_search` 检索摘要、再用 `skill_get` 按章节或 `references/<rel>.md` 分段按需加载。
+
+### 2.5 子 Worker 派工速查（v0.3.0）
+
+1. 父 Bot 执行 `ctx_put`，注明 `author_bot`，并维护 SSOT 的 `goal` 与 `expected_version`。派工文本包含目标、验收条件、`ctx://` 句柄、章节和 Tab 3 的 Node 24 只读命令。
+2. 子 Worker 无私有 MCP 时，沿用该命令的绝对路径前缀，执行 `get 'ctx://release/report' --section 2` 或 `ssot-get release`。需要定位时使用 `index --scope release` 或 `search '验收' --scope release`。
+3. 点名低频流程时先用 `skill-search review --source vault`，再用 `skill-get <返回的技能ID> --section 1` 分段读取。可用 MCP 时对应 `skill_search` 和 `skill_get`。参考[完整示例](../skills/bots-group-context-discipline/SKILL.md)。
+4. 子 Worker 只回传结论、阻塞与证据指针。读取失败交父 Bot 核对库和 Vault 的路径与权限，父 Bot 负责最终写回。
+
+批量接入前在 Tab 3 刷新，只选明确缺 MCP 的活跃 Bot。缺 L1 的目标可跳转 Tab 4 预览角色投影。批量瘦身前核对筛选隐藏的已选项、别名与冲突。Tab 2 提示用量陈旧时先在 Orca 原生用量入口触发采集，再刷新面板。
