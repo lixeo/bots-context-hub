@@ -66,8 +66,13 @@ async function run(argv) {
   const db = fs.statSync(dbPath, { throwIfNoEntry: false })
   if (!db) fail('DB_MISSING', 'Hub database missing. Ask the parent Bot to initialize it.')
   if (!db.isFile() || !db.size) fail('DB_INVALID', 'Expected a non-empty Hub database.')
+  let walActive = false
   for (const suffix of ['-wal', '-shm']) {
     const sidecar = fs.lstatSync(dbPath + suffix, { throwIfNoEntry: false })
+    if (suffix === '-wal') walActive = Boolean(sidecar?.size)
+    if (suffix === '-shm' && walActive && !sidecar?.size) {
+      fail('DB_SIDECAR', 'Active WAL requires a readable shared-memory sidecar.')
+    }
     if (sidecar) {
       if (!sidecar.isFile()) fail('DB_SIDECAR', 'Invalid WAL sidecar.')
       fs.accessSync(dbPath + suffix, fs.constants.R_OK)
@@ -77,6 +82,10 @@ async function run(argv) {
   try {
     if (store.missingReadonlyDb) fail('DB_MISSING', 'Hub database unavailable.')
     store.db.exec('PRAGMA busy_timeout = 1200; BEGIN')
+    const table = tool === 'ctx_ssot_get' ? 'ssot' : 'entries'
+    if (!store.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)) {
+      fail('DB_INVALID', 'Expected an initialized Hub database.')
+    }
     const result = callReadTool(store, tool, args)
     store.db.exec('COMMIT')
     return result

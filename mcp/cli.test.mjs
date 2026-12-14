@@ -64,6 +64,10 @@ test('CLI uses readOnly connections and sees committed live WAL data without che
     assert.equal(run(['ssot-get', 'test']).goal, 'ship')
     assert.deepEqual(fs.readFileSync(dbPath + '-wal'), wal)
   } finally { store.close() }
+  fs.writeFileSync(dbPath + '-wal', 'unexpected')
+  assert.equal(run(['index'], false).code, 'DB_SIDECAR')
+  assert.equal(fs.existsSync(dbPath + '-shm'), false)
+  fs.unlinkSync(dbPath + '-wal')
   fs.mkdirSync(dbPath + '-wal')
   assert.equal(run(['index'], false).code, 'DB_SIDECAR')
 })
@@ -78,7 +82,11 @@ test('clean non-login CLI reads isolated Vault references without any database',
   fs.writeFileSync(path.join(skill, 'references', 'one.md'), '# Hello\nWorld')
   assert.equal(archiveSkills(['rare'], { globalSkillsDir, vaultDir, aliasDirs: [] }).items[0].status, 'committed')
   fs.mkdirSync(dbPath)
-  assert.equal(run(['skill-search', 'rare', '--source', 'vault']).hits[0].skill_id, 'rare')
-  assert.match(run(['skill-get', 'rare', '--ref', 'references/one.md']).text, /World/)
+  const forbidOpen = `import sqlite from 'node:sqlite'
+    import { syncBuiltinESMExports } from 'node:module'
+    sqlite.DatabaseSync = class { constructor() { throw Error('unexpected database') } }
+    syncBuiltinESMExports()`
+  assert.equal(run(['skill-search', 'rare', '--source', 'vault'], true, forbidOpen).hits[0].skill_id, 'rare')
+  assert.match(run(['skill-get', 'rare', '--ref', 'references/one.md'], true, forbidOpen).text, /World/)
   assert.deepEqual(fs.readdirSync(dbPath), [])
 })
