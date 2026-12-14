@@ -298,6 +298,7 @@ export interface SkillArchivePreview {
   previewToken: string
   expiresAt: number
   manifestRevision: number
+  archivableCount: number
   toArchive: Array<{
     skillId: string
     cleanupOnly: boolean

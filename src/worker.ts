@@ -1759,6 +1759,7 @@ export function previewArchiveAction(input: { skillIds: string[] }): SkillArchiv
       previewToken: token,
       expiresAt,
       manifestRevision: prev.manifestRevision,
+      archivableCount: prev.toArchive.filter(item => !item.cleanupOnly).length,
       toArchive: prev.toArchive,
       aliasLinksToRemove: prev.aliasLinksToRemove,
       conflicts: prev.conflicts,

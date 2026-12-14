@@ -10,6 +10,7 @@ import {
   Collapsible,
   EmptyState,
   Heading,
+  Input,
   KeyValue,
   List,
   ListItem,
@@ -135,6 +136,8 @@ const skillsPreviewBusy = atom<boolean>(false)
 const skillsWriting = atom<boolean>(false)
 const skillsActionError = atom<string | null>(null)
 const skillsActionNotice = atom<{ message: string; warning: boolean } | null>(null)
+const archiveCategory = atom<string>('all')
+const archivePrefix = atom<string>('')
 const selectedArchiveIds = atom<string[]>([])
 const pendingArchivePreview = atom<SkillArchivePreview | null>(null)
 const pendingRestorePreview = atom<SkillRestorePreview | null>(null)
@@ -453,41 +456,24 @@ async function loadSkillInventory(): Promise<void> {
   }
 }
 
-function toggleArchiveSkill(skillId: string): void {
+function selectArchiveGroup(ids: string[], selected: boolean): void {
   if (skillActionsUnavailable() || read(skillsPreviewBusy)) return
   invalidatePendingSkillPreviews()
-  const cur = read(selectedArchiveIds)
-  const next = cur.includes(skillId) ? cur.filter((id) => id !== skillId) : [...cur, skillId]
-  set(selectedArchiveIds, next)
   set(skillsActionError, null)
+  const next = new Set(read(selectedArchiveIds))
+  for (const id of ids) {
+    if (selected) next.add(id)
+    else next.delete(id)
+  }
+  set(selectedArchiveIds, [...next])
 }
 
-function applyArchiveQuickFilter(inv: SkillGovernanceInventory, mode: 'principles' | 'low-freq-orca' | 'excess' | 'clear'): void {
-  invalidatePendingSkillPreviews()
-  set(skillsActionError, null)
-  if (mode === 'clear') {
-    set(selectedArchiveIds, [])
-    return
-  }
-  if (mode === 'principles') {
-    set(
-      selectedArchiveIds,
-      inv.globalSkills.filter((s) => s.category === 'pstack-principle').map((s) => s.skillId)
-    )
-    return
-  }
+function applyArchiveQuickFilter(inv: SkillGovernanceInventory, mode: 'low-freq-orca' | 'excess'): void {
   if (mode === 'low-freq-orca') {
-    set(
-      selectedArchiveIds,
-      inv.globalSkills.filter((s) => LOW_FREQ_ORCA_SKILL_IDS.has(s.skillId)).map((s) => s.skillId)
-    )
+    selectArchiveGroup(inv.globalSkills.filter(s => LOW_FREQ_ORCA_SKILL_IDS.has(s.skillId)).map(s => s.skillId), true)
     return
   }
   const excessCount = Math.max(0, inv.globalCount - inv.healthyLimit)
-  if (excessCount === 0) {
-    set(selectedArchiveIds, [])
-    return
-  }
   const priority = (cat: SkillCategory, id: string): number => {
     if (cat === 'pstack-principle') return 1
     if (LOW_FREQ_ORCA_SKILL_IDS.has(id)) return 2
@@ -503,10 +489,7 @@ function applyArchiveQuickFilter(inv: SkillGovernanceInventory, mode: 'principle
       const diff = priority(a.category, a.skillId) - priority(b.category, b.skillId)
       return diff !== 0 ? diff : a.skillId.localeCompare(b.skillId)
     })
-  set(
-    selectedArchiveIds,
-    candidates.slice(0, excessCount).map((s) => s.skillId)
-  )
+  selectArchiveGroup(candidates.slice(0, excessCount).map(s => s.skillId), true)
 }
 
 async function requestArchivePreview(ids = read(selectedArchiveIds)): Promise<void> {
@@ -1572,6 +1555,17 @@ function renderSkillGovernanceTab() {
   const actionErr = read(skillsActionError)
   const actionNotice = read(skillsActionNotice)
   const selectedIds = read(selectedArchiveIds)
+  const selected = new Set(selectedIds)
+  const category = read(archiveCategory)
+  const prefix = read(archivePrefix).trim().toLowerCase()
+  const visible = (inv?.globalSkills ?? []).filter(s => {
+    const match = category === 'other' ? ['custom', 'bot-discipline'].includes(s.category)
+      : category === 'all' || s.category === category
+    return match && (s.skillId.toLowerCase().startsWith(prefix) || s.name.toLowerCase().startsWith(prefix))
+  })
+  const hiddenCount = selected.size - visible.filter(s => selected.has(s.skillId)).length
+  const savings = (inv?.globalSkills ?? []).reduce((sum, s) =>
+    sum + (selected.has(s.skillId) ? s.estimatedMetadataTokens : 0), 0)
   const archivePreview = read(pendingArchivePreview)
   const restorePreview = read(pendingRestorePreview)
   const projBotHandle = read(selectedProjectionBotHandle)
@@ -1695,14 +1689,26 @@ function renderSkillGovernanceTab() {
             description="默认只读；先选择并预览 Dry-Run Diff，确认后才执行归档与无损回滚"
           >
             <Stack gap="sm">
+              <Select label="技能分类" value={category} onChange={val => set(archiveCategory, val)}
+                options={['all', 'pstack-principle', 'pstack-workflow', 'orca-bundled', 'other'].map(value => ({
+                  value, label: value === 'all' ? '全部' : value === 'other' ? '其他' : value
+                }))} />
+              <Input label="ID 或名称前缀" type="search" value={read(archivePrefix)}
+                onChange={val => set(archivePrefix, val)} />
               <Row gap="xs" wrap>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  disabled={busy || inv.globalCount === 0}
-                  onPress={() => applyArchiveQuickFilter(inv, 'principles')}
-                >
-                  全部 principle-*
+                {['pstack-principle', 'pstack-workflow', 'orca-bundled'].map(group => {
+                  const ids = inv.globalSkills.filter(s => s.category === group).map(s => s.skillId)
+                  const all = ids.length > 0 && ids.every(id => selected.has(id))
+                  return (
+                    <Button key={group} size="xs" variant="outline" disabled={busy || !ids.length}
+                      onPress={() => selectArchiveGroup(ids, !all)}>
+                      {`${all ? '取消' : '全选'} ${group}`}
+                    </Button>
+                  )
+                })}
+                <Button size="xs" variant="outline" disabled={busy || !visible.length}
+                  onPress={() => selectArchiveGroup(visible.map(s => s.skillId), true)}>
+                  全选当前筛选结果
                 </Button>
                 <Button
                   size="xs"
@@ -1724,17 +1730,19 @@ function renderSkillGovernanceTab() {
                   size="xs"
                   variant="ghost"
                   disabled={busy || selectedIds.length === 0}
-                  onPress={() => applyArchiveQuickFilter(inv, 'clear')}
+                  onPress={() => selectArchiveGroup(selectedIds, false)}
                 >
                   清空选择
                 </Button>
               </Row>
 
+              <Text size="sm">{`当前全局 ${inv.globalCount} → 预计剩余 ${inv.globalCount - selected.size}（预计每轮减少约 ${formatNumber(savings)} tokens 元数据）`}</Text>
+              <Text size="xs">{`显示 ${visible.length} 项 · 筛选隐藏已选 ${hiddenCount} 项`}</Text>
               {inv.globalSkills.length === 0 ? (
                 <EmptyState icon="file-text" title="全局技能目录为空" description={inv.paths.globalSkillsLabel} />
               ) : (
                 <List label="全局技能列表">
-                  {inv.globalSkills.map((skill) => {
+                  {visible.map((skill) => {
                     const isSelected = selectedIds.includes(skill.skillId)
                     return (
                       <ListItem
@@ -1743,7 +1751,7 @@ function renderSkillGovernanceTab() {
                         title={skill.skillId}
                         description={`${CATEGORY_LABELS[skill.category]} · ~${skill.estimatedMetadataTokens} tok · ${skill.sectionCount} 节${skill.aliasCount > 0 ? ` · ${skill.aliasCount} 个别名链接` : ''}`}
                         current={isSelected}
-                        onPress={() => toggleArchiveSkill(skill.skillId)}
+                        onPress={() => selectArchiveGroup([skill.skillId], !isSelected)}
                       >
                         <Badge tone={isSelected ? 'accent' : 'neutral'}>
                           {isSelected ? '已选' : CATEGORY_LABELS[skill.category]}
@@ -1772,7 +1780,7 @@ function renderSkillGovernanceTab() {
                 <Callout tone="warning" title={`Dry-Run 归档预览（${archivePreview.toArchive.length} 项）`}>
                   <Stack gap="xs">
                     <Text size="xs">
-                      {`将迁移 ${archivePreview.toArchive.filter((i) => !i.cleanupOnly).length} 项至 Vault，移除 ${archivePreview.aliasLinksToRemove.length} 个已核验别名链接，预计节省 ~${formatNumber(archivePreview.estimatedSavedTokens)} tokens。`}
+                      {`将迁移 ${archivePreview.archivableCount} 项至 Vault，预计剩余 ${Math.max(0, inv.globalCount - archivePreview.archivableCount)} 项，冲突 ${archivePreview.conflicts.length} 项，移除 ${archivePreview.aliasLinksToRemove.length} 个已核验别名链接，预计节省 ~${formatNumber(archivePreview.estimatedSavedTokens)} tokens。`}
                     </Text>
                     {archivePreview.toArchive.length > 0 ? (
                       <Text size="xs">

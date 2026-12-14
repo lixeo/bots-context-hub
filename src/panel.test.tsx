@@ -466,6 +466,8 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
     ]
   }
 
+  skillsInv.globalSkills.push({ ...skillsInv.globalSkills[0], skillId: 'workflow-test',
+    name: 'Verify', category: 'pstack-workflow', estimatedMetadataTokens: 15 })
   const host = mockHost({
     requests: {
       'hub.overview': () =>
@@ -538,6 +540,7 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
         previewToken: 'tok-arch-1',
         expiresAt: Date.now() + 300_000,
         manifestRevision: 0,
+        archivableCount: input.skillIds.length,
         toArchive: input.skillIds.map((skillId) => ({
           skillId,
           cleanupOnly: false,
@@ -637,7 +640,20 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
   view = await mount(panel, { host, persisted: { plugin: { activeTab: stored('skills', 1) } } })
 
   // 1. Quick-select principles + Dry-Run preview: MUST NOT call skills.archive yet!
-  await view.press({ text: '全部 principle-*' })
+  await view.press({ text: '全选 pstack-principle' })
+  await view.select({ label: '技能分类' }, 'pstack-workflow')
+  await view.type({ label: 'ID 或名称前缀' }, 'VER')
+  assert.ok(view.find({ text: /显示 1 项 · 筛选隐藏已选 1 项/ }))
+  await view.press({ text: '全选当前筛选结果' })
+  assert.ok(view.find({ text: /预计剩余 12.*40 tokens/ }))
+  await view.press({ text: '预览归档 Diff' })
+  assert.ok(view.find({ text: /Dry-Run 归档预览/ }))
+  await view.press({ text: '取消 pstack-workflow' })
+  assert.ok(!view.find({ text: /Dry-Run 归档预览/ }))
+  assert.ok(view.find({ text: /预计剩余 13.*25 tokens/ }))
+  await view.press({ text: '预览归档 Diff' })
+  await view.press({ text: '刷新' })
+  assert.ok(!view.find({ text: /Dry-Run 归档预览/ }))
   await view.press({ text: '预览归档 Diff' })
   assert.equal(archiveTokens.length, 0)
   assert.ok(view.find({ text: /Dry-Run 归档预览/ }))
