@@ -1443,7 +1443,11 @@ test('L3 UTC snapshot uses UTF-16 pointer net savings and separate create/update
   } finally { store.close() }
   const closed = fs.readdirSync(path.dirname(dbPath))
   assert.deepEqual(closed, ['hub.sqlite'])
-  assert.equal(main.readL3Metrics(now).status, 'wal_unavailable')
+  const closedMetrics = main.readL3Metrics(now)
+  assert.equal(closedMetrics.status, 'ok')
+  assert.equal(closedMetrics.totalChars, 201)
+  assert.equal(main.buildHubOverview().totalEntries, 2)
+  assert.equal(main.readHubEntryDetail({ handle: 'ctx://scope/second' }).text, 'x')
   assert.deepEqual(fs.readdirSync(path.dirname(dbPath)), closed)
 })
 

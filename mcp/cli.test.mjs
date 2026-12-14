@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { openStore } from './store.mjs'
+import { openReadonlyDatabase, openStore } from './store.mjs'
 import { archiveSkills } from './skills-store.mjs'
 
 const cli = path.join(import.meta.dirname, 'cli.mjs')
@@ -55,6 +55,7 @@ test('CLI uses readOnly connections and sees committed live WAL data without che
       sqlite.DatabaseSync = class extends sqlite.DatabaseSync {
         constructor(db, opts) {
           if (!opts?.readOnly) throw Error('write connection')
+          if (db === process.env.BOTS_CONTEXT_HUB_DB) throw Error('direct source open')
           super(db, opts)
         }
       }
@@ -74,7 +75,7 @@ test('CLI uses readOnly connections and sees committed live WAL data without che
   assert.equal(run(['index'], false).code, 'DB_SIDECAR')
 })
 
-test('closed WAL is rejected before SQLite opens or adds any files', t => {
+test('closed WAL remains readable without creating source files', t => {
   const { run, dbPath } = fixture(t)
   const writer = openStore({ dbPath })
   writer.putEntry(doc)
@@ -82,8 +83,82 @@ test('closed WAL is rejected before SQLite opens or adds any files', t => {
   const before = fs.readdirSync(path.dirname(dbPath))
   assert.deepEqual(before, ['hub.sqlite'])
   assert.equal(fs.readFileSync(dbPath).readUInt16BE(18), 0x0202)
-  assert.equal(run(['index'], false).code, 'DB_SIDECAR')
+  assert.equal(run(['index']).entries[0].handle, 'ctx://test/one')
+  assert.equal(run(['get', 'ctx://test/one']).text, doc.content)
   assert.deepEqual(fs.readdirSync(path.dirname(dbPath)), before)
+})
+
+test('last writer closes between snapshot open and first query without recreating source sidecars', t => {
+  const { dbPath } = fixture(t)
+  const root = path.dirname(dbPath)
+  const writer = openStore({ dbPath })
+  const latest = '最新提交'.repeat(100000)
+  let reader
+  try {
+    writer.putEntry(doc)
+    writer.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    writer.putEntry({ ...doc, content: latest })
+    assert.ok(fs.statSync(dbPath + '-wal').size > 0)
+    const before = fs.readdirSync(root).sort()
+    reader = openReadonlyDatabase(dbPath)
+    assert.deepEqual(fs.readdirSync(root).sort(), before)
+  } finally {
+    writer.close()
+  }
+  let snapshot
+  try {
+    assert.deepEqual(fs.readdirSync(root), ['hub.sqlite'])
+    assert.equal(reader.prepare('SELECT content FROM entries').get().content, latest)
+    assert.deepEqual(fs.readdirSync(root), ['hub.sqlite'])
+    assert.equal(reader.prepare('PRAGMA query_only').get().query_only, 1)
+    assert.throws(() => reader.exec('DELETE FROM entries'), /readonly/i)
+    snapshot = path.dirname(reader.prepare('PRAGMA database_list').get().file)
+    assert.notEqual(snapshot, root)
+    if (process.platform !== 'win32') assert.equal(fs.statSync(snapshot).mode & 0o777, 0o700)
+  } finally {
+    reader.close()
+  }
+  assert.equal(fs.existsSync(snapshot), false)
+  assert.deepEqual(fs.readdirSync(root), ['hub.sqlite'])
+})
+
+test('snapshot retries changes, bounds unstable or oversized copies, and removes all scratch directories', t => {
+  const { dbPath } = fixture(t)
+  const scratch = path.join(path.dirname(dbPath), 'private-tmp')
+  fs.mkdirSync(scratch)
+  t.mock.method(os, 'tmpdir', () => scratch)
+  const writer = openStore({ dbPath })
+  writer.putEntry(doc)
+  const read = fs.readSync
+  let remainingChanges = 1
+  const hook = t.mock.method(fs, 'readSync', (...args) => {
+    const bytes = read(...args)
+    if (remainingChanges > 0) {
+      remainingChanges--
+      writer.putEntry({ ...doc, content: 'commit ' + remainingChanges })
+    }
+    return bytes
+  })
+  try {
+    const db = openReadonlyDatabase(dbPath)
+    try {
+      assert.equal(db.prepare('SELECT content FROM entries').get().content, 'commit 0')
+      assert.equal(fs.readdirSync(scratch).length, 1)
+    } finally { db.close() }
+    assert.deepEqual(fs.readdirSync(scratch), [])
+    remainingChanges = 4
+    assert.throws(() => openReadonlyDatabase(dbPath), { code: 'DB_UNSTABLE' })
+    assert.equal(remainingChanges, 1)
+    assert.deepEqual(fs.readdirSync(scratch), [])
+  } finally {
+    hook.mock.restore()
+    writer.close()
+  }
+  fs.truncateSync(dbPath, 256 * 1024 * 1024 + 1)
+  assert.throws(() => openReadonlyDatabase(dbPath), { code: 'DB_TOO_LARGE' })
+  fs.writeFileSync(dbPath, 'invalid'.repeat(100))
+  assert.throws(() => openReadonlyDatabase(dbPath), { code: 'ERR_SQLITE_ERROR' })
+  assert.deepEqual(fs.readdirSync(scratch), [])
 })
 
 test('clean non-login CLI reads isolated Vault references without any database', t => {

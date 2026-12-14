@@ -738,38 +738,125 @@ export function estimatePointerSavings(handle, summary, charCount) {
   return Math.max(0, charCount - pointerCost)
 }
 
-// SQLite may create WAL sidecars even with readOnly enabled. Check the source
-// before opening SQLite, including when the last writer has already closed.
-export function openReadonlyDatabase(dbPath) {
-  const stat = fs.statSync(dbPath, { throwIfNoEntry: false })
-  if (!stat) return null
-  if (!stat.isFile() || stat.size < 100) throw createStoreError('DB_INVALID', 'Expected a SQLite database.')
-  const source = fs.realpathSync(dbPath)
-  const wal = fs.lstatSync(source + '-wal', { throwIfNoEntry: false })
-  const shm = fs.lstatSync(source + '-shm', { throwIfNoEntry: false })
-  if (wal || shm) {
-    if (!wal?.isFile() || !shm?.isFile() || !shm.size) {
-      throw createStoreError('DB_SIDECAR', 'WAL requires both regular -wal and -shm files.')
-    }
+const SNAPSHOT_MAX_BYTES = 256n * 1024n * 1024n
+const SNAPSHOT_ATTEMPTS = 3
+
+function sourceStat(file, wal = false) {
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false })
+  if (stat && !stat.isFile()) {
+    throw createStoreError(wal ? 'DB_SIDECAR' : 'DB_INVALID', 'Expected a regular SQLite file.')
+  }
+  return stat
+}
+
+function sameFile(a, b) {
+  if (!a || !b) return a === b
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
+    a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs
+}
+
+// Copy exactly the sampled length. A growing WAL must never extend the byte budget.
+function copySnapshotFile(source, dest, stat, buffer) {
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
+  const input = fs.openSync(source, flags)
+  try {
+    if (!sameFile(stat, fs.fstatSync(input, { bigint: true }))) return false
+    const output = fs.openSync(dest, 'wx', 0o600)
     try {
-      fs.accessSync(source + '-wal', fs.constants.R_OK)
-      fs.accessSync(source + '-shm', fs.constants.R_OK)
-    } catch {
-      throw createStoreError('DB_SIDECAR', 'WAL sidecars must be readable.')
-    }
-  } else {
-    const versions = Buffer.alloc(2)
-    const fd = fs.openSync(source, 'r')
-    try {
-      if (fs.readSync(fd, versions, 0, 2, 18) !== 2) throw createStoreError('DB_INVALID', 'Incomplete SQLite header.')
+      let remaining = Number(stat.size)
+      while (remaining > 0) {
+        const n = fs.readSync(input, buffer, 0, Math.min(buffer.length, remaining), null)
+        if (!n) return false
+        fs.writeFileSync(output, buffer.subarray(0, n))
+        remaining -= n
+      }
     } finally {
-      fs.closeSync(fd)
+      fs.closeSync(output)
     }
-    if (versions[0] === 2 || versions[1] === 2) {
-      throw createStoreError('DB_SIDECAR', 'WAL sidecars missing. Retry while the parent MCP server is running.')
+  } finally {
+    fs.closeSync(input)
+  }
+  return true
+}
+
+function copyStableSnapshot(source, dest) {
+  const wal = source + '-wal'
+  const mainBefore = sourceStat(source)
+  const walBefore = sourceStat(wal, true)
+  if (!mainBefore) return false
+  if (mainBefore.size + (walBefore?.size ?? 0n) > SNAPSHOT_MAX_BYTES) {
+    throw createStoreError('DB_TOO_LARGE', 'Hub database and WAL exceed the 256 MiB snapshot budget.')
+  }
+  const buffer = Buffer.allocUnsafe(256 * 1024)
+  if (!copySnapshotFile(source, dest, mainBefore, buffer)) return false
+  if (walBefore && !copySnapshotFile(wal, dest + '-wal', walBefore, buffer)) return false
+  if (!sameFile(mainBefore, sourceStat(source)) || !sameFile(walBefore, sourceStat(wal, true))) return false
+  if (mainBefore.size < 100n) throw createStoreError('DB_INVALID', 'Incomplete SQLite database.')
+  if (walBefore && walBefore.size > 0n && walBefore.size < 32n) {
+    throw createStoreError('DB_SIDECAR', 'Incomplete WAL header.')
+  }
+  return true
+}
+
+function removeSnapshot(dir) {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 })
+}
+
+class ReadonlySnapshot extends DatabaseSync {
+  #dir
+
+  constructor(file) {
+    super(file, { readOnly: true })
+    this.#dir = path.dirname(file)
+  }
+
+  close() {
+    if (!this.#dir) return
+    try {
+      super.close()
+    } finally {
+      removeSnapshot(this.#dir)
+      this.#dir = null
     }
   }
-  return new DatabaseSync(source, { readOnly: true })
+
+  [Symbol.dispose]() {
+    this.close()
+  }
+}
+
+// SQLite opens only the private copy. Its lazy WAL index creation is then
+// independent of the lifetime of the last writer on the source database.
+export function openReadonlyDatabase(dbPath) {
+  if (!fs.statSync(dbPath, { throwIfNoEntry: false })) return null
+  const source = fs.realpathSync(dbPath)
+  for (let attempt = 0; attempt < SNAPSHOT_ATTEMPTS; attempt++) {
+    if (attempt) sleepSync(attempt * 10)
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'context-hub-read-'))
+    const file = path.join(dir, 'hub.sqlite')
+    let db
+    let ready = false
+    try {
+      fs.chmodSync(dir, 0o700)
+      try {
+        if (!copyStableSnapshot(source, file)) continue
+      } catch (err) {
+        if (err?.code === 'ENOENT') continue
+        throw err
+      }
+      db = new ReadonlySnapshot(file)
+      db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 250;')
+      db.prepare('SELECT name FROM sqlite_schema LIMIT 1').get()
+      ready = true
+      return db
+    } finally {
+      if (!ready) {
+        if (db) db.close()
+        else removeSnapshot(dir)
+      }
+    }
+  }
+  throw createStoreError('DB_UNSTABLE', 'Hub database or WAL changed during all snapshot attempts. Retry later.')
 }
 
 export class ContextHubStore {
@@ -784,11 +871,6 @@ export class ContextHubStore {
       if (!this.db) {
         this.missingReadonlyDb = true
         return
-      }
-      try {
-        this.db.exec('PRAGMA busy_timeout = 5000;')
-      } catch {
-        // Ignore PRAGMA errors in strict read-only mode.
       }
       return
     }

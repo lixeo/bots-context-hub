@@ -122,7 +122,7 @@ export interface ProviderUsageSummary {
 }
 
 export interface L3Metrics {
-  status: 'ok' | 'missing' | 'read_error' | 'wal_unavailable' | 'budget_exceeded'
+  status: 'ok' | 'missing' | 'read_error' | 'wal_unavailable' | 'snapshot_unstable' | 'budget_exceeded'
   days: Array<{ day: string; created: number; updated: number }>
   totalChars: number
   savedChars: number

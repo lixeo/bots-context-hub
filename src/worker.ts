@@ -887,7 +887,11 @@ export function readL3Metrics(now: Date): L3Metrics {
     db.exec('COMMIT')
     return result
   } catch (error) {
-    if (isRecord(error) && error.code === 'DB_SIDECAR') return { ...empty, status: 'wal_unavailable' }
+    if (isRecord(error)) {
+      if (error.code === 'DB_SIDECAR') return { ...empty, status: 'wal_unavailable' }
+      if (error.code === 'DB_UNSTABLE') return { ...empty, status: 'snapshot_unstable' }
+      if (error.code === 'DB_TOO_LARGE') return { ...empty, status: 'budget_exceeded' }
+    }
     return { ...empty, status: 'read_error' }
   } finally {
     db?.close()
