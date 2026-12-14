@@ -48,6 +48,7 @@ test('CLI uses readOnly connections and sees committed live WAL data without che
   try {
     const { handle } = store.putEntry(doc)
     store.patchSsot({ scope: doc.scope, expected_version: 0, goal: 'ship' })
+    const before = fs.readdirSync(path.dirname(dbPath)).sort()
     const wal = fs.readFileSync(dbPath + '-wal')
     const guard = `import sqlite from 'node:sqlite'
       import { syncBuiltinESMExports } from 'node:module'
@@ -63,6 +64,7 @@ test('CLI uses readOnly connections and sees committed live WAL data without che
     assert.equal(run(['index', '--limit', '1']).count, 1)
     assert.equal(run(['ssot-get', 'test']).goal, 'ship')
     assert.deepEqual(fs.readFileSync(dbPath + '-wal'), wal)
+    assert.deepEqual(fs.readdirSync(path.dirname(dbPath)).sort(), before)
   } finally { store.close() }
   fs.writeFileSync(dbPath + '-wal', 'unexpected')
   assert.equal(run(['index'], false).code, 'DB_SIDECAR')
@@ -70,6 +72,18 @@ test('CLI uses readOnly connections and sees committed live WAL data without che
   fs.unlinkSync(dbPath + '-wal')
   fs.mkdirSync(dbPath + '-wal')
   assert.equal(run(['index'], false).code, 'DB_SIDECAR')
+})
+
+test('closed WAL is rejected before SQLite opens or adds any files', t => {
+  const { run, dbPath } = fixture(t)
+  const writer = openStore({ dbPath })
+  writer.putEntry(doc)
+  writer.close()
+  const before = fs.readdirSync(path.dirname(dbPath))
+  assert.deepEqual(before, ['hub.sqlite'])
+  assert.equal(fs.readFileSync(dbPath).readUInt16BE(18), 0x0202)
+  assert.equal(run(['index'], false).code, 'DB_SIDECAR')
+  assert.deepEqual(fs.readdirSync(path.dirname(dbPath)), before)
 })
 
 test('clean non-login CLI reads isolated Vault references without any database', t => {

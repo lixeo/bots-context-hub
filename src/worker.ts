@@ -3,12 +3,12 @@
 import { execFile, execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
-import { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync } from 'node:sqlite'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { estimatePointerSavings, formatHandle, openStore, parseMarkdownSections, resolveDbPath, type ContextHubStore } from '../mcp/store.mjs'
+import { estimatePointerSavings, formatHandle, openReadonlyDatabase, openStore, parseMarkdownSections, resolveDbPath, type ContextHubStore } from '../mcp/store.mjs'
 import {
   applyBotProjection,
   applyBotRecovery,
@@ -798,7 +798,8 @@ export function readProviderUsage(provider: 'claude' | 'codex', filePath: string
   let freshnessStatus: ProviderUsageSummary['freshnessStatus'] = 'fresh'
   if (empty.scanEnabled === false) freshnessStatus = 'scan_disabled'
   else if (empty.lastScanError) freshnessStatus = 'scan_error'
-  else if (state.lastScanCompletedAt != null && empty.lastScanCompletedAt === null) freshnessStatus = 'invalid_format'
+  else if ((state.lastScanStartedAt != null && empty.lastScanStartedAt === null) ||
+           (state.lastScanCompletedAt != null && empty.lastScanCompletedAt === null)) freshnessStatus = 'invalid_format'
   else if (age < 0 || (empty.lastScanStartedAt ?? 0) > now.getTime()) freshnessStatus = 'future_timestamp'
   else if (age > 48 * 3600000) freshnessStatus = 'stale_48h'
   else if (age > 24 * 3600000) freshnessStatus = 'stale_24h'
@@ -822,7 +823,9 @@ export function readProviderUsage(provider: 'claude' | 'codex', filePath: string
     cacheReuseRatio,
     cacheRatioLabel: ratioLabel,
     turnOrEventCount,
-    note: activeDaySet.size === 0 ? `近 ${USAGE_WINDOW_DAYS} 天无用量记录` : null
+    note: freshnessStatus === 'invalid_format'
+      ? (state.lastScanStartedAt != null && empty.lastScanStartedAt === null ? '扫描开始时间格式异常' : '扫描完成时间格式异常')
+      : activeDaySet.size === 0 ? `近 ${USAGE_WINDOW_DAYS} 天无用量记录` : null
   }
 }
 
@@ -850,10 +853,10 @@ export function readL3Metrics(now: Date): L3Metrics {
   const byDay = new Map(days.map(day => [day.day, day]))
   const counts = new Map<string, number>()
   const result: L3Metrics = { ...empty, days, ssots: [], status: 'ok' }
-  let db: DatabaseSync | undefined
+  let db: DatabaseSync | null = null
   try {
-    if (!fs.statSync(dbPath, { throwIfNoEntry: false })) return empty
-    db = new DatabaseSync(dbPath, { readOnly: true })
+    db = openReadonlyDatabase(dbPath)
+    if (!db) return empty
     db.exec('PRAGMA busy_timeout = 250; BEGIN')
     // Stream metadata only. Never show partial totals as complete when a budget is reached.
     let rows = 0
@@ -882,7 +885,8 @@ export function readL3Metrics(now: Date): L3Metrics {
     result.ssots.sort((a, b) => b.updated_at - a.updated_at)
     db.exec('COMMIT')
     return result
-  } catch {
+  } catch (error) {
+    if (isRecord(error) && error.code === 'DB_SIDECAR') return { ...empty, status: 'wal_unavailable' }
     return { ...empty, status: 'read_error' }
   } finally {
     db?.close()

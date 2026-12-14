@@ -1339,6 +1339,7 @@ function renderMetricsTab() {
                 ))}
               </Stack>
             ) : <Text size="xs">{usage.l3.status === 'missing' ? '尚未建库' :
+              usage.l3.status === 'wal_unavailable' ? 'WAL 边文件缺失或不可读，已跳过只读统计。请在父 Bot 的 MCP 服务运行时刷新。' :
               usage.l3.status === 'budget_exceeded' ? '统计超过只读预算，未展示部分结果' : 'L3 读取失败'}</Text>}
           </Card>
           <Text size="xs">刷新仅重读本地快照。请从 Orca 原生用量入口触发采集，再刷新此面板。</Text>

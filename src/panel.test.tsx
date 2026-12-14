@@ -780,7 +780,6 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
     summary: 'Summary',
     content: '# Section One\nIntro body\n## Section Two\nBody 2\n'
   })
-  seedStore.close()
 
   let forceTransientSectionError = false
   let applyProjectionCalls = 0
@@ -976,6 +975,7 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
     assert.deepEqual(view.warnings, [])
     assert.deepEqual(view.refusals, [])
   } finally {
+    seedStore.close()
     if (prevDbEnv === undefined) delete process.env.BOTS_CONTEXT_HUB_DB
     else process.env.BOTS_CONTEXT_HUB_DB = prevDbEnv
     fs.rmSync(tempRoot, { recursive: true, force: true })

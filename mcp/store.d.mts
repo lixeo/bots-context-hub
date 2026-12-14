@@ -103,6 +103,7 @@ export function createStoreError(code: string, message: string, details?: Record
   details?: Record<string, unknown>
 }
 export function codePointLength(str: string): number
+export function openReadonlyDatabase(dbPath: string): import('node:sqlite').DatabaseSync | null
 export function resolveDbPath(overridePath?: string): string
 export function estimatePointerSavings(handle: string, summary: string, charCount: number): number
 export function formatHandle(scope: string, key: string): string

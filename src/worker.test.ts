@@ -727,7 +727,6 @@ test('P1-01, P1-10, P1-11 & Hardening #5: live ID over stale disk name, CLI fail
   store.putEntry({ scope: 'topic', key: 'Ünicode', title: 'Unicode', summary: 'S', content: 'Body' })
   store.putEntry({ scope: 'topic', key: 'topic/a/b', title: 'Nested', summary: 'S', content: 'Body' })
   store.putEntry({ scope: 'topic', key: 'memo.md', title: 'Double Ext', summary: 'S', content: 'Body' })
-  store.close()
 
   // Seed Phase 1 files:
   // - topic/Ünicode.md -> canonical key "Ünicode" -> ingested
@@ -811,6 +810,7 @@ test('P1-01, P1-10, P1-11 & Hardening #5: live ID over stale disk name, CLI fail
 
     assert.deepEqual(worker.refusals, [])
   } finally {
+    store.close()
     await worker.deactivate()
   }
 })
@@ -1215,7 +1215,6 @@ test('hub.entryDetail: real SECTION_NOT_FOUND from store triggers structured sec
     summary: 'Summary',
     content: '# Section One\nFirst body.\n## Section Two\nSecond body.\n'
   })
-  store.close()
 
   const worker = await mountWorker(main)
   try {
@@ -1241,6 +1240,7 @@ test('hub.entryDetail: real SECTION_NOT_FOUND from store triggers structured sec
     assert.equal(fallback.offset, 0)
     assert.match(fallback.text, /Only one section now/)
   } finally {
+    store.close()
     await worker.deactivate()
   }
 })
@@ -1382,6 +1382,9 @@ test('scanState diagnostics preserve gaps, stale data and sanitized errors with 
   assert.equal(stale.inputTokens, 10)
   assert.equal(stale.overallFirstDate, '2026-03-01')
   assert.equal(stale.windowDates.join(','), '2026-04-11,2026-04-14')
+  assert.equal(scan(1, { lastScanStartedAt: 'bad timestamp' }).freshnessStatus, 'invalid_format')
+  assert.equal(read().note, '扫描开始时间格式异常')
+  assert.equal(scan(1, { lastScanStartedAt: null }).freshnessStatus, 'fresh')
   assert.equal(scan(-1).freshnessStatus, 'future_timestamp')
   assert.equal(scan(1, {}, []).freshnessStatus, 'no_recent_activity')
   assert.equal(scan(1, { enabled: false }).freshnessStatus, 'scan_disabled')
@@ -1411,6 +1414,7 @@ test('L3 UTC snapshot uses UTF-16 pointer net savings and separate create/update
     try {
       db.prepare('UPDATE entries SET created_at = ?, updated_at = ?').run(now.getTime() - 90000, now.getTime())
     } finally { db.close() }
+    const before = fs.readdirSync(path.dirname(dbPath)).sort()
     const metrics = main.readL3Metrics(now)
     assert.equal(metrics.status, 'ok')
     assert.equal(metrics.days[5].created, 2)
@@ -1421,7 +1425,12 @@ test('L3 UTC snapshot uses UTF-16 pointer net savings and separate create/update
     assert.equal(metrics.authors[0].name, 'writer')
     assert.equal(metrics.ssots[0].goalMissing, true)
     assert.equal(main.buildHubOverview().missingAuthors, 1)
+    assert.deepEqual(fs.readdirSync(path.dirname(dbPath)).sort(), before)
   } finally { store.close() }
+  const closed = fs.readdirSync(path.dirname(dbPath))
+  assert.deepEqual(closed, ['hub.sqlite'])
+  assert.equal(main.readL3Metrics(now).status, 'wal_unavailable')
+  assert.deepEqual(fs.readdirSync(path.dirname(dbPath)), closed)
 })
 
 test('bot tools uses three concurrent reads, sanitized DTOs, isolated cache, forced refresh and total timeout', async () => {

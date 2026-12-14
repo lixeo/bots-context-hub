@@ -564,8 +564,10 @@ describe('server.mjs Round-3 regressions (lifecycle, fail-closed, dynamic wire f
     }
   })
 
-  test('P1-05a: malformed first header, \\v in Content-Length, duplicate Content-Length, and non-ASCII header fail closed with stdout EOF (<750ms) and ZERO writes', async () => {
+  test('P1-05a: malformed first header, \\v in Content-Length, duplicate Content-Length, and non-ASCII header fail closed with stdout EOF (<750ms) and ZERO writes', async t => {
     const dbPath = makeTempDb('fail-closed.sqlite')
+    const writer = openStore({ dbPath })
+    t.after(() => writer.close())
 
     async function assertFailClosedEof(payloadBuf) {
       const child = spawn(process.execPath, [SERVER_PATH], {

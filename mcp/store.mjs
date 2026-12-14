@@ -738,6 +738,40 @@ export function estimatePointerSavings(handle, summary, charCount) {
   return Math.max(0, charCount - pointerCost)
 }
 
+// SQLite may create WAL sidecars even with readOnly enabled. Check the source
+// before opening SQLite, including when the last writer has already closed.
+export function openReadonlyDatabase(dbPath) {
+  const stat = fs.statSync(dbPath, { throwIfNoEntry: false })
+  if (!stat) return null
+  if (!stat.isFile() || stat.size < 100) throw createStoreError('DB_INVALID', 'Expected a SQLite database.')
+  const source = fs.realpathSync(dbPath)
+  const wal = fs.lstatSync(source + '-wal', { throwIfNoEntry: false })
+  const shm = fs.lstatSync(source + '-shm', { throwIfNoEntry: false })
+  if (wal || shm) {
+    if (!wal?.isFile() || !shm?.isFile() || !shm.size) {
+      throw createStoreError('DB_SIDECAR', 'WAL requires both regular -wal and -shm files.')
+    }
+    try {
+      fs.accessSync(source + '-wal', fs.constants.R_OK)
+      fs.accessSync(source + '-shm', fs.constants.R_OK)
+    } catch {
+      throw createStoreError('DB_SIDECAR', 'WAL sidecars must be readable.')
+    }
+  } else {
+    const versions = Buffer.alloc(2)
+    const fd = fs.openSync(source, 'r')
+    try {
+      if (fs.readSync(fd, versions, 0, 2, 18) !== 2) throw createStoreError('DB_INVALID', 'Incomplete SQLite header.')
+    } finally {
+      fs.closeSync(fd)
+    }
+    if (versions[0] === 2 || versions[1] === 2) {
+      throw createStoreError('DB_SIDECAR', 'WAL sidecars missing. Retry while the parent MCP server is running.')
+    }
+  }
+  return new DatabaseSync(source, { readOnly: true })
+}
+
 export class ContextHubStore {
   constructor(options = {}) {
     this.dbPath = resolveDbPath(options.dbPath)
@@ -746,11 +780,11 @@ export class ContextHubStore {
     this.missingReadonlyDb = false
 
     if (this.readonly) {
-      if (!fs.existsSync(this.dbPath)) {
+      this.db = openReadonlyDatabase(this.dbPath)
+      if (!this.db) {
         this.missingReadonlyDb = true
         return
       }
-      this.db = new DatabaseSync(this.dbPath, { readOnly: true })
       try {
         this.db.exec('PRAGMA busy_timeout = 5000;')
       } catch {

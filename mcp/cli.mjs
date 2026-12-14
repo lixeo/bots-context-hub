@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import fs from 'node:fs'
 
 const help = `bots-context-hub 0.3.0 · read only
 get <handle> [--section <int|keyword>] [--offset <int>] [--max-chars <int>]
@@ -61,24 +60,8 @@ async function run(argv) {
   const { callReadTool } = await import('./read-tools.mjs')
   if (tool.startsWith('skill_')) return callReadTool(null, tool, args)
 
-  const { openStore, resolveDbPath } = await import('./store.mjs')
-  const dbPath = resolveDbPath()
-  const db = fs.statSync(dbPath, { throwIfNoEntry: false })
-  if (!db) fail('DB_MISSING', 'Hub database missing. Ask the parent Bot to initialize it.')
-  if (!db.isFile() || !db.size) fail('DB_INVALID', 'Expected a non-empty Hub database.')
-  let walActive = false
-  for (const suffix of ['-wal', '-shm']) {
-    const sidecar = fs.lstatSync(dbPath + suffix, { throwIfNoEntry: false })
-    if (suffix === '-wal') walActive = Boolean(sidecar?.size)
-    if (suffix === '-shm' && walActive && !sidecar?.size) {
-      fail('DB_SIDECAR', 'Active WAL requires a readable shared-memory sidecar.')
-    }
-    if (sidecar) {
-      if (!sidecar.isFile()) fail('DB_SIDECAR', 'Invalid WAL sidecar.')
-      fs.accessSync(dbPath + suffix, fs.constants.R_OK)
-    }
-  }
-  const store = openStore({ dbPath, readonly: true })
+  const { openStore } = await import('./store.mjs')
+  const store = openStore({ readonly: true })
   try {
     if (store.missingReadonlyDb) fail('DB_MISSING', 'Hub database unavailable.')
     store.db.exec('PRAGMA busy_timeout = 1200; BEGIN')
