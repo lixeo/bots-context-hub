@@ -1600,6 +1600,49 @@ test('Worker CLI quotes POSIX and PowerShell arguments without Orca CLI dependen
   assert.ok(sh.includes("'\\''") && !sh.includes('orca-ide'))
 })
 
+test('verified node24 alias survives registration, Orca tokenization and MCP audit round trip', async () => {
+  if (process.platform === 'win32') return
+  const root = createTempRoot()
+  const mcp = path.join(root, 'plugin folder', 'mcp')
+  fs.mkdirSync(mcp, { recursive: true })
+  const serverPath = path.join(mcp, 'server.mjs')
+  fs.writeFileSync(serverPath, '')
+  const alias = path.join(root, 'Node runtime', 'node24')
+  fs.mkdirSync(path.dirname(alias))
+  fs.symlinkSync(process.execPath, alias)
+  process.env.BOTS_CONTEXT_HUB_NODE_PATH = alias
+  process.env.BOTS_CONTEXT_HUB_BOTS_DIR = path.join(root, 'empty-bots')
+  const runtime = main.resolveMcpNodeRuntime()
+  assert.equal(runtime.meetsRequirement, true)
+  assert.equal(runtime.executablePath, alias)
+  const lookup = { ...main.queryActiveOrcaBots({ env: {
+    BOTS_CONTEXT_HUB_ACTIVE_BOTS: JSON.stringify([{ id: 'test-bot', name: 'Test' }])
+  } }), cliPath: path.join(root, 'orca-ide') }
+  const response = (detail?: string) => JSON.stringify({ ok: true, result: {
+    own: detail ? [{ name: 'bots-context-hub', remote: false, detail }] : [], inherited: []
+  } })
+  const { command } = await main.buildLocalCommands({ kind: 'register', botIds: ['test-bot'] },
+    { serverPath, runTools: async () => response() }, lookup)
+  const tail = command.slice(command.indexOf(' bot tools add ') + ' bot tools add '.length)
+  const template = execFileSync('/bin/sh', ['-c', 'set -- ' + tail + '; printf %s "$1"'], { encoding: 'utf8' })
+  const parsed = tokenizeOrcaCommand(template, 'escape')
+  assert.ok(parsed.ok)
+  assert.deepEqual(parsed.tokens, [alias, serverPath])
+  const detail = parsed.tokens.join(' ')
+  assert.equal(main.classifyTools(response(detail), serverPath).mcpStatus, 'attached_current')
+  assert.equal(main.classifyTools(response(fs.realpathSync(alias) + ' ' + serverPath), serverPath).mcpStatus, 'attached_current')
+  assert.equal(main.classifyTools(response(alias + '-unknown ' + serverPath), serverPath).mcpStatus, 'misconfigured')
+  assert.equal(main.classifyTools(response(alias + ' ' + path.join(root, 'old', 'server.mjs')), serverPath).mcpStatus,
+    'attached_other_source')
+  const audit = await main.buildComplianceAudit(true, lookup, { serverPath, runTools: async () => response(detail) })
+  assert.equal(audit.bots[0].mcpStatus, 'attached_current')
+  assert.equal(audit.bots[0].canGenerateRegisterCommand, false)
+  assert.ok(!JSON.stringify(audit).includes(root))
+  process.env.BOTS_CONTEXT_HUB_NODE_PATH = process.execPath
+  const changed = await main.buildComplianceAudit(false, lookup, { serverPath, runTools: async () => response(detail) })
+  assert.equal(changed.bots[0].mcpStatus, 'misconfigured')
+})
+
 test('audit keeps private paths out, preserves diskless MCP results and rechecks dependencies on explicit generation', async () => {
   if (process.platform === 'win32') return
   const root = createTempRoot()

@@ -1410,8 +1410,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
+function verifiedNodePaths(runtime = resolveMcpNodeRuntime()): string[] {
+  if (!runtime.meetsRequirement) return []
+  const executable = runtime.executablePath
+  const canonical = defaultResolveRealPath(executable)
+  return canonical && canonical !== executable ? [executable, canonical] : [executable]
+}
+
 // Orca returns a display string in own[].detail. Never execute it or pass it to the panel.
-export function classifyTools(stdout: string, server: string): McpAudit {
+export function classifyTools(stdout: string, server: string, verifiedNodes = verifiedNodePaths()): McpAudit {
   const invalid = unknownMcp('invalid_response')
   let response: unknown
   try { response = JSON.parse(stdout) } catch { return invalid }
@@ -1436,12 +1443,15 @@ export function classifyTools(stdout: string, server: string): McpAudit {
   if (row.remote === true) return { ...broken, transport: 'remote', matchesCurrent: false }
   if (row.remote !== false || typeof row.detail !== 'string') return broken
   const detail = row.detail.trim()
-  const command = /^(.+?[\\/]node(?:\.exe)?|node(?:\.exe)?)\s+(.+[\\/]server\.mjs)$/i.exec(detail)
-  if (!command || !path.isAbsolute(command[2]) ||
-      (!path.isAbsolute(command[1]) && !/^node(?:\.exe)?$/i.test(command[1]))) {
+  // Match the verified prefix first because both displayed paths can contain spaces.
+  const executable = verifiedNodes.find(node => detail.startsWith(node + ' '))
+    ?? /^(.+?[\\/]node(?:\.exe)?|node(?:\.exe)?)\s+/i.exec(detail)?.[1]
+  const script = executable ? detail.slice(executable.length).trimStart() : ''
+  if (!executable || (!path.isAbsolute(executable) && !/^node(?:\.exe)?$/i.test(executable)) ||
+      !path.isAbsolute(script) || !/[\\/]server\.mjs$/i.test(script)) {
     return { ...broken, transport: 'stdio', matchesCurrent: false }
   }
-  const matchesCurrent = path.relative(server, command[2]) === ''
+  const matchesCurrent = path.relative(server, script) === ''
   return { ...other, transport: 'stdio', matchesCurrent,
     mcpStatus: matchesCurrent ? 'attached_current' : 'attached_other_source',
     issue: matchesCurrent ? null : 'other_source' }
@@ -1455,9 +1465,9 @@ const runBotTools: ToolsRunner = (cli, args, timeout, env) => new Promise((resol
 })
 
 export async function probeBotTools(ids: string[], cli: string, server: string, refresh: boolean,
-  run = runBotTools, budgetMs = 8000): Promise<Map<string, McpAudit>> {
+  run = runBotTools, budgetMs = 8000, verifiedNodes = verifiedNodePaths()): Promise<Map<string, McpAudit>> {
   const env = buildOrcaCliSubprocessEnv()
-  const namespace = [os.hostname(), cli, server, resolveOrcaAppDataDir(), resolveBotsDir(),
+  const namespace = [os.hostname(), cli, server, verifiedNodes, resolveOrcaAppDataDir(), resolveBotsDir(),
     env.ORCA_PROFILE, env.ORCA_USER_DATA_DIR, env.ORCA_HOME, env.HOME, env.USERPROFILE]
   const results = new Map<string, McpAudit>()
   const deadline = Date.now() + budgetMs
@@ -1495,7 +1505,7 @@ export async function probeBotTools(ids: string[], cli: string, server: string, 
         processResult,
         new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), timeout) })
       ])
-      if (output !== null) audit = classifyTools(output, server)
+      if (output !== null) audit = classifyTools(output, server, verifiedNodes)
     } catch (err) {
       audit = unknownMcp(isRecord(err) && err.killed ? 'timeout' : 'unavailable')
     } finally {
@@ -1549,6 +1559,7 @@ function localCommandSupport(server: string) {
     && defaultIsExecutable(runtime.executablePath)
   return {
     node: runtime.executablePath,
+    verifiedNodes: nodeMeetsRequirement ? verifiedNodePaths(runtime) : [],
     status: {
       nodeMeetsRequirement, serverScriptReadable, workerCliReadable,
       nodeVersion: runtime.version?.match(/^v?(\d+\.\d+\.\d+)/)?.[1] ?? null,
@@ -1588,11 +1599,12 @@ export async function buildComplianceAudit(
   const botsDir = resolveBotsDir()
   const botsDirExists = defaultResolveRealPath(botsDir) === path.resolve(botsDir)
   const mcpServerPath = options.serverPath ?? resolveMcpServerPath()
-  const { status } = localCommandSupport(mcpServerPath)
+  const { status, verifiedNodes } = localCommandSupport(mcpServerPath)
   const commandShellKind: 'posix' | 'powershell' = process.platform === 'win32' ? 'powershell' : 'posix'
   const bots: BotComplianceItem[] = []
   const probes = activeLookup.cliPath
-    ? probeBotTools([...activeLookup.byId.keys()], activeLookup.cliPath, mcpServerPath, refresh, options.runTools)
+    ? probeBotTools([...activeLookup.byId.keys()], activeLookup.cliPath, mcpServerPath, refresh,
+      options.runTools, undefined, verifiedNodes)
     : Promise.resolve(new Map<string, McpAudit>())
   const l1 = new Map<string, BotComplianceItem['l1Status']>()
   try {
