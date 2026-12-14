@@ -787,12 +787,12 @@ test('P1-01, P1-10, P1-11 & Hardening #5: live ID over stale disk name, CLI fail
     const fake = compliance.bots.find((b) => b.dirName === 'fake-heading')
     assert.equal(live?.botName, 'Live-Codex-Name')
     assert.equal(live?.activeInOrca, true)
-    assert.equal(live?.registerCommand, null)
+    assert.equal(live?.canGenerateRegisterCommand, false)
     assert.equal(live?.mcpStatus, 'unknown')
     assert.equal(live?.l1Status, 'manual_only')
 
     assert.equal(fake?.activeInOrca, false)
-    assert.equal(fake?.registerCommand, null)
+    assert.equal(fake?.canGenerateRegisterCommand, false)
     assert.equal(fake?.hasSoulDiscipline, false)
 
     // When active bot list is empty or unavailable -> NO disk bot gets activeInOrca or registerCommand!
@@ -800,13 +800,13 @@ test('P1-01, P1-10, P1-11 & Hardening #5: live ID over stale disk name, CLI fail
     const emptyListAudit = await worker.request('compliance.audit')
     assert.equal(emptyListAudit.activeBotCheckAvailable, true)
     assert.equal(emptyListAudit.activeBots, 0)
-    assert.ok(emptyListAudit.bots.every((b) => !b.activeInOrca && b.registerCommand === null))
+    assert.ok(emptyListAudit.bots.every((b) => !b.activeInOrca && b.canGenerateRegisterCommand === false))
 
     delete process.env.BOTS_CONTEXT_HUB_ACTIVE_BOTS
     const unavailAudit = await worker.request('compliance.audit')
     assert.equal(unavailAudit.activeBotCheckAvailable, false)
     assert.equal(unavailAudit.activeBots, 0)
-    assert.ok(unavailAudit.bots.every((b) => !b.activeInOrca && b.registerCommand === null))
+    assert.ok(unavailAudit.bots.every((b) => !b.activeInOrca && b.canGenerateRegisterCommand === false))
 
     assert.deepEqual(worker.refusals, [])
   } finally {
@@ -1168,27 +1168,27 @@ test('Compliance audit: legacy diskId, duplicate live diskIds + no-id dir, and l
 
     assert.equal(byDir.get('codex-live')?.activeInOrca, true)
     assert.equal(byDir.get('codex-live')?.botId, 'live-codex-2')
-    assert.equal(byDir.get('codex-live')?.registerCommand, null)
+    assert.equal(byDir.get('codex-live')?.canGenerateRegisterCommand, false)
 
     assert.equal(byDir.get('codex-legacy')?.activeInOrca, false)
     assert.equal(byDir.get('codex-legacy')?.botId, 'stale-codex-1')
-    assert.equal(byDir.get('codex-legacy')?.registerCommand, null)
+    assert.equal(byDir.get('codex-legacy')?.canGenerateRegisterCommand, false)
 
     assert.equal(byDir.get('codex-noid-shadow')?.activeInOrca, false)
-    assert.equal(byDir.get('codex-noid-shadow')?.registerCommand, null)
+    assert.equal(byDir.get('codex-noid-shadow')?.canGenerateRegisterCommand, false)
 
     assert.equal(byDir.get('unique-noid')?.activeInOrca, true)
     assert.equal(byDir.get('unique-noid')?.botId, 'live-only-noid')
-    assert.equal(byDir.get('unique-noid')?.registerCommand, null)
+    assert.equal(byDir.get('unique-noid')?.canGenerateRegisterCommand, false)
 
     for (const dir of ['dup-a', 'dup-b', 'dup-noid']) {
       assert.equal(byDir.get(dir)?.activeInOrca, false, `${dir} must NOT be marked active`)
-      assert.equal(byDir.get(dir)?.registerCommand, null, `${dir} must NOT have registerCommand`)
+      assert.equal(byDir.get(dir)?.canGenerateRegisterCommand, false, `${dir} must NOT have registerCommand`)
     }
 
     assert.equal(audit.activeBots, 3)
     assert.equal(audit.totalBots, 8)
-    assert.equal(audit.bots.find(b => b.activeInOrca && b.botId === 'dup-live-id')?.issue, 'no_directory')
+    assert.equal(audit.bots.find(b => b.activeInOrca && b.botId === 'dup-live-id')?.hasSoulFile, null)
 
     // Even when the active dir is absent on disk, a legacy dir with a mismatched diskId MUST NOT fall back to diskName!
     fs.rmSync(path.join(botsDir, 'codex-live'), { recursive: true, force: true })
@@ -1196,7 +1196,7 @@ test('Compliance audit: legacy diskId, duplicate live diskIds + no-id dir, and l
     const auditWithoutLiveDir = await worker.request('compliance.audit')
     const legacyOnly = auditWithoutLiveDir.bots.find((b) => b.dirName === 'codex-legacy')
     assert.equal(legacyOnly?.activeInOrca, false)
-    assert.equal(legacyOnly?.registerCommand, null)
+    assert.equal(legacyOnly?.canGenerateRegisterCommand, false)
   } finally {
     await worker.deactivate()
   }
@@ -1560,9 +1560,12 @@ fi
   assert.equal(byId.get('missing')?.hasSoulDiscipline, false)
   assert.equal(byId.get('other')?.mcpStatus, 'attached_other_source')
   assert.equal(byId.get('failed')?.issue, 'unknown_with_disk_config')
-  assert.equal(byId.get('diskless')?.mcpStatus, 'unknown')
-  assert.deepEqual(audit.bots.filter(bot => bot.registerCommand).map(bot => bot.botId), ['missing'])
-  assert.match(audit.workerCliExample, /mcp\/cli\.mjs/)
+  assert.equal(byId.get('diskless')?.mcpStatus, 'missing')
+  assert.equal(byId.get('diskless')?.l1Status, 'unknown')
+  assert.equal(byId.get('diskless')?.hasSoulDiscipline, null)
+  assert.deepEqual(audit.bots.filter(bot => bot.canGenerateRegisterCommand).map(bot => bot.botId), ['missing', 'diskless'])
+  assert.ok(audit.canGenerateWorkerCliCommand)
+  assert.match((await main.buildLocalCommands({ kind: 'worker' })).command, /mcp\/cli\.mjs/)
   const target = main.buildSkillGovernanceInventory().bots.find(bot => bot.botId === 'missing')!
   const plan = main.previewProjectionAction({ botHandle: target.botHandle, profileName: 'group-common' })
   main.applyProjectionAction({ previewToken: plan.previewToken })
@@ -1577,4 +1580,74 @@ test('Worker CLI quotes POSIX and PowerShell arguments without Orca CLI dependen
   assert.ok(ps.startsWith("& 'C:\\Node 24\\node.exe' 'C:\\it’’s\\mcp\\cli.mjs'"))
   const sh = main.formatWorkerCli('/bin/node', "/x'y/$z/mcp/server.mjs", 'linux')
   assert.ok(sh.includes("'\\''") && !sh.includes('orca-ide'))
+})
+
+test('audit keeps private paths out, preserves diskless MCP results and rechecks dependencies on explicit generation', async () => {
+  if (process.platform === 'win32') return
+  const root = createTempRoot()
+  process.env.BOTS_CONTEXT_HUB_BOTS_DIR = path.join(root, 'empty-bots')
+  const home = path.join(root, 'private-username')
+  const mcp = path.join(home, 'plugin folder', 'mcp')
+  fs.mkdirSync(mcp, { recursive: true })
+  const serverPath = path.join(mcp, 'server.mjs')
+  const cliPath = path.join(mcp, 'cli.mjs')
+  const node = path.join(home, 'node')
+  fs.symlinkSync(process.execPath, node)
+  process.env.BOTS_CONTEXT_HUB_NODE_PATH = node
+  for (const file of [serverPath, cliPath]) fs.writeFileSync(file, '')
+  const registry = ['current', 'other', 'bad', 'missing'].map(id => ({ id, name: id }))
+  const lookup = { ...main.queryActiveOrcaBots({ env: { BOTS_CONTEXT_HUB_ACTIVE_BOTS: JSON.stringify(registry) } }),
+    cliPath: path.join(home, 'orca-ide') }
+  let mounted = false
+  const runTools = async (_cli: string, args: string[]) => {
+    const id = args[5]
+    const detail = node + ' ' + (id === 'other' ? path.join(home, 'alt', 'server.mjs') : serverPath)
+    const own = id === 'missing' && !mounted ? [] : [{ name: 'bots-context-hub', detail, remote: id === 'bad' }]
+    return JSON.stringify({ ok: true, result: { own, inherited: [] } })
+  }
+  const options = { serverPath, runTools }
+  const audit = () => main.buildComplianceAudit(true, lookup, options)
+  const command = (botIds = ['missing']) => main.buildLocalCommands({ kind: 'register', botIds }, options, lookup)
+  const workerCli = () => main.buildLocalCommands({ kind: 'worker' }, options)
+  const snapshot = await audit()
+  const json = JSON.stringify(snapshot)
+  for (const raw of [node, home, serverPath, cliPath, 'private-username', 'bot tools add', 'ctx://', 'registerCommand']) {
+    assert.ok(!json.includes(raw))
+  }
+  assert.deepEqual(snapshot.bots.map(b => b.mcpStatus), ['attached_current', 'attached_other_source', 'misconfigured', 'missing'])
+  assert.ok(snapshot.bots.every(b => b.hasSoulFile === null && b.l1Status === 'unknown'))
+  assert.deepEqual(snapshot.bots.filter(b => b.canGenerateRegisterCommand).map(b => b.botId), ['missing'])
+  assert.ok((await command()).command.includes(serverPath))
+  assert.ok((await workerCli()).command.includes(cliPath))
+  for (const id of ['current', 'other', 'bad', 'inactive', '../invalid']) {
+    await assert.rejects(() => command(['missing', id]), /本机命令不可用/)
+  }
+  mounted = true
+  await assert.rejects(() => command(), /本机命令不可用/)
+  mounted = false
+  const oldNode = path.join(home, 'node18')
+  fs.writeFileSync(oldNode, '#!/bin/sh\necho 18.19.1\n', { mode: 0o755 })
+  for (const invalid of [oldNode, path.join(home, 'absent')]) {
+    process.env.BOTS_CONTEXT_HUB_NODE_PATH = invalid
+    const disabled = await audit()
+    assert.equal(disabled.nodeMeetsRequirement, false)
+    assert.equal(disabled.canGenerateWorkerCliCommand, false)
+    assert.ok(disabled.bots.every(b => !b.canGenerateRegisterCommand))
+    await assert.rejects(() => command(), /本机命令不可用/)
+    await assert.rejects(workerCli, /本机命令不可用/)
+  }
+  process.env.BOTS_CONTEXT_HUB_NODE_PATH = node
+  if (process.getuid?.() !== 0) {
+    fs.chmodSync(serverPath, 0)
+    assert.equal((await audit()).canGenerateRegisterCommand, false)
+    await assert.rejects(() => command(), /本机命令不可用/)
+  }
+  fs.unlinkSync(serverPath)
+  assert.equal((await audit()).serverScriptReadable, false)
+  await assert.rejects(() => command(), /本机命令不可用/)
+  fs.mkdirSync(serverPath)
+  assert.equal((await audit()).canGenerateRegisterCommand, false)
+  fs.unlinkSync(cliPath)
+  assert.equal((await audit()).canGenerateWorkerCliCommand, false)
+  await assert.rejects(workerCli, /本机命令不可用/)
 })

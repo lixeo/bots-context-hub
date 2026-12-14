@@ -148,7 +148,7 @@ export interface McpAudit {
   transport: 'stdio' | 'remote' | null
   matchesCurrent: boolean | null
   issue: 'unknown_with_disk_config' | 'unavailable' | 'timeout' | 'invalid_response'
-    | 'invalid_config' | 'other_source' | 'no_directory' | null
+    | 'invalid_config' | 'other_source' | null
 }
 
 export interface BotComplianceItem extends McpAudit {
@@ -157,31 +157,32 @@ export interface BotComplianceItem extends McpAudit {
   botName: string
   botId: string | null
   activeInOrca: boolean
-  hasSoulFile: boolean
-  hasSoulDiscipline: boolean
-  hasSkillFile: boolean
-  compliant: boolean
-  registerCommand: string | null
+  hasSoulFile: boolean | null
+  hasSoulDiscipline: boolean | null
+  hasSkillFile: boolean | null
+  compliant: boolean | null
+  canGenerateRegisterCommand: boolean
 }
 
 export interface ComplianceAudit {
-  botsDir: string
   botsDirExists: boolean
   activeBotCheckAvailable: boolean
   totalBots: number
   activeBots: number
   compliantBots: number
   bots: BotComplianceItem[]
-  mcpServerPath: string
-  nodeExecutablePath: string
+  canGenerateRegisterCommand: boolean
+  canGenerateWorkerCliCommand: boolean
+  serverScriptReadable: boolean
+  workerCliReadable: boolean
   nodeVersion: string | null
   nodeMeetsRequirement: boolean
   nodeIssueReason?: string | null
   commandShellKind: 'posix' | 'powershell'
-  workerCliExample: string
-  registerCommandExample: string
   refreshedAt: number
 }
+
+export type LocalCommandRequest = { kind: 'worker' } | { kind: 'register'; botIds: string[] }
 
 export type SkillCategory =
   | 'pstack-principle'
@@ -462,6 +463,7 @@ declare module 'orca' {
     }
     'metrics.usage': { output: UsageMetrics }
     'compliance.audit': { input: { refresh?: boolean } | undefined; output: ComplianceAudit }
+    'compliance.buildCommands': { input: LocalCommandRequest; output: { command: string } }
     'skills.inventory': { output: SkillGovernanceInventory }
     'skills.previewArchive': {
       input: { skillIds: string[] }

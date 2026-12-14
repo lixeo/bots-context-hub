@@ -143,7 +143,6 @@ const sampleUsage: UsageMetrics = {
 }
 
 const sampleCompliance: ComplianceAudit = {
-  botsDir: 'C:/Users/demo/.orca/bots',
   botsDirExists: true,
   activeBotCheckAvailable: true,
   totalBots: 2,
@@ -160,8 +159,7 @@ const sampleCompliance: ComplianceAudit = {
       hasSkillFile: true,
       compliant: true,
       mcpStatus: 'missing', serviceName: null, transport: null, matchesCurrent: null, issue: null, l1Status: 'missing',
-      registerCommand:
-        "orca bot tools add '''C:\\Program Files\\nodejs\\node.exe'' ''C:\\repo\\mcp\\server.mjs''' --name bots-context-hub --bot 'bot-codex-1' --environment local"
+      canGenerateRegisterCommand: true
     },
     {
       dirName: 'chat',
@@ -173,17 +171,14 @@ const sampleCompliance: ComplianceAudit = {
       hasSkillFile: false,
       compliant: false,
       mcpStatus: 'unknown', serviceName: null, transport: null, matchesCurrent: null, issue: 'unavailable', l1Status: 'unknown',
-      registerCommand: null
+      canGenerateRegisterCommand: false
     }
   ],
-  mcpServerPath: 'C:/repo/bots-context-hub/mcp/server.mjs',
-  nodeExecutablePath: 'C:\\Program Files\\nodejs\\node.exe',
   nodeVersion: '24.21.0',
   nodeMeetsRequirement: true,
+  serverScriptReadable: true, workerCliReadable: true,
+  canGenerateRegisterCommand: true, canGenerateWorkerCliCommand: true,
   commandShellKind: 'powershell',
-  workerCliExample: "'/bin/node' '/mcp/cli.mjs' get 'ctx://scope/key' --section 1",
-  registerCommandExample:
-    "orca bot tools add '''C:\\Program Files\\nodejs\\node.exe'' ''C:\\repo\\mcp\\server.mjs''' --name bots-context-hub --bot 'bot-codex-1' --environment local",
   refreshedAt: 1796890000000
 }
 
@@ -259,22 +254,18 @@ const emptyUsage: UsageMetrics = {
 }
 
 const emptyCompliance: ComplianceAudit = {
-  botsDir: 'C:/Users/demo/.orca/bots',
   botsDirExists: false,
   activeBotCheckAvailable: false,
   totalBots: 0,
   activeBots: 0,
   compliantBots: 0,
   bots: [],
-  mcpServerPath: 'C:/repo/bots-context-hub/mcp/server.mjs',
-  nodeExecutablePath: '<node24-absolute-path>',
   nodeVersion: null,
   nodeMeetsRequirement: false,
+  serverScriptReadable: true, workerCliReadable: true,
+  canGenerateRegisterCommand: false, canGenerateWorkerCliCommand: false,
   nodeIssueReason: null,
   commandShellKind: 'posix',
-  workerCliExample: "'/bin/node' '/mcp/cli.mjs' get 'ctx://scope/key' --section 1",
-  registerCommandExample:
-    'orca bot tools add "\'<node24-absolute-path>\' \'/repo/bots-context-hub/mcp/server.mjs\'" --name bots-context-hub --bot \'<bot-name>\' --environment local',
   refreshedAt: 1796890000000
 }
 

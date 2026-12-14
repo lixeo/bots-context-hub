@@ -34,6 +34,7 @@ import type {
   HubEntryDetail,
   HubOverview,
   HubSsot,
+  LocalCommandRequest,
   ProviderUsageSummary,
   SkillArchivePreview,
   SkillCategory,
@@ -117,6 +118,9 @@ const selectedSection = atom<string>('all')
 const pageHistory = atom<number[]>([0])
 const handleBoxOpen = atom<boolean>(false)
 const selectedMountIds = atom<string[]>([])
+const localCommand = atom<{ kind: LocalCommandRequest['kind']; code: string } | null>(null)
+const commandLoading = atom<boolean>(false)
+const commandError = atom<string | null>(null)
 const complianceFilter = atom<string>('all')
 
 // Independent per-tab loading and error states (fault isolation).
@@ -159,6 +163,7 @@ let overviewSeq = 0
 let detailSeq = 0
 let usageSeq = 0
 let complianceSeq = 0
+let commandSeq = 0
 let skillsSeq = 0
 let skillsPreviewSeq = 0
 
@@ -334,8 +339,34 @@ async function loadUsageMetrics(): Promise<void> {
   }
 }
 
+function clearLocalCommand(): void {
+  commandSeq++
+  set(localCommand, null)
+  set(commandError, null)
+  set(commandLoading, false)
+}
+
+function selectMountIds(ids: string[]): void {
+  clearLocalCommand()
+  set(selectedMountIds, ids)
+}
+
+async function showLocalCommand(input: LocalCommandRequest): Promise<void> {
+  clearLocalCommand()
+  const seq = commandSeq
+  set(commandLoading, true)
+  try {
+    const { command } = await plugin.request('compliance.buildCommands', input)
+    if (seq === commandSeq) set(localCommand, { kind: input.kind, code: command })
+  } catch {
+    if (seq === commandSeq) set(commandError, '本机命令生成失败，请刷新并检查运行时、插件脚本与挂载状态。')
+  } finally {
+    if (seq === commandSeq) set(commandLoading, false)
+  }
+}
+
 async function loadComplianceAudit(refresh = true): Promise<void> {
-  set(selectedMountIds, [])
+  selectMountIds([])
   set(complianceAtom, null)
   const seq = ++complianceSeq
   set(complianceLoading, true)
@@ -1375,9 +1406,12 @@ function renderComplianceTab() {
     const l1 = bot.l1Status === 'missing'
     return filter === 'all' || (filter === 'mcp' ? mcp : filter === 'l1' ? l1 : mcp || l1)
   })
-  const candidates = active.filter(bot => bot.botId && bot.mcpStatus === 'missing' && bot.registerCommand)
+  const candidates = audit.nodeMeetsRequirement && audit.canGenerateRegisterCommand
+    ? active.filter(bot => bot.botId && bot.mcpStatus === 'missing' && bot.canGenerateRegisterCommand) : []
   const selected = read(selectedMountIds)
-  const commands = candidates.filter(bot => selected.includes(getComplianceBotKey(bot)))
+  const targets = candidates.map(getComplianceBotKey).filter(id => selected.includes(id))
+  const local = read(localCommand)
+  const loading = read(commandLoading)
   const inventory = read(skillsInventoryAtom)
 
   return (
@@ -1386,12 +1420,19 @@ function renderComplianceTab() {
         <Stack gap="xs">
           {!audit.nodeMeetsRequirement ? (
             <Callout tone="warning" title="未检测到满足要求的 Node.js 24+ 运行时">
-              <Text size="xs">{(audit.nodeIssueReason ?? '未找到 Node 24') + ' 请替换 <node24-absolute-path> 或设置 BOTS_CONTEXT_HUB_NODE_PATH。'}</Text>
+              <Text size="xs">{audit.nodeIssueReason ?? '请配置 BOTS_CONTEXT_HUB_NODE_PATH 后刷新。'}</Text>
             </Callout>
           ) : <Text size="xs">{`Node v${audit.nodeVersion} · ${audit.commandShellKind}`}</Text>}
-          <CodeView code={audit.workerCliExample} language="sh" label="Worker 只读调用" wrap />
+          {!audit.workerCliReadable ? <Text size="xs">mcp/cli.mjs 缺失或不可读，无法生成派工命令。</Text> : null}
+          {audit.nodeMeetsRequirement && audit.canGenerateWorkerCliCommand ? (
+            <Button size="xs" disabled={loading} onPress={() => void showLocalCommand({ kind: 'worker' })}>
+              查看 Worker 命令（仅用于本机复制）
+            </Button>
+          ) : null}
+          {local?.kind === 'worker' ? <CodeView code={local.code} language="sh" label="Worker 只读调用" wrap /> : null}
         </Stack>
       </Card>
+      {read(commandError) ? <Callout tone="warning" title="无法生成命令"><Text size="xs">{read(commandError)}</Text></Callout> : null}
       <Card title={`MCP 与 L1 核验 · 活跃 ${active.length}`} description="SOUL 纪律标题仅作提醒，不影响接入资格。">
         <Stack gap="sm">
           {!audit.activeBotCheckAvailable ? (
@@ -1414,11 +1455,11 @@ function renderComplianceTab() {
               <Stack key={id} gap="xs">
                 <Text weight="semibold" size="sm">{formatComplianceBotLabel(bot)}</Text>
                 <Text size="xs">{`MCP · ${bot.issue === 'unknown_with_disk_config' ? '发现私有配置，运行态未知，请人工检查' : mcpLabels[bot.mcpStatus]}${bot.issue === 'timeout' ? '（超时）' : ''}`}</Text>
-                <Text size="xs">{`L1 · ${l1Labels[bot.l1Status]} · ${!bot.dirName ? '无唯一磁盘目录' : bot.hasSoulDiscipline ? 'SOUL 已含纪律标题' : 'SOUL 缺纪律标题'}`}</Text>
+                <Text size="xs">{`L1 · ${l1Labels[bot.l1Status]} · ${!bot.dirName ? '无唯一磁盘目录，SOUL 未知' : bot.hasSoulDiscipline ? 'SOUL 已含纪律标题' : 'SOUL 缺纪律标题'}`}</Text>
                 <Row gap="xs" wrap>
                   {candidates.includes(bot) ? (
                     <Button size="xs" variant="outline" onPress={() =>
-                      set(selectedMountIds, checked ? selected.filter(key => key !== id) : [...selected, id])}>
+                      selectMountIds(checked ? selected.filter(key => key !== id) : [...selected, id])}>
                       {`${checked ? '取消' : '选择'}接入 · ${id}`}
                     </Button>
                   ) : null}
@@ -1427,6 +1468,7 @@ function renderComplianceTab() {
                       invalidatePendingSkillPreviews()
                       set(selectedProjectionBotHandle, target.botHandle)
                       set(selectedProjectionProfile, 'group-common')
+                      clearLocalCommand()
                       set(activeTab, 'skills')
                     }}>{`前往 L1 投影 · ${id}`}</Button>
                   ) : null}
@@ -1436,12 +1478,16 @@ function renderComplianceTab() {
           })}
         </Stack>
       </Card>
-      <Card title={`增量接入命令 (${commands.length})`} description="仅含已选且确认缺 MCP 的活跃 Bot，跨筛选保留。请人工复制执行。">
+      <Card title={`增量接入命令 (${targets.length})`} description="仅限已选且确认缺 MCP 的活跃 Bot，生成前重新核验。">
         <Stack gap="xs">
-          {commands.length ? (
-            <CodeView code={commands.map(bot => bot.registerCommand).join('\\n')} language="sh" label="orca bot tools add 命令" wrap />
+          {!audit.serverScriptReadable ? <Text size="xs">mcp/server.mjs 缺失或不可读，已禁用接入。</Text> : null}
+          {targets.length ? (
+            <Button size="xs" disabled={loading} onPress={() => void showLocalCommand({ kind: 'register', botIds: targets })}>
+              查看接入命令（仅用于本机复制）
+            </Button>
           ) : <Text size="xs">尚未选择接入目标</Text>}
-          {commands.length ? <Button size="xs" variant="ghost" onPress={() => set(selectedMountIds, [])}>清空接入选择</Button> : null}
+          {local?.kind === 'register' ? <CodeView code={local.code} language="sh" label="orca bot tools add 命令" wrap /> : null}
+          {targets.length ? <Button size="xs" variant="ghost" onPress={() => selectMountIds([])}>清空接入选择</Button> : null}
         </Stack>
       </Card>
     </Stack>
@@ -2009,6 +2055,7 @@ export default function Panel() {
         value={tab}
         onChange={(val) => {
           invalidatePendingSkillPreviews()
+          clearLocalCommand()
           set(activeTab, val)
         }}
       >

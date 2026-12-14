@@ -1,5 +1,6 @@
 // Panel component tests covering byte-trimmed pagination (9 long summaries & 204->201 exact back),
 // error-state switch-to-all recovery, __all__ scope namespace isolation, and hiding disk bot commands when CLI unavailable/empty.
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -222,7 +223,6 @@ test('P1-10: byte-trimmed 9-entry scope shows next page, irregular offset stack 
       'metrics.usage': () => usageFixture,
       'compliance.audit': () =>
         ({
-          botsDir: 'C:/tmp/bots',
           botsDirExists: true,
           activeBotCheckAvailable: false,
           totalBots: 1,
@@ -239,16 +239,14 @@ test('P1-10: byte-trimmed 9-entry scope shows next page, irregular offset stack 
               hasSkillFile: true,
               compliant: true,
               mcpStatus: 'unknown', serviceName: null, transport: null, matchesCurrent: null, issue: 'unavailable', l1Status: 'unknown',
-              registerCommand: null
+              canGenerateRegisterCommand: false
             }
           ],
-          mcpServerPath: 'C:/repo/mcp/server.mjs',
-          nodeExecutablePath: '/usr/local/bin/node',
           nodeVersion: '24.21.0',
           nodeMeetsRequirement: true,
+          serverScriptReadable: true, workerCliReadable: true,
+          canGenerateRegisterCommand: true, canGenerateWorkerCliCommand: true,
           commandShellKind: 'posix' as const,
-          workerCliExample: "'/bin/node' '/mcp/cli.mjs' get 'ctx://scope/key' --section 1",
-          registerCommandExample: "orca bot tools add 'node' --name bots-context-hub --bot '<bot>' --environment local",
           refreshedAt: 1
         }) satisfies ComplianceAudit,
       'skills.inventory': () => emptySkillsFixture
@@ -336,20 +334,17 @@ test('Round-4: persisted selectedScope v2 migration (all / scope:long9 / __all__
         'metrics.usage': () => usageFixture,
         'compliance.audit': () =>
           ({
-            botsDir: 'C:/tmp/bots',
             botsDirExists: false,
             activeBotCheckAvailable: false,
             totalBots: 0,
             activeBots: 0,
             compliantBots: 0,
             bots: [],
-            mcpServerPath: 'C:/repo/mcp/server.mjs',
-            nodeExecutablePath: '/usr/local/bin/node',
             nodeVersion: '24.21.0',
             nodeMeetsRequirement: true,
+            serverScriptReadable: true, workerCliReadable: true,
+            canGenerateRegisterCommand: true, canGenerateWorkerCliCommand: true,
             commandShellKind: 'posix' as const,
-            workerCliExample: "'/bin/node' '/mcp/cli.mjs' get 'ctx://scope/key' --section 1",
-            registerCommandExample: "orca bot tools add 'node' --name bots-context-hub --bot '<bot>' --environment local",
             refreshedAt: 1
           }) satisfies ComplianceAudit,
         'skills.inventory': () => emptySkillsFixture
@@ -510,20 +505,17 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
       'metrics.usage': () => usageFixture,
       'compliance.audit': () =>
         ({
-          botsDir: 'C:/tmp/bots',
           botsDirExists: true,
           activeBotCheckAvailable: true,
           totalBots: 1,
           activeBots: 1,
           compliantBots: 1,
           bots: [],
-          mcpServerPath: 'C:/repo/mcp/server.mjs',
-          nodeExecutablePath: '/usr/local/bin/node',
           nodeVersion: '24.21.0',
           nodeMeetsRequirement: true,
+          serverScriptReadable: true, workerCliReadable: true,
+          canGenerateRegisterCommand: true, canGenerateWorkerCliCommand: true,
           commandShellKind: 'posix' as const,
-          workerCliExample: "'/bin/node' '/mcp/cli.mjs' get 'ctx://scope/key' --section 1",
-          registerCommandExample: "orca bot tools add 'node' --name bots-context-hub --bot 'bot-builder-1' --environment local",
           refreshedAt: 1
         }) satisfies ComplianceAudit,
       'skills.inventory': () => skillsInv,
@@ -733,20 +725,17 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
       'metrics.usage': () => usageFixture,
       'compliance.audit': () =>
         ({
-          botsDir: 'C:/tmp/bots',
           botsDirExists: false,
           activeBotCheckAvailable: false,
           totalBots: 0,
           activeBots: 0,
           compliantBots: 0,
           bots: [],
-          mcpServerPath: 'C:/repo/mcp/server.mjs',
-          nodeExecutablePath: '/usr/local/bin/node',
           nodeVersion: '24.21.0',
           nodeMeetsRequirement: true,
+          serverScriptReadable: true, workerCliReadable: true,
+          canGenerateRegisterCommand: true, canGenerateWorkerCliCommand: true,
           commandShellKind: 'posix' as const,
-          workerCliExample: "'/bin/node' '/mcp/cli.mjs' get 'ctx://scope/key' --section 1",
-          registerCommandExample: "orca bot tools add 'node' --name bots-context-hub --bot '<bot>' --environment local",
           refreshedAt: 1
         }) satisfies ComplianceAudit,
       'skills.inventory': () => {
@@ -781,6 +770,12 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
     content: '# Section One\nIntro body\n## Section Two\nBody 2\n'
   })
 
+  let commandRequests = 0
+  let nodeReady = true
+  let serverReady = true
+  const registry = ['bot-id-a', 'bot-id-b'].map(id => ({ name: 'Shared-Bot', id }))
+  const lookup = { ...worker.queryActiveOrcaBots({ env: { BOTS_CONTEXT_HUB_ACTIVE_BOTS: JSON.stringify(registry) } }),
+    cliPath: path.join(tempRoot, 'orca-ide') }
   let forceTransientSectionError = false
   let applyProjectionCalls = 0
 
@@ -801,9 +796,14 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
           l3: { ...usageFixture.l3, status: 'ok' as const, totalChars: 888,
             days: [{ day: '2026-03-01', created: 1, updated: 1 }] }
         }),
+        'compliance.buildCommands': async input => {
+          commandRequests++
+          return worker.buildLocalCommands(input, {
+            runTools: async () => JSON.stringify({ ok: true, result: { own: [], inherited: [] } })
+          }, lookup)
+        },
         'compliance.audit': () =>
           ({
-            botsDir: '/tmp/bots',
             botsDirExists: true,
             activeBotCheckAvailable: true,
             totalBots: 3,
@@ -820,13 +820,13 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
                 hasSkillFile: true,
                 compliant: true,
                 mcpStatus: 'missing', serviceName: null, transport: null, matchesCurrent: null, issue: null, l1Status: 'missing',
-                registerCommand: 'orca bot tools add "\'/bin/node\' \'/mcp/server.mjs\'" --name bots-context-hub --bot \'bot-id-a\' --environment local'
+                canGenerateRegisterCommand: true
               },
               {
                 dirName: 'wrong-package', botId: 'other', botName: 'Other', activeInOrca: true,
                 hasSoulFile: false, hasSoulDiscipline: false, hasSkillFile: true, compliant: false,
                 mcpStatus: 'attached_other_source', serviceName: 'bots-context-hub', transport: 'stdio',
-                matchesCurrent: false, issue: 'other_source', l1Status: 'matched', registerCommand: null
+                matchesCurrent: false, issue: 'other_source', l1Status: 'matched', canGenerateRegisterCommand: false
               },
               {
                 dirName: 'codex-b',
@@ -838,17 +838,15 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
                 hasSkillFile: false,
                 compliant: false,
                 mcpStatus: 'missing', serviceName: null, transport: null, matchesCurrent: null, issue: null, l1Status: 'missing',
-                registerCommand: 'orca bot tools add "\'/bin/node\' \'/mcp/server.mjs\'" --name bots-context-hub --bot \'bot-id-b\' --environment local'
+                canGenerateRegisterCommand: true
               }
             ],
-            mcpServerPath: '/mcp/server.mjs',
-            nodeExecutablePath: '/bin/node',
             nodeVersion: '24.21.0',
-            nodeMeetsRequirement: true,
+            nodeMeetsRequirement: nodeReady,
+            serverScriptReadable: serverReady, workerCliReadable: true,
+            canGenerateRegisterCommand: nodeReady && serverReady, canGenerateWorkerCliCommand: nodeReady,
             nodeIssueReason: null,
             commandShellKind: 'posix',
-            workerCliExample: "'/bin/node' '/mcp/cli.mjs' get 'ctx://scope/key' --section 1",
-            registerCommandExample: 'orca bot tools add "\'/bin/node\' \'/mcp/server.mjs\'" --name bots-context-hub --bot \'bot-id-a\' --environment local',
             refreshedAt: 1
           }) satisfies ComplianceAudit,
         'skills.inventory': () => ({
@@ -949,15 +947,44 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
     await view.select({ label: '接入筛选' }, 'mcp')
     assert.equal(view.find({ text: /其他来源，请人工检查/ }), null)
     await view.press({ text: '选择接入 · bot-id-a' })
+    assert.equal(commandRequests, 0)
+    assert.equal(view.find({ label: 'Worker 只读调用' }), null)
+    await view.press({ text: '查看 Worker 命令（仅用于本机复制）' })
+    assert.ok(view.find({ label: 'Worker 只读调用' }))
+    await view.press({ text: '查看接入命令（仅用于本机复制）' })
     const firstCode = view.find({ label: 'orca bot tools add 命令' })
     assert.ok(firstCode && JSON.stringify(firstCode).includes('bot-id-a'))
     assert.ok(!JSON.stringify(firstCode).includes('bot-id-b'))
     await view.press({ text: '选择接入 · bot-id-b' })
     assert.ok(view.find({ text: /增量接入命令 \(2\)/ }))
+    assert.equal(view.find({ label: 'orca bot tools add 命令' }), null)
+    await view.press({ text: '查看接入命令（仅用于本机复制）' })
+    const batch = view.find({ label: 'orca bot tools add 命令' })
+    assert.ok(batch)
+    const code = (batch.props as { code: string }).code
+    assert.equal(code.split('\n').length, 2)
+    if (process.platform === 'linux') {
+      fs.writeFileSync(lookup.cliPath, '#!/bin/sh\nprintf "%s %s %s %s %s %s %s\\n" "$#" "$1" "$2" "$3" "$7" "$8" "${10}"\n', { mode: 0o755 })
+      const calls = execFileSync('/bin/sh', ['-c', code], { env: { PATH: tempRoot }, encoding: 'utf8' })
+      assert.deepEqual(calls.trim().split('\n'), [
+        '10 bot tools add --bot bot-id-a local', '10 bot tools add --bot bot-id-b local'
+      ])
+    }
     await view.press({ text: '取消接入 · bot-id-a' })
+    assert.equal(view.find({ label: 'orca bot tools add 命令' }), null)
+    await view.press({ text: '查看接入命令（仅用于本机复制）' })
     const secondCode = view.find({ label: 'orca bot tools add 命令' })
     assert.ok(secondCode && JSON.stringify(secondCode).includes('bot-id-b'))
     assert.ok(!JSON.stringify(secondCode).includes('bot-id-a'))
+    for (const unavailable of ['node', 'server']) {
+      nodeReady = unavailable !== 'node'
+      serverReady = unavailable !== 'server'
+      await view.press({ text: '刷新' })
+      assert.equal(view.find({ text: '选择接入 · bot-id-a' }), null)
+      assert.equal(view.find({ text: '查看接入命令（仅用于本机复制）' }), null)
+      assert.equal(view.find({ label: 'orca bot tools add 命令' }), null)
+    }
+    assert.equal(commandRequests, 4)
     await view.select({ label: '接入筛选' }, 'l1')
     await view.press({ text: '前往 L1 投影 · bot-id-a' })
     assert.ok(view.find({ label: '目标活跃 Bot（实时注册表已校验）' }))

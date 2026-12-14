@@ -32,6 +32,7 @@ import type {
   HubEntryDetail,
   HubOverview,
   L3Metrics,
+  LocalCommandRequest,
   McpAudit,
   Phase1ContextFile,
   ProviderUsageSummary,
@@ -1528,13 +1529,62 @@ interface AuditOptions {
   serverPath?: string
 }
 
+function readableScript(script: string): boolean {
+  try {
+    if (!path.isAbsolute(script) || /[\r\n]/.test(script) || !fs.statSync(script).isFile()) return false
+    fs.accessSync(script, fs.constants.R_OK)
+    return true
+  } catch { return false }
+}
+
+function localCommandSupport(server: string) {
+  const runtime = resolveMcpNodeRuntime({})
+  const serverScriptReadable = readableScript(server)
+  const workerCliReadable = readableScript(path.join(path.dirname(server), 'cli.mjs'))
+  const nodeMeetsRequirement = runtime.meetsRequirement && !/[\r\n]/.test(runtime.executablePath)
+    && defaultIsExecutable(runtime.executablePath)
+  return {
+    node: runtime.executablePath,
+    status: {
+      nodeMeetsRequirement, serverScriptReadable, workerCliReadable,
+      nodeVersion: runtime.version?.match(/^v?(\d+\.\d+\.\d+)/)?.[1] ?? null,
+      nodeIssueReason: nodeMeetsRequirement ? null : '未找到可执行的 Node 24+，请检查 BOTS_CONTEXT_HUB_NODE_PATH。',
+      canGenerateRegisterCommand: nodeMeetsRequirement && serverScriptReadable,
+      canGenerateWorkerCliCommand: nodeMeetsRequirement && workerCliReadable
+    }
+  }
+}
+
+export async function buildLocalCommands(
+  input: LocalCommandRequest, options: AuditOptions = {}, lookup?: ReturnType<typeof queryActiveOrcaBots>
+): Promise<{ command: string }> {
+  const server = options.serverPath ?? resolveMcpServerPath()
+  const unavailable = '本机命令不可用，请刷新并检查 Node 24、插件脚本与 Bot 挂载状态。'
+  if (input?.kind === 'worker') {
+    const { node, status } = localCommandSupport(server)
+    if (!status.canGenerateWorkerCliCommand) throw new Error(unavailable)
+    return { command: formatWorkerCli(node, server) }
+  }
+  if (input?.kind !== 'register' || !Array.isArray(input.botIds) || !input.botIds.length ||
+      !input.botIds.every(id => typeof id === 'string' && botIdPattern.test(id))) throw new Error(unavailable)
+  const ids = [...new Set(input.botIds)]
+  const active = lookup ?? queryActiveOrcaBots()
+  if (!active.available || !active.cliPath || !ids.every(id => active.byId.has(id))) throw new Error(unavailable)
+  const current = await probeBotTools(ids, active.cliPath, server, true, options.runTools)
+  const { node, status } = localCommandSupport(server)
+  if (!status.canGenerateRegisterCommand || !ids.every(id => current.get(id)?.mcpStatus === 'missing')) {
+    throw new Error(unavailable)
+  }
+  return { command: ids.map(id => formatBotToolsAddCommand(server, id, node)).join('\n') }
+}
+
 export async function buildComplianceAudit(
   refresh = false, activeLookup = queryActiveOrcaBots(), options: AuditOptions = {}
 ): Promise<ComplianceAudit> {
   const botsDir = resolveBotsDir()
   const botsDirExists = defaultResolveRealPath(botsDir) === path.resolve(botsDir)
   const mcpServerPath = options.serverPath ?? resolveMcpServerPath()
-  const nodeRuntime = resolveMcpNodeRuntime()
+  const { status } = localCommandSupport(mcpServerPath)
   const commandShellKind: 'posix' | 'powershell' = process.platform === 'win32' ? 'powershell' : 'posix'
   const bots: BotComplianceItem[] = []
   const probes = activeLookup.cliPath
@@ -1638,7 +1688,6 @@ export async function buildComplianceAudit(
       const diskHint = (activeInOrca || !activeLookup.available) && mcp.mcpStatus === 'unknown'
         && diskId && diskIdCounts.get(diskId) === 1 && hasPrivateConfig(botRoot, diskId)
       const l1Status = l1.get(JSON.stringify([dirName, diskId])) ?? 'unknown'
-      const mountTarget = activeInOrca && mcp.mcpStatus === 'missing' ? resolvedId : null
       const soulText = readRegularFileText(path.join(botRoot, 'SOUL.md'))
       const hasSoulFile = soulText !== null
       const hasSoulDiscipline = soulText !== null && hasRealDisciplineHeading(soulText)
@@ -1660,9 +1709,8 @@ export async function buildComplianceAudit(
         hasSoulDiscipline,
         hasSkillFile,
         compliant: hasSoulDiscipline && hasSkillFile,
-        registerCommand: mountTarget
-          ? formatBotToolsAddCommand(mcpServerPath, mountTarget, nodeRuntime.executablePath)
-          : null
+        canGenerateRegisterCommand: status.canGenerateRegisterCommand && activeInOrca
+          && !!resolvedId && mcp.mcpStatus === 'missing'
       })
     }
     bots.sort((a, b) => {
@@ -1674,29 +1722,22 @@ export async function buildComplianceAudit(
   const matched = new Set(bots.filter(b => b.activeInOrca).map(b => b.botId))
   for (const [botId, bot] of activeLookup.byId) {
     if (matched.has(botId)) continue
-    bots.push({ ...unknownMcp('no_directory'), l1Status: 'unknown', dirName: '', botName: bot.name,
-      botId, activeInOrca: true, hasSoulFile: false, hasSoulDiscipline: false, hasSkillFile: false,
-      compliant: false, registerCommand: null })
+    const mcp = audits.get(botId) ?? unknownMcp('unavailable')
+    bots.push({ ...mcp, l1Status: 'unknown', dirName: '', botName: bot.name,
+      botId, activeInOrca: true, hasSoulFile: null, hasSoulDiscipline: null, hasSkillFile: null,
+      compliant: null, canGenerateRegisterCommand: status.canGenerateRegisterCommand && mcp.mcpStatus === 'missing' })
   }
   const activeBotsList = bots.filter(b => b.activeInOrca)
-  const registerCommandExample = activeBotsList.find(b => b.registerCommand)?.registerCommand ?? ''
 
   return {
-    botsDir: '~/.orca/bots',
+    ...status,
     botsDirExists,
-    workerCliExample: formatWorkerCli(nodeRuntime.executablePath, mcpServerPath),
     activeBotCheckAvailable: activeLookup.available,
     totalBots: bots.length,
     activeBots: activeBotsList.length,
     compliantBots: bots.filter((b) => b.compliant).length,
     bots,
-    mcpServerPath: 'mcp/server.mjs',
-    nodeExecutablePath: nodeRuntime.meetsRequirement ? 'Node 24+' : NODE24_PLACEHOLDER,
-    nodeVersion: nodeRuntime.version,
-    nodeMeetsRequirement: nodeRuntime.meetsRequirement,
-    nodeIssueReason: nodeRuntime.issueReason,
     commandShellKind,
-    registerCommandExample,
     refreshedAt: Date.now()
   }
 }
@@ -2181,6 +2222,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('hub.entryDetail', async (input) => readHubEntryDetail(input))
   orca.panels.handle('metrics.usage', async () => buildUsageMetrics())
   orca.panels.handle('compliance.audit', async input => buildComplianceAudit(input?.refresh === true))
+  orca.panels.handle('compliance.buildCommands', async input => buildLocalCommands(input))
   orca.panels.handle('skills.inventory', async () => buildSkillGovernanceInventory())
   orca.panels.handle('skills.previewArchive', async (input) => previewArchiveAction(input))
   orca.panels.handle('skills.archive', async (input) => applyArchiveAction(input))
