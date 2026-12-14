@@ -1364,7 +1364,37 @@ export function queryActiveOrcaBots(options?: QueryActiveOrcaBotsOptions): {
 }
 
 const serviceName = 'bots-context-hub'
-const toolsCache = new Map<string, { expires: number; audit: McpAudit }>()
+const toolsCache = new Map<string, { generation: number; expires: number; audit: McpAudit | null }>()
+let probeGeneration = 0
+let availableToolSlots = 3
+const toolWaiters = new Set<() => void>()
+
+function releaseToolSlot(): void {
+  const next = toolWaiters.values().next().value
+  if (next) next()
+  else availableToolSlots++
+}
+
+function acquireToolSlot(deadline: number): Promise<boolean> {
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) return Promise.resolve(false)
+  if (availableToolSlots > 0) {
+    availableToolSlots--
+    return Promise.resolve(true)
+  }
+  return new Promise(resolve => {
+    const grant = () => {
+      clearTimeout(timer)
+      toolWaiters.delete(grant)
+      resolve(true)
+    }
+    const timer = setTimeout(() => {
+      toolWaiters.delete(grant)
+      resolve(false)
+    }, remaining)
+    toolWaiters.add(grant)
+  })
+}
 const botIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/
 
 function unknownMcp(issue: McpAudit['issue']): McpAudit {
@@ -1429,41 +1459,49 @@ export async function probeBotTools(ids: string[], cli: string, server: string, 
   for (const [key, item] of toolsCache) {
     if (item.expires <= Date.now()) toolsCache.delete(key)
   }
-  let cursor = 0
-  async function consume() {
-    while (cursor < ids.length) {
-      const id = ids[cursor++]
-      if (!botIdPattern.test(id)) continue
-      const key = JSON.stringify([...namespace, id])
-      const cached = toolsCache.get(key)
-      if (!refresh && cached && cached.expires > Date.now()) {
-        results.set(id, cached.audit)
-        continue
-      }
-      toolsCache.delete(key)
+  // Claim each generation before waiting for a slot, so a late result from an
+  // older audit cannot replace the outcome of a newer refresh (including failure).
+  const generation = ++probeGeneration
+  await Promise.all([...new Set(ids)].map(async id => {
+    if (!botIdPattern.test(id)) return
+    const key = JSON.stringify([...namespace, id])
+    const cached = toolsCache.get(key)
+    if (!refresh && cached?.audit && cached.expires > Date.now()) {
+      results.set(id, cached.audit)
+      return
+    }
+    if (cached || toolsCache.size < 512) {
+      toolsCache.set(key, { generation, expires: deadline, audit: null })
+    }
+    let audit = unknownMcp('timeout')
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      if (!await acquireToolSlot(deadline)) return
       const timeout = Math.min(ORCA_CLI_SINGLE_TIMEOUT_MS, deadline - Date.now())
       if (timeout <= 0) {
-        results.set(id, unknownMcp('timeout'))
-        continue
+        releaseToolSlot()
+        return
       }
-      let timer: ReturnType<typeof setTimeout> | undefined
-      try {
-        const args = ['bot', 'tools', '--environment', 'local', '--bot', id, '--json']
-        const output = await Promise.race([
-          run(cli, args, timeout, env),
-          new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), timeout) })
-        ])
-        const audit = output === null ? unknownMcp('timeout') : classifyTools(output, server)
-        if (audit.mcpStatus !== 'unknown' && toolsCache.size < 512) {
-          toolsCache.set(key, { audit, expires: Date.now() + 15000 })
-        }
-        results.set(id, audit)
-      } catch (err) {
-        results.set(id, unknownMcp(isRecord(err) && err.killed ? 'timeout' : 'unavailable'))
-      } finally { clearTimeout(timer) }
+      const args = ['bot', 'tools', '--environment', 'local', '--bot', id, '--json']
+      // A response deadline can elapse before execFile finishes killing the child.
+      // Release the shared slot only once the underlying process has settled.
+      const processResult = Promise.resolve().then(() => run(cli, args, timeout, env)).finally(releaseToolSlot)
+      const output = await Promise.race([
+        processResult,
+        new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), timeout) })
+      ])
+      if (output !== null) audit = classifyTools(output, server)
+    } catch (err) {
+      audit = unknownMcp(isRecord(err) && err.killed ? 'timeout' : 'unavailable')
+    } finally {
+      clearTimeout(timer)
+      results.set(id, audit)
+      if (toolsCache.get(key)?.generation === generation) {
+        if (audit.mcpStatus === 'unknown') toolsCache.delete(key)
+        else toolsCache.set(key, { generation, audit, expires: Date.now() + 15000 })
+      }
     }
-  }
-  await Promise.all(Array.from({ length: Math.min(ids.length, 3) }, consume))
+  }))
   return results
 }
 
@@ -1485,15 +1523,22 @@ export function formatWorkerCli(node: string, server: string, platform = process
   return (windows ? '& ' : '') + [node, cli, 'get', 'ctx://scope/key', '--section', '1'].map(quote).join(' ')
 }
 
-export async function buildComplianceAudit(refresh = false, activeLookup = queryActiveOrcaBots()): Promise<ComplianceAudit> {
+interface AuditOptions {
+  runTools?: ToolsRunner
+  serverPath?: string
+}
+
+export async function buildComplianceAudit(
+  refresh = false, activeLookup = queryActiveOrcaBots(), options: AuditOptions = {}
+): Promise<ComplianceAudit> {
   const botsDir = resolveBotsDir()
   const botsDirExists = defaultResolveRealPath(botsDir) === path.resolve(botsDir)
-  const mcpServerPath = resolveMcpServerPath()
+  const mcpServerPath = options.serverPath ?? resolveMcpServerPath()
   const nodeRuntime = resolveMcpNodeRuntime()
   const commandShellKind: 'posix' | 'powershell' = process.platform === 'win32' ? 'powershell' : 'posix'
   const bots: BotComplianceItem[] = []
   const probes = activeLookup.cliPath
-    ? probeBotTools([...activeLookup.byId.keys()], activeLookup.cliPath, mcpServerPath, refresh)
+    ? probeBotTools([...activeLookup.byId.keys()], activeLookup.cliPath, mcpServerPath, refresh, options.runTools)
     : Promise.resolve(new Map<string, McpAudit>())
   const l1 = new Map<string, BotComplianceItem['l1Status']>()
   try {

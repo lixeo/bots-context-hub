@@ -1478,8 +1478,46 @@ test('bot tools uses three concurrent reads, sanitized DTOs, isolated cache, for
   await main.probeBotTools(['a'], cli, server, false, run)
   assert.equal(calls, 7)
   const timeouts = await main.probeBotTools(['a', 'b', 'c', 'd'], cli, server, true,
-    () => new Promise<string>(() => {}), 20)
+    () => new Promise<string>(resolve => setTimeout(() => resolve(response([])), 50)), 20)
   assert.ok([...timeouts.values()].every(item => item.issue === 'timeout'))
+})
+
+test('overlapping audits share three slots and a late old response cannot overwrite a forced refresh', async () => {
+  const root = createTempRoot()
+  const botsDir = path.join(root, 'bots')
+  process.env.BOTS_CONTEXT_HUB_BOTS_DIR = botsDir
+  const bots = ['a', 'b', 'c', 'd'].map(id => ({ id, name: id }))
+  for (const bot of bots) {
+    fs.mkdirSync(path.join(botsDir, bot.id), { recursive: true })
+    fs.writeFileSync(path.join(botsDir, bot.id, 'bot.json'), JSON.stringify(bot))
+  }
+  const lookup = { ...main.queryActiveOrcaBots({ env: { BOTS_CONTEXT_HUB_ACTIVE_BOTS: JSON.stringify(bots) } }),
+    cliPath: path.join(root, 'orca-ide') }
+  let running = 0
+  let peak = 0
+  let calls = 0
+  let unblock!: () => void
+  const slow = new Promise<void>(resolve => { unblock = resolve })
+  const runner = (old: boolean) => async (_cli: string, args: string[]) => {
+    calls++
+    peak = Math.max(peak, ++running)
+    if (old && args[5] === 'a') await slow
+    else await new Promise(resolve => setTimeout(resolve, 5))
+    running--
+    const inherited = old ? [] : [{ name: 'bots-context-hub' }]
+    return JSON.stringify({ ok: true, result: { own: [], inherited, problems: {} } })
+  }
+  const first = main.buildComplianceAudit(false, lookup, { runTools: runner(true) })
+  const fresh = await main.buildComplianceAudit(true, lookup, { runTools: runner(false) })
+  unblock()
+  const old = await first
+  assert.equal(peak, 3)
+  assert.equal(calls, 8)
+  assert.equal(old.bots.find(b => b.botId === 'a')?.mcpStatus, 'missing')
+  assert.equal(fresh.bots.find(b => b.botId === 'a')?.mcpStatus, 'attached_other_source')
+  const cached = await main.buildComplianceAudit(false, lookup, { runTools: runner(true) })
+  assert.equal(calls, 8)
+  assert.ok(cached.bots.every(b => b.mcpStatus === 'attached_other_source'))
 })
 
 test('dual-axis audit combines bot list and tools, disk hint and managed L1 fingerprint independently of SOUL', async () => {
