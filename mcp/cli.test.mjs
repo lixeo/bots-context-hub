@@ -86,6 +86,9 @@ test('closed WAL remains readable without creating source files', t => {
   assert.equal(run(['index']).entries[0].handle, 'ctx://test/one')
   assert.equal(run(['get', 'ctx://test/one']).text, doc.content)
   assert.deepEqual(fs.readdirSync(path.dirname(dbPath)), before)
+  // A WAL header cannot confirm an idle rollback-mode journal.
+  fs.writeFileSync(dbPath + '-journal', Buffer.alloc(28))
+  assert.throws(() => openReadonlyDatabase(dbPath), { code: 'ROLLBACK_JOURNAL_ACTIVE' })
 })
 
 test('last writer closes between snapshot open and first query without recreating source sidecars', t => {
@@ -120,6 +123,77 @@ test('last writer closes between snapshot open and first query without recreatin
   }
   assert.equal(fs.existsSync(snapshot), false)
   assert.deepEqual(fs.readdirSync(root), ['hub.sqlite'])
+})
+
+for (const mode of ['DELETE', 'TRUNCATE', 'PERSIST']) {
+  test(mode + ' rollback journal blocks spilled dirty pages until rollback', t => {
+    const { dbPath, run } = fixture(t)
+    const root = path.dirname(dbPath)
+    const writer = openStore({ dbPath })
+    const db = writer.db
+    try {
+      assert.equal(db.prepare('PRAGMA journal_mode=' + mode).get().journal_mode, mode.toLowerCase())
+      db.exec(`
+        PRAGMA cache_size=3;
+        PRAGMA cache_spill=ON;
+        WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < 64)
+        INSERT INTO entries(id,scope,key,title,summary,content,sections_json,char_count,created_at,updated_at)
+        SELECT i,'test',printf('%03d',i),'title','old-summary',printf('%01500d',0),'[]',1500,1,1 FROM seq;
+        BEGIN IMMEDIATE;
+        UPDATE entries SET summary='new-summary';
+      `)
+      const active = ['hub.sqlite', 'hub.sqlite-journal']
+      assert.deepEqual(fs.readdirSync(root).sort(), active)
+      // Inspect the spill in the child so closing a raw file descriptor cannot release the writer's POSIX locks.
+      const error = run(['index'], false, `
+        import fs from 'node:fs'
+        if (!fs.readFileSync(process.env.BOTS_CONTEXT_HUB_DB).includes('new-summary')) {
+          throw Error('dirty pages must have reached the main file')
+        }`)
+      assert.equal(error.code, 'ROLLBACK_JOURNAL_ACTIVE')
+      assert.match(error.message, /retry/i)
+      assert.throws(() => openReadonlyDatabase(dbPath), { code: error.code })
+      assert.deepEqual(fs.readdirSync(root).sort(), active)
+      db.exec('ROLLBACK')
+      const idle = mode === 'DELETE' ? ['hub.sqlite'] : active
+      assert.deepEqual(fs.readdirSync(root).sort(), idle)
+      if (mode === 'TRUNCATE') assert.equal(fs.statSync(dbPath + '-journal').size, 0)
+      if (mode === 'PERSIST') assert.deepEqual(fs.readFileSync(dbPath + '-journal').subarray(0, 28), Buffer.alloc(28))
+      const entries = run(['index']).entries
+      assert.ok(entries.length > 0 && entries.every(row => row.summary === 'old-summary'))
+      const reader = openReadonlyDatabase(dbPath)
+      try {
+        assert.equal(reader.prepare("SELECT count(*) AS n FROM entries WHERE summary='old-summary'").get().n, 64)
+      } finally { reader.close() }
+      assert.deepEqual(fs.readdirSync(root).sort(), idle)
+    } finally { writer.close() }
+  })
+}
+
+test('snapshot retries journal changes during the copy and refuses partial or active headers', t => {
+  const { dbPath } = fixture(t)
+  const writer = openStore({ dbPath })
+  writer.putEntry(doc)
+  writer.db.exec('PRAGMA journal_mode=DELETE')
+  writer.close()
+  const journal = dbPath + '-journal'
+  const write = fs.writeFileSync
+  let attempts = 0
+  const hook = t.mock.method(fs, 'writeFileSync', (...args) => {
+    write(...args)
+    if (++attempts === 1) write(journal, '')
+    else if (attempts === 2) write(journal, Buffer.alloc(28))
+    else fs.unlinkSync(journal)
+  })
+  assert.throws(() => openReadonlyDatabase(dbPath), { code: 'ROLLBACK_JOURNAL_ACTIVE' })
+  assert.equal(attempts, 3)
+  hook.mock.restore()
+  fs.writeFileSync(journal, Buffer.alloc(27))
+  assert.throws(() => openReadonlyDatabase(dbPath), { code: 'ROLLBACK_JOURNAL_ACTIVE' })
+  const header = Buffer.alloc(28)
+  header[27] = 1
+  fs.writeFileSync(journal, header)
+  assert.throws(() => openReadonlyDatabase(dbPath), { code: 'ROLLBACK_JOURNAL_ACTIVE' })
 })
 
 test('snapshot retries changes, bounds unstable or oversized copies, and removes all scratch directories', t => {
@@ -157,6 +231,10 @@ test('snapshot retries changes, bounds unstable or oversized copies, and removes
   fs.truncateSync(dbPath, 256 * 1024 * 1024 + 1)
   assert.throws(() => openReadonlyDatabase(dbPath), { code: 'DB_TOO_LARGE' })
   fs.writeFileSync(dbPath, 'invalid'.repeat(100))
+  assert.throws(() => openReadonlyDatabase(dbPath), { code: 'DB_INVALID' })
+  const corrupt = Buffer.alloc(100)
+  corrupt.writeUInt16BE(0x0101, 18)
+  fs.writeFileSync(dbPath, corrupt)
   assert.throws(() => openReadonlyDatabase(dbPath), { code: 'ERR_SQLITE_ERROR' })
   assert.deepEqual(fs.readdirSync(scratch), [])
 })

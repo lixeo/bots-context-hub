@@ -740,6 +740,7 @@ export function estimatePointerSavings(handle, summary, charCount) {
 
 const SNAPSHOT_MAX_BYTES = 256n * 1024n * 1024n
 const SNAPSHOT_ATTEMPTS = 3
+const SOURCE_READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
 
 function sourceStat(file, wal = false) {
   const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false })
@@ -755,10 +756,33 @@ function sameFile(a, b) {
     a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs
 }
 
+function journalBusy() {
+  return createStoreError('ROLLBACK_JOURNAL_ACTIVE', 'SQLite rollback journal is active or changed. Retry later.')
+}
+
+function idleJournalStat(file) {
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false })
+  if (!stat) return undefined
+  if (!stat.isFile()) throw journalBusy()
+  if (stat.size === 0n) return stat // TRUNCATE
+  // PERSIST invalidates the full 28-byte header. The magic alone can be
+  // zero while SQLite is still preparing a journal for an active transaction.
+  const header = Buffer.alloc(28)
+  const fd = fs.openSync(file, SOURCE_READ_FLAGS)
+  try {
+    if (fs.readSync(fd, header, 0, header.length, 0) !== header.length ||
+        header.some(byte => byte !== 0) || !sameFile(stat, fs.fstatSync(fd, { bigint: true }))) {
+      throw journalBusy()
+    }
+  } finally {
+    fs.closeSync(fd)
+  }
+  return stat
+}
+
 // Copy exactly the sampled length. A growing WAL must never extend the byte budget.
 function copySnapshotFile(source, dest, stat, buffer) {
-  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
-  const input = fs.openSync(source, flags)
+  const input = fs.openSync(source, SOURCE_READ_FLAGS)
   try {
     if (!sameFile(stat, fs.fstatSync(input, { bigint: true }))) return false
     const output = fs.openSync(dest, 'wx', 0o600)
@@ -781,8 +805,10 @@ function copySnapshotFile(source, dest, stat, buffer) {
 
 function copyStableSnapshot(source, dest) {
   const wal = source + '-wal'
+  const journal = source + '-journal'
   const mainBefore = sourceStat(source)
   const walBefore = sourceStat(wal, true)
+  const journalBefore = idleJournalStat(journal)
   if (!mainBefore) return false
   if (mainBefore.size + (walBefore?.size ?? 0n) > SNAPSHOT_MAX_BYTES) {
     throw createStoreError('DB_TOO_LARGE', 'Hub database and WAL exceed the 256 MiB snapshot budget.')
@@ -790,8 +816,20 @@ function copyStableSnapshot(source, dest) {
   const buffer = Buffer.allocUnsafe(256 * 1024)
   if (!copySnapshotFile(source, dest, mainBefore, buffer)) return false
   if (walBefore && !copySnapshotFile(wal, dest + '-wal', walBefore, buffer)) return false
+  if (!sameFile(journalBefore, idleJournalStat(journal))) throw journalBusy()
   if (!sameFile(mainBefore, sourceStat(source)) || !sameFile(walBefore, sourceStat(wal, true))) return false
   if (mainBefore.size < 100n) throw createStoreError('DB_INVALID', 'Incomplete SQLite database.')
+  // Bytes 18–19 distinguish WAL from rollback, but DELETE, TRUNCATE and
+  // PERSIST share 01 01. Only allow stable idle journals in rollback mode.
+  const fd = fs.openSync(dest, 'r')
+  try {
+    if (fs.readSync(fd, buffer, 0, 2, 18) !== 2) return false
+    const mode = buffer.readUInt16BE(0)
+    if (journalBefore && mode !== 0x0101) throw journalBusy()
+    if (mode !== 0x0101 && mode !== 0x0202) throw createStoreError('DB_INVALID', 'Invalid SQLite journal mode.')
+  } finally {
+    fs.closeSync(fd)
+  }
   if (walBefore && walBefore.size > 0n && walBefore.size < 32n) {
     throw createStoreError('DB_SIDECAR', 'Incomplete WAL header.')
   }
@@ -842,6 +880,7 @@ export function openReadonlyDatabase(dbPath) {
         if (!copyStableSnapshot(source, file)) continue
       } catch (err) {
         if (err?.code === 'ENOENT') continue
+        if (err?.code === 'ROLLBACK_JOURNAL_ACTIVE' && attempt + 1 < SNAPSHOT_ATTEMPTS) continue
         throw err
       }
       db = new ReadonlySnapshot(file)

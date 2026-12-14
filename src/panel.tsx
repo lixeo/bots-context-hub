@@ -1382,7 +1382,7 @@ function renderMetricsTab() {
               </Stack>
             ) : <Text size="xs">{usage.l3.status === 'missing' ? '尚未建库' :
               usage.l3.status === 'wal_unavailable' ? 'WAL 文件异常，无法读取快照。' :
-              usage.l3.status === 'snapshot_unstable' ? '数据库持续变化，未取得稳定快照，请稍后刷新。' :
+              usage.l3.status === 'snapshot_unstable' ? '数据库或回滚日志暂不稳定，未取得快照，请稍后刷新。' :
               usage.l3.status === 'budget_exceeded' ? '统计超过只读预算，未展示部分结果' : 'L3 读取失败'}</Text>}
           </Card>
           <Text size="xs">刷新仅重读本地快照。请从 Orca 原生用量入口触发采集，再刷新此面板。</Text>

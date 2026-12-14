@@ -70,7 +70,7 @@ bots-context-hub/
 '/abs/node' '/plugin/mcp/cli.mjs' skill-get review --ref references/guide.md
 ```
 
-用 `-h` 或 `--help` 查看参数。成功时查询结果为 JSON，失败时退出码非零并在 stderr 返回结构化错误。CLI、Tab 1 和 L3 只在私有临时目录内打开只读快照。主库与可选 WAL 文件合计上限为 256 MiB。复制前后若文件发生变化，最多尝试三次。仍不稳定则提示稍后重试。已关闭的库和有未合并提交的活跃 WAL 库都可读取。SQLite 在临时目录中重建索引，关闭连接时删除快照。两个技能命令不打开 SQLite。父子进程如使用自定义库或 Vault，应使用相同的路径配置。
+用 `-h` 或 `--help` 查看参数。成功时查询结果为 JSON，失败时退出码非零并在 stderr 返回结构化错误。CLI、Tab 1 和 L3 只在私有临时目录内打开只读快照。主库与可选 WAL 文件合计上限为 256 MiB。复制前后若文件发生变化或回滚日志处于活跃状态，最多尝试三次。遇到 `ROLLBACK_JOURNAL_ACTIVE` 时，请等待写事务结束后重试。已关闭的库和有未合并提交的活跃 WAL 库都可读取。SQLite 在临时目录中重建索引，关闭连接时删除快照。两个技能命令不打开 SQLite。父子进程如使用自定义库或 Vault，应使用相同的路径配置。
 
 ### 1. MCP 工具（`mcp/server.mjs`）
 

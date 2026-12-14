@@ -1449,6 +1449,11 @@ test('L3 UTC snapshot uses UTF-16 pointer net savings and separate create/update
   assert.equal(main.buildHubOverview().totalEntries, 2)
   assert.equal(main.readHubEntryDetail({ handle: 'ctx://scope/second' }).text, 'x')
   assert.deepEqual(fs.readdirSync(path.dirname(dbPath)), closed)
+  fs.writeFileSync(dbPath + '-journal', Buffer.alloc(28, 1))
+  assert.equal(main.readL3Metrics(now).status, 'snapshot_unstable')
+  assert.throws(() => main.buildHubOverview(), error =>
+    error instanceof Error && 'code' in error && error.code === 'ROLLBACK_JOURNAL_ACTIVE')
+  assert.deepEqual(fs.readdirSync(path.dirname(dbPath)).sort(), ['hub.sqlite', 'hub.sqlite-journal'])
 })
 
 test('bot tools uses three concurrent reads, sanitized DTOs, isolated cache, forced refresh and total timeout', async () => {
