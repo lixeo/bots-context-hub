@@ -90,7 +90,12 @@ const sampleDetail: HubEntryDetail = {
 }
 
 const sampleUsage: UsageMetrics = {
+  l3: { status: 'missing', days: [], totalChars: 0, savedChars: 0, missingAuthors: 0, authors: [], ssots: [] },
   claude: {
+    checkedAtMs: 0, fileMtimeMs: null, scanEnabled: null, lastScanStartedAt: null,
+    lastScanCompletedAt: null, lastScanError: null, overallFirstDate: null, overallLastDate: null,
+    windowFirstDate: null, windowLastDate: null, windowDates: [],
+    freshnessAgeMs: null, freshnessSource: null, freshnessStatus: 'missing',
     provider: 'claude',
     available: true,
     filePath: 'C:/Users/demo/AppData/Roaming/orca/orca-claude-usage.json',
@@ -109,6 +114,10 @@ const sampleUsage: UsageMetrics = {
     note: null
   },
   codex: {
+    checkedAtMs: 0, fileMtimeMs: null, scanEnabled: null, lastScanStartedAt: null,
+    lastScanCompletedAt: null, lastScanError: null, overallFirstDate: null, overallLastDate: null,
+    windowFirstDate: null, windowLastDate: null, windowDates: [],
+    freshnessAgeMs: null, freshnessSource: null, freshnessStatus: 'missing',
     provider: 'codex',
     available: true,
     filePath: 'C:/Users/demo/AppData/Roaming/orca/orca-codex-usage.json',
@@ -194,7 +203,12 @@ const emptyOverview: HubOverview = {
 }
 
 const emptyUsage: UsageMetrics = {
+  l3: { status: 'missing', days: [], totalChars: 0, savedChars: 0, missingAuthors: 0, authors: [], ssots: [] },
   claude: {
+    checkedAtMs: 0, fileMtimeMs: null, scanEnabled: null, lastScanStartedAt: null,
+    lastScanCompletedAt: null, lastScanError: null, overallFirstDate: null, overallLastDate: null,
+    windowFirstDate: null, windowLastDate: null, windowDates: [],
+    freshnessAgeMs: null, freshnessSource: null, freshnessStatus: 'missing',
     provider: 'claude',
     available: false,
     filePath: 'C:/Users/demo/AppData/Roaming/orca/orca-claude-usage.json',
@@ -213,6 +227,10 @@ const emptyUsage: UsageMetrics = {
     note: '未检测到本地用量文件'
   },
   codex: {
+    checkedAtMs: 0, fileMtimeMs: null, scanEnabled: null, lastScanStartedAt: null,
+    lastScanCompletedAt: null, lastScanError: null, overallFirstDate: null, overallLastDate: null,
+    windowFirstDate: null, windowLastDate: null, windowDates: [],
+    freshnessAgeMs: null, freshnessSource: null, freshnessStatus: 'missing',
     provider: 'codex',
     available: false,
     filePath: 'C:/Users/demo/AppData/Roaming/orca/orca-codex-usage.json',

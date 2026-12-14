@@ -22,7 +22,12 @@ afterEach(async () => {
 })
 
 const usageFixture: UsageMetrics = {
+  l3: { status: 'missing', days: [], totalChars: 0, savedChars: 0, missingAuthors: 0, authors: [], ssots: [] },
   claude: {
+    checkedAtMs: 0, fileMtimeMs: null, scanEnabled: null, lastScanStartedAt: null,
+    lastScanCompletedAt: null, lastScanError: null, overallFirstDate: null, overallLastDate: null,
+    windowFirstDate: null, windowLastDate: null, windowDates: [],
+    freshnessAgeMs: null, freshnessSource: null, freshnessStatus: 'missing',
     provider: 'claude',
     available: false,
     filePath: 'claude.json',
@@ -41,6 +46,10 @@ const usageFixture: UsageMetrics = {
     note: '未检测到本地用量文件'
   },
   codex: {
+    checkedAtMs: 0, fileMtimeMs: null, scanEnabled: null, lastScanStartedAt: null,
+    lastScanCompletedAt: null, lastScanError: null, overallFirstDate: null, overallLastDate: null,
+    windowFirstDate: null, windowLastDate: null, windowDates: [],
+    freshnessAgeMs: null, freshnessSource: null, freshnessStatus: 'missing',
     provider: 'codex',
     available: false,
     filePath: 'codex.json',

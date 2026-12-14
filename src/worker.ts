@@ -3,11 +3,12 @@
 import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { openStore, parseMarkdownSections, resolveDbPath, type ContextHubStore } from '../mcp/store.mjs'
+import { estimatePointerSavings, formatHandle, openStore, parseMarkdownSections, resolveDbPath, type ContextHubStore } from '../mcp/store.mjs'
 import {
   applyBotProjection,
   applyBotRecovery,
@@ -30,6 +31,7 @@ import type {
   ComplianceAudit,
   HubEntryDetail,
   HubOverview,
+  L3Metrics,
   Phase1ContextFile,
   ProviderUsageSummary,
   SkillArchiveApply,
@@ -562,8 +564,9 @@ export function buildHubOverview(params?: { scope?: string; offset?: number; lim
     const phase1Files = scanPhase1ContextFiles(resolveBotsDir(), store, normalizedScope)
 
     return {
-      dbPath,
+      dbPath: 'hub.sqlite',
       dbExists,
+      missingAuthors: aggregates.missing_authors,
       scopeFilter: normalizedScope ?? null,
       scopes,
       ssots,
@@ -652,12 +655,31 @@ function asNumber(value: unknown): number {
   return Number.isFinite(n) && n >= 0 ? n : 0
 }
 
-function readProviderUsage(provider: 'claude' | 'codex', filePath: string, now: Date): ProviderUsageSummary {
+function scanTime(value: unknown): number | null {
+  const ms = typeof value === 'string' ? Date.parse(value) : value
+  return typeof ms === 'number' && Number.isFinite(ms) && ms > 0 && ms <= 8.64e15 ? ms : null
+}
+
+export function readProviderUsage(provider: 'claude' | 'codex', filePath: string, now: Date): ProviderUsageSummary {
   const ratioLabel = provider === 'claude' ? '缓存读取 / 总输入' : '缓存输入 / 总输入'
   const empty: ProviderUsageSummary = {
     provider,
     available: false,
-    filePath,
+    filePath: path.basename(filePath),
+    checkedAtMs: now.getTime(),
+    fileMtimeMs: null,
+    scanEnabled: null,
+    lastScanStartedAt: null,
+    lastScanCompletedAt: null,
+    lastScanError: null,
+    overallFirstDate: null,
+    overallLastDate: null,
+    windowFirstDate: null,
+    windowLastDate: null,
+    windowDates: [],
+    freshnessSource: null,
+    freshnessAgeMs: null,
+    freshnessStatus: 'missing',
     daysWindow: USAGE_WINDOW_DAYS,
     activeDays: 0,
     inputTokens: 0,
@@ -673,20 +695,33 @@ function readProviderUsage(provider: 'claude' | 'codex', filePath: string, now: 
     note: '未检测到本地用量文件'
   }
 
-  if (!fs.existsSync(filePath)) return empty
-
   let parsed: unknown
   try {
+    const stat = fs.statSync(filePath, { throwIfNoEntry: false })
+    if (!stat) return empty
+    empty.fileMtimeMs = Math.trunc(stat.mtimeMs)
+    if (!stat.isFile()) throw new Error()
     parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
-  } catch {
-    return { ...empty, note: '用量文件存在但无法解析为 JSON，已降级为空态' }
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) return { ...empty, freshnessStatus: 'read_error', note: '无法读取快照' }
+    return { ...empty, freshnessStatus: 'invalid_format', note: '用量文件存在但无法解析为 JSON，已降级为空态' }
   }
-
+  empty.freshnessStatus = 'invalid_format'
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return { ...empty, note: '用量文件结构异常，已降级为空态' }
   }
 
   const record = parsed as Record<string, unknown>
+  const state = record.scanState && typeof record.scanState === 'object'
+    ? record.scanState as Record<string, unknown> : record
+  const enabled = state.enabled ?? state.scanEnabled
+  empty.scanEnabled = typeof enabled === 'boolean' ? enabled : null
+  empty.lastScanStartedAt = scanTime(state.lastScanStartedAt)
+  empty.lastScanCompletedAt = scanTime(state.lastScanCompletedAt)
+  empty.lastScanError = state.lastScanError ? 'scan_error' : null
+  empty.freshnessSource = empty.lastScanCompletedAt === null ? 'fileMtimeMs' : 'lastScanCompletedAt'
+  const age = now.getTime() - (empty.lastScanCompletedAt ?? empty.fileMtimeMs)
+  empty.freshnessAgeMs = age
   const dailyAggregates = Array.isArray(record.dailyAggregates) ? record.dailyAggregates : null
   if (!dailyAggregates) {
     return {
@@ -711,7 +746,10 @@ function readProviderUsage(provider: 'claude' | 'codex', filePath: string, now: 
     if (!row || typeof row !== 'object' || Array.isArray(row)) continue
     const item = row as Record<string, unknown>
     const day = typeof item.day === 'string' ? item.day.trim() : ''
-    if (!isValidCalendarDay(day) || day < cutoffDay || day > todayDay) continue
+    if (!isValidCalendarDay(day)) continue
+    if (!empty.overallFirstDate || day < empty.overallFirstDate) empty.overallFirstDate = day
+    if (!empty.overallLastDate || day > empty.overallLastDate) empty.overallLastDate = day
+    if (day < cutoffDay || day > todayDay) continue
     activeDaySet.add(day)
 
     const inp = asNumber(item.inputTokens)
@@ -755,11 +793,23 @@ function readProviderUsage(provider: 'claude' | 'codex', filePath: string, now: 
     }
   }
 
+  const windowDates = [...activeDaySet].sort()
+  let freshnessStatus: ProviderUsageSummary['freshnessStatus'] = 'fresh'
+  if (empty.scanEnabled === false) freshnessStatus = 'scan_disabled'
+  else if (empty.lastScanError) freshnessStatus = 'scan_error'
+  else if (state.lastScanCompletedAt != null && empty.lastScanCompletedAt === null) freshnessStatus = 'invalid_format'
+  else if (age < 0 || (empty.lastScanStartedAt ?? 0) > now.getTime()) freshnessStatus = 'future_timestamp'
+  else if (age > 48 * 3600000) freshnessStatus = 'stale_48h'
+  else if (age > 24 * 3600000) freshnessStatus = 'stale_24h'
+  else if (!windowDates.length) freshnessStatus = 'no_recent_activity'
+
   return {
-    provider,
+    ...empty,
     available: true,
-    filePath,
-    daysWindow: USAGE_WINDOW_DAYS,
+    freshnessStatus,
+    windowDates,
+    windowFirstDate: windowDates[0] ?? null,
+    windowLastDate: windowDates.at(-1) ?? null,
     activeDays: activeDaySet.size,
     inputTokens,
     outputTokens,
@@ -786,6 +836,58 @@ function countGlobalSkills(skillsDir: string): number {
   }
 }
 
+export function readL3Metrics(now: Date): L3Metrics {
+  const empty: L3Metrics = {
+    status: 'missing', days: [], totalChars: 0, savedChars: 0, missingAuthors: 0, authors: [], ssots: []
+  }
+  const dbPath = resolveDbPath()
+  const deadline = Date.now() + 750
+  const days = Array.from({ length: USAGE_WINDOW_DAYS }, (_, i) => ({
+    day: new Date(now.getTime() - (USAGE_WINDOW_DAYS - 1 - i) * 86400000).toISOString().slice(0, 10),
+    created: 0, updated: 0
+  }))
+  const byDay = new Map(days.map(day => [day.day, day]))
+  const counts = new Map<string, number>()
+  const result: L3Metrics = { ...empty, days, ssots: [], status: 'ok' }
+  let db: DatabaseSync | undefined
+  try {
+    if (!fs.statSync(dbPath, { throwIfNoEntry: false })) return empty
+    db = new DatabaseSync(dbPath, { readOnly: true })
+    db.exec('PRAGMA busy_timeout = 250; BEGIN')
+    // Stream metadata only. Never show partial totals as complete when a budget is reached.
+    let rows = 0
+    for (const row of db.prepare(
+      'SELECT scope, key, summary, char_count, author_bot, created_at, updated_at FROM entries LIMIT 20001'
+    ).iterate()) {
+      if (++rows > 20000 || Date.now() > deadline) return { ...empty, status: 'budget_exceeded' }
+      const created = byDay.get(new Date(Number(row.created_at)).toISOString().slice(0, 10))
+      const updated = byDay.get(new Date(Number(row.updated_at)).toISOString().slice(0, 10))
+      if (created) created.created++
+      if (updated) updated.updated++
+      const author = String(row.author_bot ?? '').trim()
+      if (!author) result.missingAuthors++
+      else counts.set(author, (counts.get(author) ?? 0) + 1)
+      const handle = formatHandle(String(row.scope), String(row.key))
+      result.totalChars += Number(row.char_count)
+      result.savedChars += estimatePointerSavings(handle, String(row.summary), Number(row.char_count))
+    }
+    if (counts.size > 200) return { ...empty, status: 'budget_exceeded' }
+    result.authors = Array.from(counts, ([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count)
+    for (const row of db.prepare('SELECT scope, version, updated_at, goal FROM ssot LIMIT 201').iterate()) {
+      if (result.ssots.length >= 200 || Date.now() > deadline) return { ...empty, status: 'budget_exceeded' }
+      result.ssots.push({ scope: String(row.scope), version: Number(row.version),
+        updated_at: Number(row.updated_at), goalMissing: !String(row.goal ?? '').trim() })
+    }
+    result.ssots.sort((a, b) => b.updated_at - a.updated_at)
+    db.exec('COMMIT')
+    return result
+  } catch {
+    return { ...empty, status: 'read_error' }
+  } finally {
+    db?.close()
+  }
+}
+
 export function buildUsageMetrics(): UsageMetrics {
   const now = getNowDate()
   const orcaDir = resolveOrcaAppDataDir()
@@ -800,7 +902,8 @@ export function buildUsageMetrics(): UsageMetrics {
     globalSkillsCount,
     globalSkillsThreshold: GLOBAL_SKILLS_THRESHOLD,
     globalSkillsWarning: globalSkillsCount > GLOBAL_SKILLS_THRESHOLD,
-    skillsDir,
+    skillsDir: '全局技能目录',
+    l3: readL3Metrics(now),
     refreshedAt: Date.now()
   }
 }

@@ -857,7 +857,7 @@ function renderSsotCard(ssot: HubSsot | undefined, scopeLabel: string) {
           {ssot.updated_at > 0 ? <RelativeTime at={ssot.updated_at} muted /> : null}
         </Row>
         <Text weight="semibold" size="sm">
-          {`目标：${ssot.goal || '（未设置）'}`}
+          {`目标：${ssot.goal.trim() || '（缺 goal）'}`}
         </Text>
         <Collapsible title={`已锁定决策 (${ssot.decisions.length})`} defaultOpen>
           {ssot.decisions.length === 0 ? (
@@ -994,6 +994,8 @@ function renderHubTab() {
               label="Context Hub 指标"
               items={[
                 { label: '已入库条目', value: String(validOverview.totalEntries) },
+                { label: '缺 author_bot 的文档', value: String(validOverview.missingAuthors ?? '—') },
+                { label: '缺 goal 的 SSOT（全部）', value: validOverview.ssots.filter(s => !s.goal.trim()).map(s => s.scope).join('、') || '无' },
                 { label: '累计字符数', value: formatNumber(validOverview.totalChars) },
                 { label: '预估指针节省', value: `${formatNumber(validOverview.estimatedSavedChars)} chars` },
                 { label: 'Phase 1 文件', value: String(validOverview.phase1Files.length) }
@@ -1226,8 +1228,24 @@ function renderHubTab() {
   )
 }
 
+const freshnessLabels: Record<ProviderUsageSummary['freshnessStatus'], string> = {
+  fresh: '扫描新鲜', stale_24h: '快照已超过 24 小时', stale_48h: '快照已超过 48 小时',
+  scan_error: '最近扫描出错', scan_disabled: '用量扫描已关闭', missing: '快照不存在',
+  read_error: '快照读取失败', invalid_format: '快照格式异常', future_timestamp: '时间戳在未来，请检查系统时间',
+  no_recent_activity: '扫描新鲜，未见近期活动'
+}
+
 function renderProviderCard(summary: ProviderUsageSummary, label: string) {
+  const status = summary.freshnessStatus
+  const fallback = summary.freshnessSource === 'fileMtimeMs'
+  const labelText = fallback ? freshnessLabels[status].replace('扫描新鲜', '文件近期更新') : freshnessLabels[status]
+  const time = (ms: number | null) => ms == null ? '—' : new Date(ms).toLocaleString()
   const items = [
+    { label: '扫描开始', value: time(summary.lastScanStartedAt) },
+    { label: '扫描完成', value: time(summary.lastScanCompletedAt) },
+    { label: fallback ? '文件修改时间（回退依据）' : '文件修改时间', value: time(summary.fileMtimeMs) },
+    { label: '全部覆盖', value: summary.overallFirstDate ? `${summary.overallFirstDate} 至 ${summary.overallLastDate}` : '—' },
+    { label: '近窗有记录日期', value: summary.windowDates.join('、') || '—' },
     { label: '活跃天数', value: `${summary.activeDays} 天` },
     { label: '总 Token', value: formatNumber(summary.totalTokens) },
     { label: '输入 Token', value: formatNumber(summary.inputTokens) },
@@ -1254,11 +1272,10 @@ function renderProviderCard(summary: ProviderUsageSummary, label: string) {
   return (
     <Card title={label} description={`近 ${summary.daysWindow} 天本地日历只读聚合`}>
       <Stack gap="sm">
-        {!summary.available || summary.note ? (
-          <Callout tone="neutral" title={summary.available ? '状态提示' : '未找到用量文件'}>
-            <Text size="xs">{summary.note ?? '暂无数据'}</Text>
-          </Callout>
-        ) : null}
+        <Callout tone={status === 'fresh' ? 'success' : status === 'no_recent_activity' ? 'neutral'
+          : status === 'stale_48h' || status === 'scan_error' ? 'danger' : 'warning'} title={labelText}>
+          <Text size="xs">{summary.note ?? '仅统计有记录的日期，缺日不补零。'}</Text>
+        </Callout>
         <KeyValue label={`${label} 统计`} items={items} />
       </Stack>
     </Card>
@@ -1330,6 +1347,26 @@ function renderMetricsTab() {
             </Stack>
           </Card>
 
+          <Card title="L3 趋势与健康" description="UTC 日历日 · upsert 现态，每篇仅计首次创建和最后变更（含新建）">
+            {usage.l3.status === 'ok' ? (
+              <Stack gap="sm">
+                <KeyValue label="近 7 天" items={usage.l3.days.map(d => ({
+                  label: d.day, value: `新增 ${d.created} · 变更 ${d.updated}`
+                }))} />
+                <Text size="sm">{`正文 ${formatNumber(usage.l3.totalChars)} · 指针净省 ${formatNumber(usage.l3.savedChars)} 字符（JS UTF-16）`}</Text>
+                <KeyValue label="作者贡献" items={[
+                  { label: '未标注', value: `${usage.l3.missingAuthors} 篇` },
+                  ...usage.l3.authors.map(a => ({ label: a.name, value: `${a.count} 篇` }))
+                ]} />
+                <Heading level={3}>当前 SSOT</Heading>
+                {usage.l3.ssots.map(s => (
+                  <Text key={s.scope} size="xs">{`${s.scope} · v${s.version} · ${new Date(s.updated_at).toISOString()}${s.goalMissing ? ' · 缺 goal' : ''}`}</Text>
+                ))}
+              </Stack>
+            ) : <Text size="xs">{usage.l3.status === 'missing' ? '尚未建库' :
+              usage.l3.status === 'budget_exceeded' ? '统计超过只读预算，未展示部分结果' : 'L3 读取失败'}</Text>}
+          </Card>
+          <Text size="xs">刷新仅重读本地快照。请从 Orca 原生用量入口触发采集，再刷新此面板。</Text>
           {renderProviderCard(usage.claude, 'Claude 用量与缓存')}
           {renderProviderCard(usage.codex, 'Codex 用量与缓存')}
         </Stack>

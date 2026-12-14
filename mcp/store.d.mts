@@ -93,6 +93,7 @@ export interface SearchHit {
 
 export interface StoreAggregates {
   total_entries: number
+  missing_authors: number
   total_chars: number
   total_estimated_saved_chars: number
 }
@@ -103,6 +104,7 @@ export function createStoreError(code: string, message: string, details?: Record
 }
 export function codePointLength(str: string): number
 export function resolveDbPath(overridePath?: string): string
+export function estimatePointerSavings(handle: string, summary: string, charCount: number): number
 export function formatHandle(scope: string, key: string): string
 export function parseHandle(handle: string): { scope: string; key: string }
 export function safeSliceRange(text: string, rawStart: number, rawEnd: number): { start: number; end: number; text: string }

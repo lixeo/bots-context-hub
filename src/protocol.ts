@@ -56,6 +56,7 @@ export interface HubOverview {
   entriesHasMore: boolean
   entriesNextOffset: number | null
   totalEntries: number
+  missingAuthors?: number
   totalChars: number
   estimatedSavedChars: number
   phase1Files: Phase1ContextFile[]
@@ -90,6 +91,21 @@ export interface ProviderUsageSummary {
   provider: 'claude' | 'codex'
   available: boolean
   filePath: string
+  checkedAtMs: number
+  fileMtimeMs: number | null
+  scanEnabled: boolean | null
+  lastScanStartedAt: number | null
+  lastScanCompletedAt: number | null
+  lastScanError: 'scan_error' | null
+  overallFirstDate: string | null
+  overallLastDate: string | null
+  windowFirstDate: string | null
+  windowLastDate: string | null
+  windowDates: string[]
+  freshnessAgeMs: number | null
+  freshnessSource: 'lastScanCompletedAt' | 'fileMtimeMs' | null
+  freshnessStatus: 'fresh' | 'stale_24h' | 'stale_48h' | 'scan_error' | 'scan_disabled'
+    | 'missing' | 'read_error' | 'invalid_format' | 'future_timestamp' | 'no_recent_activity'
   daysWindow: number
   activeDays: number
   inputTokens: number
@@ -105,7 +121,18 @@ export interface ProviderUsageSummary {
   note: string | null
 }
 
+export interface L3Metrics {
+  status: 'ok' | 'missing' | 'read_error' | 'budget_exceeded'
+  days: Array<{ day: string; created: number; updated: number }>
+  totalChars: number
+  savedChars: number
+  missingAuthors: number
+  authors: Array<{ name: string; count: number }>
+  ssots: Array<{ scope: string; version: number; updated_at: number; goalMissing: boolean }>
+}
+
 export interface UsageMetrics {
+  l3: L3Metrics
   claude: ProviderUsageSummary
   codex: ProviderUsageSummary
   globalSkillsCount: number

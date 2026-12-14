@@ -733,7 +733,7 @@ function capSsotForResponse(record, listOffset = 0, listLimit = MAX_SSOT_LIST_IT
   }
 }
 
-function estimatePointerSavings(handle, summary, charCount) {
+export function estimatePointerSavings(handle, summary, charCount) {
   const pointerCost = handle.length + String(summary || '').length + 32
   return Math.max(0, charCount - pointerCost)
 }
@@ -977,11 +977,11 @@ export class ContextHubStore {
    */
   getAggregates(scope = null) {
     if (this.missingReadonlyDb || !this.#hasTable('entries')) {
-      return { total_entries: 0, total_chars: 0, total_estimated_saved_chars: 0 }
+      return { total_entries: 0, missing_authors: 0, total_chars: 0, total_estimated_saved_chars: 0 }
     }
     const rows = scope
-      ? this.db.prepare('SELECT scope, key, summary, char_count FROM entries WHERE scope = ?').all(scope)
-      : this.db.prepare('SELECT scope, key, summary, char_count FROM entries').all()
+      ? this.db.prepare('SELECT scope, key, summary, char_count, author_bot FROM entries WHERE scope = ?').all(scope)
+      : this.db.prepare('SELECT scope, key, summary, char_count, author_bot FROM entries').all()
 
     let totalChars = 0
     let totalSaved = 0
@@ -993,6 +993,7 @@ export class ContextHubStore {
 
     return {
       total_entries: rows.length,
+      missing_authors: rows.filter(row => !row.author_bot?.trim()).length,
       total_chars: totalChars,
       total_estimated_saved_chars: totalSaved
     }

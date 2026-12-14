@@ -1,5 +1,6 @@
 // Worker tests for Bots Context Hub (100% isolated in temp directories).
 import { execFileSync } from 'node:child_process'
+import { DatabaseSync } from 'node:sqlite'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -709,6 +710,7 @@ test('P1-01, P1-10, P1-11 & Hardening #5: live ID over stale disk name, CLI fail
   const root = createTempRoot()
   const dbPath = path.join(root, 'context-hub', 'hub.sqlite')
   const botsDir = path.join(root, 'bots')
+  process.env.BOTS_CONTEXT_HUB_DB = path.join(root, 'hub.sqlite')
   const appDataDir = path.join(root, 'orca-appdata')
   const skillsDir = path.join(root, 'skills')
 
@@ -1355,4 +1357,64 @@ test('metrics.usage: local 7-day calendar boundary, non-existent date rejection,
   } finally {
     await worker.deactivate()
   }
+})
+
+test('scanState diagnostics preserve gaps, stale data and sanitized errors with labelled mtime fallback', () => {
+  const file = path.join(createTempRoot(), 'usage.json')
+  const now = new Date(2026, 3, 14, 12)
+  const read = () => main.readProviderUsage('codex', file, now)
+  assert.equal(read().freshnessStatus, 'missing')
+  const rows = ['2026-04-14', '2026-03-01', '2026-04-11'].map(day => ({ day, inputTokens: 5 }))
+  const scan = (hours: number, extra = {}, dailyAggregates = rows) => {
+    fs.writeFileSync(file, JSON.stringify({ dailyAggregates,
+      scanState: { enabled: true, lastScanCompletedAt: now.getTime() - hours * 3600000, ...extra } }))
+    return read()
+  }
+  assert.equal(scan(24).freshnessStatus, 'fresh')
+  assert.equal(scan(25).freshnessStatus, 'stale_24h')
+  const stale = scan(49)
+  assert.equal(stale.freshnessStatus, 'stale_48h')
+  assert.equal(stale.inputTokens, 10)
+  assert.equal(stale.overallFirstDate, '2026-03-01')
+  assert.equal(stale.windowDates.join(','), '2026-04-11,2026-04-14')
+  assert.equal(scan(-1).freshnessStatus, 'future_timestamp')
+  assert.equal(scan(1, {}, []).freshnessStatus, 'no_recent_activity')
+  assert.equal(scan(1, { enabled: false }).freshnessStatus, 'scan_disabled')
+  assert.equal(scan(1, { lastScanError: 'secret' }).freshnessStatus, 'scan_error')
+  assert.ok(!JSON.stringify(read()).includes('secret'))
+  scan(1, { lastScanCompletedAt: null })
+  fs.utimesSync(file, now, now)
+  assert.equal(read().freshnessSource, 'fileMtimeMs')
+  assert.equal(read().freshnessStatus, 'fresh')
+  fs.writeFileSync(file, '{')
+  assert.equal(read().freshnessStatus, 'invalid_format')
+  assert.equal(main.readProviderUsage('claude', path.dirname(file), now).freshnessStatus, 'read_error')
+})
+
+test('L3 UTC snapshot uses UTF-16 pointer net savings and separate create/update days', () => {
+  const dbPath = path.join(createTempRoot(), 'hub.sqlite')
+  process.env.BOTS_CONTEXT_HUB_DB = dbPath
+  process.env.BOTS_CONTEXT_HUB_BOTS_DIR = path.join(path.dirname(dbPath), 'bots')
+  const store = openStore({ dbPath })
+  const now = new Date('2026-05-01T00:01:00Z')
+  try {
+    const entry = { scope: 'scope', key: '😀', summary: '📚', title: 'a', content: '😀'.repeat(100) }
+    const receipt = store.putEntry({ ...entry, author_bot: 'writer' })
+    store.putEntry({ ...entry, key: 'second', content: 'x' })
+    store.patchSsot({ scope: 'scope', expected_version: 0 })
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.prepare('UPDATE entries SET created_at = ?, updated_at = ?').run(now.getTime() - 90000, now.getTime())
+    } finally { db.close() }
+    const metrics = main.readL3Metrics(now)
+    assert.equal(metrics.status, 'ok')
+    assert.equal(metrics.days[5].created, 2)
+    assert.equal(metrics.days[6].updated, 2)
+    assert.equal(metrics.totalChars, 201)
+    assert.equal(metrics.savedChars, 200 - receipt.handle.length - 2 - 32)
+    assert.equal(metrics.missingAuthors, 1)
+    assert.equal(metrics.authors[0].name, 'writer')
+    assert.equal(metrics.ssots[0].goalMissing, true)
+    assert.equal(main.buildHubOverview().missingAuthors, 1)
+  } finally { store.close() }
 })
