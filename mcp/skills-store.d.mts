@@ -114,6 +114,7 @@ export interface BotSkillInventoryItem {
   pendingAction: 'projection' | 'clear_projection' | null
   canExitPending: boolean
   retainedSkills: string[]
+  l1Status: 'matched' | 'manual_only' | 'missing' | 'drifted' | 'unknown'
   registeredManagedCount: number
   manifestRevision: number
   managedSkills: ManagedBotSkillEntry[]

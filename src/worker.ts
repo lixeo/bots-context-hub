@@ -1,6 +1,6 @@
 // Trusted worker for Bots Context Hub (read-only by default; Tab 4 Skill Governance writes require dry-run preview tokens).
 // Reuses mcp/store.mjs and mcp/skills-store.mjs directly without modifying bot.json or unmanaged manual skills.
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
@@ -32,6 +32,7 @@ import type {
   HubEntryDetail,
   HubOverview,
   L3Metrics,
+  McpAudit,
   Phase1ContextFile,
   ProviderUsageSummary,
   SkillArchiveApply,
@@ -90,7 +91,7 @@ function isStrictAbsolutePath(raw: string, platform: NodeJS.Platform): boolean {
 
 function parseNodeMajor(version: string | null): number | null {
   if (!version) return null
-  const match = /^v?(\d+)\.\d+\.\d+/.exec(version.trim())
+  const match = /^v?(\d+)\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.exec(version.trim())
   if (!match) return null
   const major = Number(match[1])
   return Number.isSafeInteger(major) ? major : null
@@ -910,8 +911,9 @@ export function buildUsageMetrics(): UsageMetrics {
 
 function readRegularFileText(filePath: string): string | null {
   try {
-    const stat = fs.statSync(filePath)
-    if (!stat.isFile()) return null
+    const stat = fs.lstatSync(filePath)
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 2 * 1024 * 1024 ||
+        fs.realpathSync(filePath) !== path.resolve(filePath)) return null
     return fs.readFileSync(filePath, 'utf8')
   } catch {
     return null
@@ -1221,10 +1223,12 @@ let cachedVerifiedOrcaCli: { cacheKey: string; cliPath: string } | null = null
 
 export function resetOrcaCliCache(): void {
   cachedVerifiedOrcaCli = null
+  toolsCache.clear()
 }
 
 export function queryActiveOrcaBots(options?: QueryActiveOrcaBotsOptions): {
   available: boolean
+  cliPath?: string
   byName: Map<string, ActiveBotEntry>
   nameCounts: Map<string, number>
   byId: Map<string, ActiveBotEntry>
@@ -1342,7 +1346,7 @@ export function queryActiveOrcaBots(options?: QueryActiveOrcaBotsOptions): {
       if (useDefaultCache) {
         cachedVerifiedOrcaCli = { cacheKey, cliPath }
       }
-      return { available: true, byName, nameCounts, byId }
+      return { available: true, byName, nameCounts, byId, cliPath }
     } catch {
       // Try next safe candidate within remaining time budget.
     }
@@ -1355,14 +1359,147 @@ export function queryActiveOrcaBots(options?: QueryActiveOrcaBotsOptions): {
   return empty
 }
 
-export function buildComplianceAudit(): ComplianceAudit {
+const serviceName = 'bots-context-hub'
+const toolsCache = new Map<string, { expires: number; audit: McpAudit }>()
+const botIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/
+
+function unknownMcp(issue: McpAudit['issue']): McpAudit {
+  return { mcpStatus: 'unknown', issue, serviceName: null, transport: null, matchesCurrent: null }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+// Orca returns a display string in own[].detail. Never execute it or pass it to the panel.
+export function classifyTools(stdout: string, server: string): McpAudit {
+  const invalid = unknownMcp('invalid_response')
+  let response: unknown
+  try { response = JSON.parse(stdout) } catch { return invalid }
+  if (!isRecord(response) || response.ok !== true || !isRecord(response.result)) return invalid
+  const { own, inherited, problems } = response.result
+  if (!Array.isArray(own) || !Array.isArray(inherited) ||
+      ![...own, ...inherited].every(row => isRecord(row) && typeof row.name === 'string' && row.name.trim())) return invalid
+  if ([...own, ...inherited].some(row => row.name.trim() !== row.name)) return invalid
+  const matches = own.filter(row => row.name === serviceName)
+  const inheritedHub = inherited.some(row => row.name === serviceName)
+  const other: McpAudit = { mcpStatus: 'attached_other_source', issue: 'other_source',
+    serviceName, transport: null, matchesCurrent: null }
+  const broken: McpAudit = { ...other, mcpStatus: 'misconfigured', issue: 'invalid_config' }
+  if (problems != null && (!isRecord(problems) || Object.keys(problems).length)) {
+    return isRecord(problems) && Object.hasOwn(problems, serviceName) ? broken : invalid
+  }
+  if (!matches.length) {
+    return inheritedHub ? other : { ...invalid, mcpStatus: 'missing', issue: null }
+  }
+  if (matches.length !== 1 || inheritedHub) return broken
+  const row = matches[0]
+  if (row.remote === true) return { ...broken, transport: 'remote', matchesCurrent: false }
+  if (row.remote !== false || typeof row.detail !== 'string') return broken
+  const detail = row.detail.trim()
+  const command = /^(.+?[\\/]node(?:\.exe)?|node(?:\.exe)?)\s+(.+[\\/]server\.mjs)$/i.exec(detail)
+  if (!command || !path.isAbsolute(command[2]) ||
+      (!path.isAbsolute(command[1]) && !/^node(?:\.exe)?$/i.test(command[1]))) {
+    return { ...broken, transport: 'stdio', matchesCurrent: false }
+  }
+  const matchesCurrent = path.relative(server, command[2]) === ''
+  return { ...other, transport: 'stdio', matchesCurrent,
+    mcpStatus: matchesCurrent ? 'attached_current' : 'attached_other_source',
+    issue: matchesCurrent ? null : 'other_source' }
+}
+
+type ToolsRunner = (cli: string, args: string[], timeout: number, env: NodeJS.ProcessEnv) => Promise<string>
+
+const runBotTools: ToolsRunner = (cli, args, timeout, env) => new Promise((resolve, reject) => {
+  execFile(cli, args, { timeout, killSignal: 'SIGKILL', env, encoding: 'utf8', windowsHide: true, maxBuffer: 512 * 1024 },
+    (error, stdout) => error ? reject(error) : resolve(stdout))
+})
+
+export async function probeBotTools(ids: string[], cli: string, server: string, refresh: boolean,
+  run = runBotTools, budgetMs = 8000): Promise<Map<string, McpAudit>> {
+  const env = buildOrcaCliSubprocessEnv()
+  const namespace = [os.hostname(), cli, server, resolveOrcaAppDataDir(), resolveBotsDir(),
+    env.ORCA_PROFILE, env.ORCA_USER_DATA_DIR, env.ORCA_HOME, env.HOME, env.USERPROFILE]
+  const results = new Map<string, McpAudit>()
+  const deadline = Date.now() + budgetMs
+  for (const [key, item] of toolsCache) {
+    if (item.expires <= Date.now()) toolsCache.delete(key)
+  }
+  let cursor = 0
+  async function consume() {
+    while (cursor < ids.length) {
+      const id = ids[cursor++]
+      if (!botIdPattern.test(id)) continue
+      const key = JSON.stringify([...namespace, id])
+      const cached = toolsCache.get(key)
+      if (!refresh && cached && cached.expires > Date.now()) {
+        results.set(id, cached.audit)
+        continue
+      }
+      toolsCache.delete(key)
+      const timeout = Math.min(ORCA_CLI_SINGLE_TIMEOUT_MS, deadline - Date.now())
+      if (timeout <= 0) {
+        results.set(id, unknownMcp('timeout'))
+        continue
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        const args = ['bot', 'tools', '--environment', 'local', '--bot', id, '--json']
+        const output = await Promise.race([
+          run(cli, args, timeout, env),
+          new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), timeout) })
+        ])
+        const audit = output === null ? unknownMcp('timeout') : classifyTools(output, server)
+        if (audit.mcpStatus !== 'unknown' && toolsCache.size < 512) {
+          toolsCache.set(key, { audit, expires: Date.now() + 15000 })
+        }
+        results.set(id, audit)
+      } catch (err) {
+        results.set(id, unknownMcp(isRecord(err) && err.killed ? 'timeout' : 'unavailable'))
+      } finally { clearTimeout(timer) }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(ids.length, 3) }, consume))
+  return results
+}
+
+function hasPrivateConfig(root: string, id: string): boolean {
+  try {
+    if (!botIdPattern.test(id)) return false
+    const bot = JSON.parse(readRegularFileText(path.join(root, 'bot.json')) ?? 'null')
+    if (bot?.id !== id) return false
+    const config = JSON.parse(readRegularFileText(path.join(root, '.orca', 'bot-tools.json')) ?? 'null')
+    return isRecord(config) && Object.keys(config).length > 0
+  } catch { return false }
+}
+
+export function formatWorkerCli(node: string, server: string, platform = process.platform): string {
+  const windows = platform === 'win32'
+  const quote = windows ? psSingleQuote : posixSingleQuote
+  const paths = windows ? path.win32 : path.posix
+  const cli = paths.join(paths.dirname(server), 'cli.mjs')
+  return (windows ? '& ' : '') + [node, cli, 'get', 'ctx://scope/key', '--section', '1'].map(quote).join(' ')
+}
+
+export async function buildComplianceAudit(refresh = false, activeLookup = queryActiveOrcaBots()): Promise<ComplianceAudit> {
   const botsDir = resolveBotsDir()
-  const botsDirExists = fs.existsSync(botsDir)
-  const activeLookup = queryActiveOrcaBots()
+  const botsDirExists = defaultResolveRealPath(botsDir) === path.resolve(botsDir)
   const mcpServerPath = resolveMcpServerPath()
   const nodeRuntime = resolveMcpNodeRuntime()
   const commandShellKind: 'posix' | 'powershell' = process.platform === 'win32' ? 'powershell' : 'posix'
   const bots: BotComplianceItem[] = []
+  const probes = activeLookup.cliPath
+    ? probeBotTools([...activeLookup.byId.keys()], activeLookup.cliPath, mcpServerPath, refresh)
+    : Promise.resolve(new Map<string, McpAudit>())
+  const l1 = new Map<string, BotComplianceItem['l1Status']>()
+  try {
+    for (const bot of scanSkillInventory().bots) {
+      l1.set(JSON.stringify([bot.dirName, bot.botId]), bot.l1Status)
+    }
+  } catch {
+    // A corrupt inventory cannot establish either presence or absence of a projection.
+  }
+  const audits = await probes
 
   if (botsDirExists) {
     let dirents: fs.Dirent[] = []
@@ -1448,9 +1585,11 @@ export function buildComplianceAudit(): ComplianceAudit {
       const activeInOrca = Boolean(matchedLive)
       const resolvedName = matchedLive?.name ?? diskName
       const resolvedId = matchedLive?.id ?? diskId
-      // Always pass the live registry ID (or live registry name) to --bot, never a stale disk name.
-      const mountTarget = matchedLive ? (matchedLive.id ?? matchedLive.name) : null
-
+      const mcp = (activeInOrca && resolvedId && audits.get(resolvedId)) || unknownMcp('unavailable')
+      const diskHint = (activeInOrca || !activeLookup.available) && mcp.mcpStatus === 'unknown'
+        && diskId && diskIdCounts.get(diskId) === 1 && hasPrivateConfig(botRoot, diskId)
+      const l1Status = l1.get(JSON.stringify([dirName, diskId])) ?? 'unknown'
+      const mountTarget = activeInOrca && mcp.mcpStatus === 'missing' ? resolvedId : null
       const soulText = readRegularFileText(path.join(botRoot, 'SOUL.md'))
       const hasSoulFile = soulText !== null
       const hasSoulDiscipline = soulText !== null && hasRealDisciplineHeading(soulText)
@@ -1461,6 +1600,9 @@ export function buildComplianceAudit(): ComplianceAudit {
       const hasSkillFile = skillText !== null && skillText.trim().length > 0
 
       bots.push({
+        ...mcp,
+        issue: diskHint ? 'unknown_with_disk_config' : mcp.issue,
+        l1Status,
         dirName,
         botName: resolvedName,
         botId: resolvedId,
@@ -1480,21 +1622,27 @@ export function buildComplianceAudit(): ComplianceAudit {
     })
   }
 
-  const activeBotsList = bots.filter((b) => b.activeInOrca && b.registerCommand)
-  const registerCommandExample =
-    activeBotsList[0]?.registerCommand ??
-    formatBotToolsAddCommand(mcpServerPath, '<bot-id-or-name>', nodeRuntime.executablePath)
+  const matched = new Set(bots.filter(b => b.activeInOrca).map(b => b.botId))
+  for (const [botId, bot] of activeLookup.byId) {
+    if (matched.has(botId)) continue
+    bots.push({ ...unknownMcp('no_directory'), l1Status: 'unknown', dirName: '', botName: bot.name,
+      botId, activeInOrca: true, hasSoulFile: false, hasSoulDiscipline: false, hasSkillFile: false,
+      compliant: false, registerCommand: null })
+  }
+  const activeBotsList = bots.filter(b => b.activeInOrca)
+  const registerCommandExample = activeBotsList.find(b => b.registerCommand)?.registerCommand ?? ''
 
   return {
-    botsDir,
+    botsDir: '~/.orca/bots',
     botsDirExists,
+    workerCliExample: formatWorkerCli(nodeRuntime.executablePath, mcpServerPath),
     activeBotCheckAvailable: activeLookup.available,
     totalBots: bots.length,
     activeBots: activeBotsList.length,
     compliantBots: bots.filter((b) => b.compliant).length,
     bots,
-    mcpServerPath,
-    nodeExecutablePath: nodeRuntime.executablePath,
+    mcpServerPath: 'mcp/server.mjs',
+    nodeExecutablePath: nodeRuntime.meetsRequirement ? 'Node 24+' : NODE24_PLACEHOLDER,
     nodeVersion: nodeRuntime.version,
     nodeMeetsRequirement: nodeRuntime.meetsRequirement,
     nodeIssueReason: nodeRuntime.issueReason,
@@ -1983,7 +2131,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('hub.overview', async (input) => buildHubOverview(input))
   orca.panels.handle('hub.entryDetail', async (input) => readHubEntryDetail(input))
   orca.panels.handle('metrics.usage', async () => buildUsageMetrics())
-  orca.panels.handle('compliance.audit', async () => buildComplianceAudit())
+  orca.panels.handle('compliance.audit', async input => buildComplianceAudit(input?.refresh === true))
   orca.panels.handle('skills.inventory', async () => buildSkillGovernanceInventory())
   orca.panels.handle('skills.previewArchive', async (input) => previewArchiveAction(input))
   orca.panels.handle('skills.archive', async (input) => applyArchiveAction(input))

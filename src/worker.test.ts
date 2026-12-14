@@ -31,6 +31,9 @@ function createTempRoot(): string {
     if (!savedEnv.has(key)) savedEnv.set(key, process.env[key])
   }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bots-context-hub-worker-'))
+  process.env.BOTS_CONTEXT_HUB_SKILL_VAULT = path.join(dir, 'vault-test')
+  process.env.BOTS_CONTEXT_HUB_ALIAS_DIRS = '[]'
+  process.env.BOTS_CONTEXT_HUB_SKILLS_DIR = path.join(dir, 'skills-test')
   tempDirs.push(dir)
   return dir
 }
@@ -710,7 +713,6 @@ test('P1-01, P1-10, P1-11 & Hardening #5: live ID over stale disk name, CLI fail
   const root = createTempRoot()
   const dbPath = path.join(root, 'context-hub', 'hub.sqlite')
   const botsDir = path.join(root, 'bots')
-  process.env.BOTS_CONTEXT_HUB_DB = path.join(root, 'hub.sqlite')
   const appDataDir = path.join(root, 'orca-appdata')
   const skillsDir = path.join(root, 'skills')
 
@@ -786,8 +788,9 @@ test('P1-01, P1-10, P1-11 & Hardening #5: live ID over stale disk name, CLI fail
     const fake = compliance.bots.find((b) => b.dirName === 'fake-heading')
     assert.equal(live?.botName, 'Live-Codex-Name')
     assert.equal(live?.activeInOrca, true)
-    assert.ok(live?.registerCommand?.includes("--bot 'id-codex-live' --environment local"))
-    assert.equal(live?.registerCommand?.includes('Stale-Disk-Name'), false)
+    assert.equal(live?.registerCommand, null)
+    assert.equal(live?.mcpStatus, 'unknown')
+    assert.equal(live?.l1Status, 'manual_only')
 
     assert.equal(fake?.activeInOrca, false)
     assert.equal(fake?.registerCommand, null)
@@ -1165,7 +1168,7 @@ test('Compliance audit: legacy diskId, duplicate live diskIds + no-id dir, and l
 
     assert.equal(byDir.get('codex-live')?.activeInOrca, true)
     assert.equal(byDir.get('codex-live')?.botId, 'live-codex-2')
-    assert.ok(byDir.get('codex-live')?.registerCommand?.includes("--bot 'live-codex-2'"))
+    assert.equal(byDir.get('codex-live')?.registerCommand, null)
 
     assert.equal(byDir.get('codex-legacy')?.activeInOrca, false)
     assert.equal(byDir.get('codex-legacy')?.botId, 'stale-codex-1')
@@ -1176,15 +1179,16 @@ test('Compliance audit: legacy diskId, duplicate live diskIds + no-id dir, and l
 
     assert.equal(byDir.get('unique-noid')?.activeInOrca, true)
     assert.equal(byDir.get('unique-noid')?.botId, 'live-only-noid')
-    assert.ok(byDir.get('unique-noid')?.registerCommand?.includes("--bot 'live-only-noid'"))
+    assert.equal(byDir.get('unique-noid')?.registerCommand, null)
 
     for (const dir of ['dup-a', 'dup-b', 'dup-noid']) {
       assert.equal(byDir.get(dir)?.activeInOrca, false, `${dir} must NOT be marked active`)
       assert.equal(byDir.get(dir)?.registerCommand, null, `${dir} must NOT have registerCommand`)
     }
 
-    assert.equal(audit.activeBots, 2)
-    assert.equal(audit.totalBots, 7)
+    assert.equal(audit.activeBots, 3)
+    assert.equal(audit.totalBots, 8)
+    assert.equal(audit.bots.find(b => b.activeInOrca && b.botId === 'dup-live-id')?.issue, 'no_directory')
 
     // Even when the active dir is absent on disk, a legacy dir with a mismatched diskId MUST NOT fall back to diskName!
     fs.rmSync(path.join(botsDir, 'codex-live'), { recursive: true, force: true })
@@ -1253,6 +1257,7 @@ test('metrics.usage: local 7-day calendar boundary, non-existent date rejection,
   const root = createTempRoot()
   const appDataDir = path.join(root, 'orca-appdata')
   const skillsDir = path.join(root, 'global-skills')
+  process.env.BOTS_CONTEXT_HUB_DB = path.join(root, 'hub.sqlite')
   fs.mkdirSync(appDataDir, { recursive: true })
   fs.mkdirSync(skillsDir, { recursive: true })
 
@@ -1417,4 +1422,112 @@ test('L3 UTC snapshot uses UTF-16 pointer net savings and separate create/update
     assert.equal(metrics.ssots[0].goalMissing, true)
     assert.equal(main.buildHubOverview().missingAuthors, 1)
   } finally { store.close() }
+})
+
+test('bot tools uses three concurrent reads, sanitized DTOs, isolated cache, forced refresh and total timeout', async () => {
+  const root = createTempRoot()
+  const cli = path.join(root, 'orca-ide')
+  const server = path.join(root, 'plugin dir', 'mcp', 'server.mjs')
+  const name = 'bots-context-hub'
+  const hub = { name, remote: false, detail: process.execPath + ' ' + server, env: { key: 'SECRET' } }
+  const response = (own: unknown[], inherited: unknown[] = []) =>
+    JSON.stringify({ ok: true, result: { own, inherited, problems: {} } })
+  const check = (row: unknown) => main.classifyTools(response([row]), server)
+  assert.equal(check(hub).mcpStatus, 'attached_current')
+  assert.equal(check({ ...hub, detail: 'node ' + path.join(root, 'old', 'server.mjs') }).mcpStatus, 'attached_other_source')
+  assert.equal(check({ ...hub, remote: true, detail: 'https://SECRET' }).mcpStatus, 'misconfigured')
+  assert.equal(main.classifyTools(response([], [{ name }]), server).mcpStatus, 'attached_other_source')
+  assert.equal(main.classifyTools('{}', server).mcpStatus, 'unknown')
+  assert.equal(main.classifyTools(response([{}]), server).mcpStatus, 'unknown')
+  assert.equal(main.classifyTools(response([]), server).mcpStatus, 'missing')
+  let calls = 0
+  let running = 0
+  let peak = 0
+  const run = async (_cli: string, args: string[], _timeout: number, env: NodeJS.ProcessEnv) => {
+    assert.equal(env.ORCA_CLI_COMMAND, undefined)
+    assert.equal(env.ORCA_CLI_HANDOFF, undefined)
+    assert.equal(args.join(' '), 'bot tools --environment local --bot ' + args[5] + ' --json')
+    calls++
+    peak = Math.max(peak, ++running)
+    await new Promise(resolve => setTimeout(resolve, 5))
+    running--
+    if (args[5] === 'error') throw new Error('SECRET')
+    return response([hub])
+  }
+  const results = await main.probeBotTools(['a', 'b', 'c', 'd', 'error', '../bad'], cli, server, false, run)
+  assert.equal(peak, 3)
+  assert.equal(calls, 5)
+  assert.equal(results.get('error')?.mcpStatus, 'unknown')
+  assert.equal(results.get('a')?.mcpStatus, 'attached_current')
+  const dto = JSON.stringify([...results.values()])
+  assert.ok(!dto.includes(root) && !dto.includes('SECRET') && !dto.includes('detail'))
+  await main.probeBotTools(['a'], cli, server, false, run)
+  assert.equal(calls, 5)
+  await main.probeBotTools(['a'], cli, server, true, run)
+  assert.equal(calls, 6)
+  process.env.BOTS_CONTEXT_HUB_ORCA_APPDATA = path.join(root, 'other-profile')
+  await main.probeBotTools(['a'], cli, server, false, run)
+  assert.equal(calls, 7)
+  const timeouts = await main.probeBotTools(['a', 'b', 'c', 'd'], cli, server, true,
+    () => new Promise<string>(() => {}), 20)
+  assert.ok([...timeouts.values()].every(item => item.issue === 'timeout'))
+})
+
+test('dual-axis audit combines bot list and tools, disk hint and managed L1 fingerprint independently of SOUL', async () => {
+  if (process.platform === 'win32') return
+  const root = createTempRoot()
+  const bots = path.join(root, 'bots')
+  const global = path.join(root, 'global')
+  const skillId = 'bots-group-context-discipline'
+  process.env.BOTS_CONTEXT_HUB_BOTS_DIR = bots
+  process.env.BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR = global
+  const registry = ['missing', 'other', 'failed', 'diskless'].map(id => ({ name: id, id }))
+  process.env.BOTS_CONTEXT_HUB_ACTIVE_BOTS = JSON.stringify(registry)
+  for (const bot of registry.slice(0, 3)) {
+    fs.mkdirSync(path.join(bots, bot.id, '.orca'), { recursive: true })
+    fs.writeFileSync(path.join(bots, bot.id, 'bot.json'), JSON.stringify(bot))
+  }
+  fs.writeFileSync(path.join(bots, 'failed', '.orca', 'bot-tools.json'), '{"mcpServers":{"bots-context-hub":{"env":"SECRET"}}}')
+  fs.mkdirSync(path.join(global, skillId), { recursive: true })
+  fs.writeFileSync(path.join(global, skillId, 'SKILL.md'), '---\nname: ' + skillId + '\ndescription: Test\n---\n# Discipline')
+  const cli = path.join(root, 'orca-ide')
+  fs.writeFileSync(cli, `#!/bin/sh
+if [ "$2" = list ]; then
+  echo '${JSON.stringify({ ok: true, result: { bots: registry } })}'
+elif [ "$6" = failed ]; then
+  echo SECRET >&2
+  exit 1
+elif [ "$6" = other ]; then
+  echo '{"ok":true,"result":{"own":[{"name":"bots-context-hub","detail":"node /SECRET/server.mjs","remote":false}],"inherited":[]}}'
+else
+  echo '{"ok":true,"result":{"own":[],"inherited":[]}}'
+fi
+`, { mode: 0o755 })
+  const lookup = main.queryActiveOrcaBots({ env: { ORCA_CLI_COMMAND: cli, PATH: '' } })
+  assert.equal(lookup.cliPath, cli)
+  const audit = await main.buildComplianceAudit(true, lookup)
+  const byId = new Map(audit.bots.map(bot => [bot.botId, bot]))
+  assert.ok(!JSON.stringify(audit).includes('SECRET'))
+  assert.ok(!JSON.stringify(audit).includes(root))
+  assert.equal(byId.get('missing')?.l1Status, 'missing')
+  assert.equal(byId.get('missing')?.hasSoulDiscipline, false)
+  assert.equal(byId.get('other')?.mcpStatus, 'attached_other_source')
+  assert.equal(byId.get('failed')?.issue, 'unknown_with_disk_config')
+  assert.equal(byId.get('diskless')?.mcpStatus, 'unknown')
+  assert.deepEqual(audit.bots.filter(bot => bot.registerCommand).map(bot => bot.botId), ['missing'])
+  assert.match(audit.workerCliExample, /mcp\/cli\.mjs/)
+  const target = main.buildSkillGovernanceInventory().bots.find(bot => bot.botId === 'missing')!
+  const plan = main.previewProjectionAction({ botHandle: target.botHandle, profileName: 'group-common' })
+  main.applyProjectionAction({ previewToken: plan.previewToken })
+  const status = async () => (await main.buildComplianceAudit(false, lookup)).bots.find(b => b.botId === 'missing')?.l1Status
+  assert.equal(await status(), 'matched')
+  fs.appendFileSync(path.join(bots, 'missing', 'skills', skillId, 'SKILL.md'), 'edit')
+  assert.equal(await status(), 'drifted')
+})
+
+test('Worker CLI quotes POSIX and PowerShell arguments without Orca CLI dependency', () => {
+  const ps = main.formatWorkerCli("C:\\Node 24\\node.exe", "C:\\it’s\\mcp\\server.mjs", 'win32')
+  assert.ok(ps.startsWith("& 'C:\\Node 24\\node.exe' 'C:\\it’’s\\mcp\\cli.mjs'"))
+  const sh = main.formatWorkerCli('/bin/node', "/x'y/$z/mcp/server.mjs", 'linux')
+  assert.ok(sh.includes("'\\''") && !sh.includes('orca-ide'))
 })

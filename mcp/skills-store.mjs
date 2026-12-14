@@ -1442,6 +1442,21 @@ function scanBotSkillsState(botRealDir) {
   }
   const { manifest: managedManifest, skills: skillsInfo } = state
 
+  const disciplineId = 'bots-group-context-discipline'
+  let l1Status = 'missing'
+  if (pending) l1Status = 'unknown'
+  else if (hasOwn(managedManifest.skills, disciplineId)) {
+    const target = skillsInfo.exists && verifyManagedSkillTarget(skillsInfo.dir, disciplineId, managedManifest)
+    l1Status = target?.ok && target.previous ? 'matched' : 'drifted'
+  } else if (skillsInfo.exists && diskEntry(path.join(skillsInfo.dir, disciplineId))) {
+    try {
+      computePackageManifestAndHash(path.join(skillsInfo.dir, disciplineId))
+      l1Status = 'manual_only'
+    } catch {
+      l1Status = 'unknown'
+    }
+  }
+
   const managedSkills = []
   const manualSkills = []
 
@@ -1478,6 +1493,7 @@ function scanBotSkillsState(botRealDir) {
     pendingAction: pending?.action ?? null,
     canExitPending: Boolean(pending && !isBotCleanup(pending, managedManifest)),
     retainedSkills: retainedSkillIds(regularDirectory(botRealDir)),
+    l1Status,
     registeredManagedCount: Object.keys(managedManifest.skills).length,
     managedSkills,
     manualSkills
@@ -1608,6 +1624,7 @@ export function scanSkillInventory(options = {}) {
         pendingAction: state.pendingAction,
         canExitPending: state.canExitPending,
         retainedSkills: state.retainedSkills,
+        l1Status: state.l1Status,
         registeredManagedCount: state.registeredManagedCount,
         manifestRevision: state.revision,
         managedSkills: state.managedSkills,

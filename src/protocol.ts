@@ -142,7 +142,17 @@ export interface UsageMetrics {
   refreshedAt: number
 }
 
-export interface BotComplianceItem {
+export interface McpAudit {
+  mcpStatus: 'attached_current' | 'attached_other_source' | 'misconfigured' | 'missing' | 'unknown'
+  serviceName: 'bots-context-hub' | null
+  transport: 'stdio' | 'remote' | null
+  matchesCurrent: boolean | null
+  issue: 'unknown_with_disk_config' | 'unavailable' | 'timeout' | 'invalid_response'
+    | 'invalid_config' | 'other_source' | 'no_directory' | null
+}
+
+export interface BotComplianceItem extends McpAudit {
+  l1Status: 'matched' | 'manual_only' | 'missing' | 'drifted' | 'unknown'
   dirName: string
   botName: string
   botId: string | null
@@ -168,6 +178,7 @@ export interface ComplianceAudit {
   nodeMeetsRequirement: boolean
   nodeIssueReason?: string | null
   commandShellKind: 'posix' | 'powershell'
+  workerCliExample: string
   registerCommandExample: string
   refreshedAt: number
 }
@@ -450,7 +461,7 @@ declare module 'orca' {
       output: HubEntryDetail
     }
     'metrics.usage': { output: UsageMetrics }
-    'compliance.audit': { output: ComplianceAudit }
+    'compliance.audit': { input: { refresh?: boolean } | undefined; output: ComplianceAudit }
     'skills.inventory': { output: SkillGovernanceInventory }
     'skills.previewArchive': {
       input: { skillIds: string[] }

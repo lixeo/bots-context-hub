@@ -116,7 +116,8 @@ const selectedHandle = atom<string | null>(null)
 const selectedSection = atom<string>('all')
 const pageHistory = atom<number[]>([0])
 const handleBoxOpen = atom<boolean>(false)
-const selectedBotForCmd = atom<string>('')
+const selectedMountIds = atom<string[]>([])
+const complianceFilter = atom<string>('all')
 
 // Independent per-tab loading and error states (fault isolation).
 const hubLoading = atom<boolean>(true)
@@ -180,7 +181,7 @@ function getComplianceBotKey(bot: BotComplianceItem): string {
 }
 
 function formatComplianceBotLabel(bot: BotComplianceItem): string {
-  if (bot.botId && bot.dirName !== bot.botId) {
+  if (bot.botId && bot.dirName && bot.dirName !== bot.botId) {
     return `${bot.botName} (${bot.dirName} · ${bot.botId})`
   }
   return `${bot.botName} (${bot.botId ?? bot.dirName})`
@@ -333,25 +334,16 @@ async function loadUsageMetrics(): Promise<void> {
   }
 }
 
-async function loadComplianceAudit(): Promise<void> {
+async function loadComplianceAudit(refresh = true): Promise<void> {
+  set(selectedMountIds, [])
+  set(complianceAtom, null)
   const seq = ++complianceSeq
   set(complianceLoading, true)
   set(complianceError, null)
   try {
-    const compliance = await plugin.request('compliance.audit')
+    const compliance = await plugin.request('compliance.audit', { refresh })
     if (seq !== complianceSeq) return
     set(complianceAtom, compliance)
-    const selectableBots = compliance.activeBotCheckAvailable
-      ? compliance.bots.filter((b) => b.activeInOrca && Boolean(b.registerCommand))
-      : []
-    if (selectableBots.length > 0) {
-      const cur = read(selectedBotForCmd)
-      if (!cur || !selectableBots.some((b) => getComplianceBotKey(b) === cur)) {
-        set(selectedBotForCmd, getComplianceBotKey(selectableBots[0]))
-      }
-    } else {
-      set(selectedBotForCmd, '')
-    }
   } catch (err) {
     if (seq !== complianceSeq) return
     set(complianceError, toErrorMessage(err))
@@ -732,10 +724,10 @@ async function confirmMaintenance(): Promise<void> {
   }
 }
 
-function refreshAll(): void {
+function refreshAll(refresh = true): void {
   void loadHubOverview(read(selectedScopeOption), read(entriesOffsetAtom))
   void loadUsageMetrics()
-  void loadComplianceAudit()
+  void loadComplianceAudit(refresh)
   void loadSkillInventory()
 }
 
@@ -818,7 +810,7 @@ function handlePrevPage(detail: HubEntryDetail): void {
 }
 
 export function setup(_ctx: PanelContext): void {
-  refreshAll()
+  refreshAll(false)
 }
 
 function renderSsotCard(ssot: HubSsot | undefined, scopeLabel: string) {
@@ -1358,191 +1350,99 @@ function renderMetricsTab() {
   )
 }
 
+const mcpLabels: Record<BotComplianceItem['mcpStatus'], string> = {
+  attached_current: '已挂载当前包', attached_other_source: '其他来源，请人工检查',
+  misconfigured: '配置异常，请人工检查', missing: '缺失', unknown: '未知，请人工检查'
+}
+const l1Labels: Record<BotComplianceItem['l1Status'], string> = {
+  matched: '受管且匹配', manual_only: '仅手动安装', drifted: '投影漂移', missing: '缺失', unknown: '未知'
+}
+
 function renderComplianceTab() {
-  const isLoading = read(complianceLoading)
-  const err = read(complianceError)
   const audit = read(complianceAtom)
-
-  const selectableBots =
-    audit && audit.activeBotCheckAvailable
-      ? audit.bots.filter((b) => b.activeInOrca && Boolean(b.registerCommand))
-      : []
-
-  const selectedBotKey = read(selectedBotForCmd) || (selectableBots[0] ? getComplianceBotKey(selectableBots[0]) : '')
-  const selectedBotObj = selectableBots.find((b) => getComplianceBotKey(b) === selectedBotKey) ?? selectableBots[0]
-  const effectiveBotKey = selectedBotObj ? getComplianceBotKey(selectedBotObj) : ''
-  const concreteCommand = selectedBotObj?.registerCommand ?? null
-  const activeBotsMissingSkill = audit ? audit.bots.filter((b) => b.activeInOrca && !b.hasSkillFile) : []
-  const activeBotsMissingSoul = audit ? audit.bots.filter((b) => b.activeInOrca && !b.hasSoulDiscipline) : []
-  const commandCardDescription =
-    audit?.commandShellKind === 'powershell'
-      ? '仅展示供人工复制执行（Windows PowerShell 5.1+ 已验证），插件不会自动修改任何 Bot 配置'
-      : '仅展示供人工复制执行（POSIX Shell bash/zsh 已验证），插件不会自动修改任何 Bot 配置'
+  if (read(complianceLoading)) return <Spinner label="正在核验活跃 Bot 的 MCP 和 L1" />
+  if (!audit) return (
+    <Callout tone="warning" title={read(complianceError) ? '合规检查失败' : '暂无合规检查数据'}>
+      <Button size="xs" onPress={() => void loadComplianceAudit()}>重新检查 Bot 清单</Button>
+    </Callout>
+  )
+  const filter = read(complianceFilter)
+  const diskHints = audit.bots.filter(bot => bot.issue === 'unknown_with_disk_config').length
+  const active = audit.activeBotCheckAvailable ? audit.bots.filter(bot => bot.activeInOrca) : []
+  const visible = active.filter(bot => {
+    const mcp = bot.mcpStatus === 'missing'
+    const l1 = bot.l1Status === 'missing'
+    return filter === 'all' || (filter === 'mcp' ? mcp : filter === 'l1' ? l1 : mcp || l1)
+  })
+  const candidates = active.filter(bot => bot.botId && bot.mcpStatus === 'missing' && bot.registerCommand)
+  const selected = read(selectedMountIds)
+  const commands = candidates.filter(bot => selected.includes(getComplianceBotKey(bot)))
+  const inventory = read(skillsInventoryAtom)
 
   return (
     <Stack gap="md">
-      {err ? (
-        <Callout tone="danger" title="合规检查失败">
-          <Stack gap="xs">
-            <Text size="xs">{err}</Text>
-            <Button size="xs" variant="outline" onPress={() => void loadComplianceAudit()}>
-              重试
-            </Button>
-          </Stack>
-        </Callout>
-      ) : null}
-
-      {isLoading && !audit ? (
-        <Row gap="sm" align="center">
-          <Spinner label="正在扫描本地 Bot" />
-          <Text muted size="sm">
-            正在检查 Bot 纪律配置...
-          </Text>
-        </Row>
-      ) : !audit ? (
-        <EmptyState icon="bot" title="暂无合规检查数据" description="点击刷新扫描本机 Bot 配置。" />
-      ) : (
-        <Stack gap="md">
-          <Card title="L1 群聊上下文规范体检" description={audit.botsDir}>
-            <Stack gap="sm">
-              <Row justify="between" align="center">
-                <Text size="sm" weight="medium">
-                  {`合规 Bot：${audit.compliantBots} / ${audit.totalBots}${audit.activeBotCheckAvailable ? `（当前活跃 ${audit.activeBots}）` : ''}`}
-                </Text>
-                <Badge
-                  tone={
-                    audit.totalBots === 0
-                      ? 'neutral'
-                      : audit.compliantBots === audit.totalBots
-                        ? 'success'
-                        : 'warning'
-                  }
-                >
-                  {audit.totalBots === 0
-                    ? '无 Bot'
-                    : audit.compliantBots === audit.totalBots
-                      ? '全部合规'
-                      : '待补齐'}
-                </Badge>
-              </Row>
-
-              {!audit.botsDirExists || audit.bots.length === 0 ? (
-                <EmptyState icon="bot" title="未发现已注册 Bot" description="未在 ~/.orca/bots/ 下检测到含有效 bot.json 的 Bot。" />
-              ) : (
-                <List label="Bot 合规清单">
-                  {audit.bots.map((bot) => {
-                    const botKey = getComplianceBotKey(bot)
-                    const canSelect = Boolean(audit.activeBotCheckAvailable && bot.activeInOrca && bot.registerCommand)
-                    return (
-                      <ListItem
-                        key={bot.dirName}
-                        icon="bot"
-                        title={bot.botName}
-                        description={`目录: ${bot.dirName}${bot.botId ? ` · ID: ${bot.botId}` : ''}${audit.activeBotCheckAvailable ? (bot.activeInOrca ? ' · 活跃' : ' · 仅磁盘遗留') : ''} · SOUL 纪律标题: ${bot.hasSoulDiscipline ? '已包含' : '缺失'} · Skill 文件: ${bot.hasSkillFile ? '已安装' : '缺失'}`}
-                        current={canSelect && botKey === effectiveBotKey}
-                        onPress={canSelect ? () => set(selectedBotForCmd, botKey) : undefined}
-                      >
-                        <Badge tone={bot.compliant ? 'success' : 'warning'}>
-                          {bot.compliant ? '合规' : '待完善'}
-                        </Badge>
-                      </ListItem>
-                    )
-                  })}
-                </List>
-              )}
-
-              {activeBotsMissingSkill.length > 0 || activeBotsMissingSoul.length > 0 ? (
-                <Callout tone="neutral" title="活跃 Bot L1 规范补齐指引">
-                  <Stack gap="xs">
-                    {activeBotsMissingSkill.length > 0 ? (
-                      <Text size="xs">
-                        {`${activeBotsMissingSkill.length} 个活跃 Bot 尚未安装 bots-group-context-discipline 技能，可在「Skill 治理」按 group-common 或角色 Profile 预览并投影。`}
-                      </Text>
-                    ) : null}
-                    {activeBotsMissingSoul.length > 0 ? (
-                      <Text size="xs">
-                        {`${activeBotsMissingSoul.length} 个活跃 Bot 的 SOUL.md 缺少「## 群聊上下文与 Token 纪律」标题，请按 L1+L2 手册人工追加条款。`}
-                      </Text>
-                    ) : null}
-                    {activeBotsMissingSkill.length > 0 ? (
-                      <Row gap="xs" wrap>
-                        <Button size="xs" variant="outline" onPress={() => set(activeTab, 'skills')}>
-                          前往 Skill 治理投影 L1 技能
-                        </Button>
-                      </Row>
-                    ) : null}
-                  </Stack>
-                </Callout>
-              ) : null}
-            </Stack>
-          </Card>
-
-          <Card title="MCP Server 接入命令" description={commandCardDescription}>
-            <Stack gap="sm">
-              {!audit.nodeMeetsRequirement ? (
-                <Callout tone="warning" title="未检测到满足要求的 Node.js 24+ 运行时">
-                  <Stack gap="xs">
-                    {audit.nodeIssueReason ? <Text size="xs">{audit.nodeIssueReason}</Text> : null}
-                    <Text size="xs">
-                      {`mcp/server.mjs 依赖 Node.js >= 24（node:sqlite）。当前检测到：${audit.nodeVersion ? `v${audit.nodeVersion}` : '未发现可用版本'}。请先安装 Node 24（如通过 nvm）并将命令中的 <node24-absolute-path> 替换为真实绝对路径，或设置环境变量 BOTS_CONTEXT_HUB_NODE_PATH。`}
-                    </Text>
-                  </Stack>
-                </Callout>
-              ) : audit.nodeVersion ? (
-                <Text muted size="xs">
-                  {`已自动定位 Node v${audit.nodeVersion}（${audit.commandShellKind === 'powershell' ? 'PowerShell' : 'POSIX Shell'} 命令格式）`}
-                </Text>
-              ) : null}
-
-              {concreteCommand ? (
-                <Stack gap="sm">
-                  <Select
-                    label="目标 Bot（实时注册表已校验）"
-                    value={effectiveBotKey}
-                    options={selectableBots.map((b) => ({
-                      value: getComplianceBotKey(b),
-                      label: formatComplianceBotLabel(b)
-                    }))}
-                    onChange={(val) => set(selectedBotForCmd, val)}
-                  />
-                  <CodeView code={concreteCommand} language="sh" label="orca bot tools add 命令" wrap />
-                  {concreteCommand.startsWith('orca-ide ') ? (
-                    <Text muted size="xs">
-                      Linux 外部与内置终端均可直接执行 orca-ide，避免误触发系统 /usr/bin/orca 屏幕阅读器。
-                    </Text>
-                  ) : null}
-                  {selectableBots.length > 1 ? (
-                    <Collapsible title={`全部活跃 Bot 批量接入命令 (${selectableBots.length})`}>
-                      <CodeView
-                        code={selectableBots.map((b) => b.registerCommand).filter(Boolean).join('\n')}
-                        language="sh"
-                        label="批量 orca bot tools add 命令"
-                        wrap
-                      />
-                    </Collapsible>
-                  ) : null}
-                </Stack>
-              ) : (
-                <Callout
-                  tone="warning"
-                  title={audit.activeBotCheckAvailable ? '未检测到可挂载的活跃 Bot' : '无法获取本机活跃 Bot 清单'}
-                >
-                  <Stack gap="xs">
-                    <Text size="xs">
-                      {audit.activeBotCheckAvailable
-                        ? '当前 orca bot list --environment local --json 返回为空，已隐藏具体 Bot 挂载命令。请先创建或启用 Bot 后重试。'
-                        : '未能通过 orca bot list --environment local --json 核验本机活跃 Bot，已禁止把磁盘目录直接作为挂载目标。'}
-                    </Text>
-                    <Button size="xs" variant="outline" onPress={() => void loadComplianceAudit()}>
-                      重新检查 Bot 清单
-                    </Button>
-                  </Stack>
-                </Callout>
-              )}
-            </Stack>
-          </Card>
+      <Card title="子 Worker 只读 CLI" description="父 Bot 写入，子 Worker 按句柄分段读取。替换示例句柄即可。">
+        <Stack gap="xs">
+          {!audit.nodeMeetsRequirement ? (
+            <Callout tone="warning" title="未检测到满足要求的 Node.js 24+ 运行时">
+              <Text size="xs">{(audit.nodeIssueReason ?? '未找到 Node 24') + ' 请替换 <node24-absolute-path> 或设置 BOTS_CONTEXT_HUB_NODE_PATH。'}</Text>
+            </Callout>
+          ) : <Text size="xs">{`Node v${audit.nodeVersion} · ${audit.commandShellKind}`}</Text>}
+          <CodeView code={audit.workerCliExample} language="sh" label="Worker 只读调用" wrap />
         </Stack>
-      )}
+      </Card>
+      <Card title={`MCP 与 L1 核验 · 活跃 ${active.length}`} description="SOUL 纪律标题仅作提醒，不影响接入资格。">
+        <Stack gap="sm">
+          {!audit.activeBotCheckAvailable ? (
+            <Callout tone="warning" title="无法获取本机活跃 Bot 清单">
+              {diskHints ? <Text size="xs">{`${diskHints} 个目录发现私有配置，运行态未知`}</Text> : null}
+              <Button size="xs" onPress={() => void loadComplianceAudit()}>重新检查 Bot 清单</Button>
+            </Callout>
+          ) : null}
+          <Select label="接入筛选" value={filter} onChange={val => set(complianceFilter, val)}
+            options={[{ value: 'all', label: '全部活跃' }, { value: 'mcp', label: '缺 MCP' },
+              { value: 'l1', label: '缺 L1' }, { value: 'either', label: '缺任一' }]} />
+          {!visible.length ? <Text size="xs">没有符合筛选条件的活跃 Bot</Text> : null}
+          {visible.map(bot => {
+            const id = getComplianceBotKey(bot)
+            const checked = selected.includes(id)
+            const target = inventory?.activeBotCheckAvailable && bot.botId && bot.l1Status === 'missing'
+              ? inventory.bots.find(b => b.activeInOrca && b.botId === bot.botId && b.dirName === bot.dirName)
+              : null
+            return (
+              <Stack key={id} gap="xs">
+                <Text weight="semibold" size="sm">{formatComplianceBotLabel(bot)}</Text>
+                <Text size="xs">{`MCP · ${bot.issue === 'unknown_with_disk_config' ? '发现私有配置，运行态未知，请人工检查' : mcpLabels[bot.mcpStatus]}${bot.issue === 'timeout' ? '（超时）' : ''}`}</Text>
+                <Text size="xs">{`L1 · ${l1Labels[bot.l1Status]} · ${!bot.dirName ? '无唯一磁盘目录' : bot.hasSoulDiscipline ? 'SOUL 已含纪律标题' : 'SOUL 缺纪律标题'}`}</Text>
+                <Row gap="xs" wrap>
+                  {candidates.includes(bot) ? (
+                    <Button size="xs" variant="outline" onPress={() =>
+                      set(selectedMountIds, checked ? selected.filter(key => key !== id) : [...selected, id])}>
+                      {`${checked ? '取消' : '选择'}接入 · ${id}`}
+                    </Button>
+                  ) : null}
+                  {target ? (
+                    <Button size="xs" variant="outline" disabled={skillActionsUnavailable()} onPress={() => {
+                      invalidatePendingSkillPreviews()
+                      set(selectedProjectionBotHandle, target.botHandle)
+                      set(selectedProjectionProfile, 'group-common')
+                      set(activeTab, 'skills')
+                    }}>{`前往 L1 投影 · ${id}`}</Button>
+                  ) : null}
+                </Row>
+              </Stack>
+            )
+          })}
+        </Stack>
+      </Card>
+      <Card title={`增量接入命令 (${commands.length})`} description="仅含已选且确认缺 MCP 的活跃 Bot，跨筛选保留。请人工复制执行。">
+        <Stack gap="xs">
+          {commands.length ? (
+            <CodeView code={commands.map(bot => bot.registerCommand).join('\\n')} language="sh" label="orca bot tools add 命令" wrap />
+          ) : <Text size="xs">尚未选择接入目标</Text>}
+          {commands.length ? <Button size="xs" variant="ghost" onPress={() => set(selectedMountIds, [])}>清空接入选择</Button> : null}
+        </Stack>
+      </Card>
     </Stack>
   )
 }
@@ -2096,7 +1996,7 @@ export default function Panel() {
     <Stack gap="md">
       <Row justify="between" align="center">
         <Heading level={2}>Bots Context Hub</Heading>
-        <Button size="xs" variant="outline" icon="refresh" disabled={anyLoading} onPress={refreshAll}>
+        <Button size="xs" variant="outline" icon="refresh" disabled={anyLoading} onPress={() => refreshAll()}>
           刷新
         </Button>
       </Row>

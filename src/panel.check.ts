@@ -159,6 +159,7 @@ const sampleCompliance: ComplianceAudit = {
       hasSoulDiscipline: true,
       hasSkillFile: true,
       compliant: true,
+      mcpStatus: 'missing', serviceName: null, transport: null, matchesCurrent: null, issue: null, l1Status: 'missing',
       registerCommand:
         "orca bot tools add '''C:\\Program Files\\nodejs\\node.exe'' ''C:\\repo\\mcp\\server.mjs''' --name bots-context-hub --bot 'bot-codex-1' --environment local"
     },
@@ -171,6 +172,7 @@ const sampleCompliance: ComplianceAudit = {
       hasSoulDiscipline: false,
       hasSkillFile: false,
       compliant: false,
+      mcpStatus: 'unknown', serviceName: null, transport: null, matchesCurrent: null, issue: 'unavailable', l1Status: 'unknown',
       registerCommand: null
     }
   ],
@@ -179,6 +181,7 @@ const sampleCompliance: ComplianceAudit = {
   nodeVersion: '24.21.0',
   nodeMeetsRequirement: true,
   commandShellKind: 'powershell',
+  workerCliExample: "'/bin/node' '/mcp/cli.mjs' get 'ctx://scope/key' --section 1",
   registerCommandExample:
     "orca bot tools add '''C:\\Program Files\\nodejs\\node.exe'' ''C:\\repo\\mcp\\server.mjs''' --name bots-context-hub --bot 'bot-codex-1' --environment local",
   refreshedAt: 1796890000000
@@ -269,6 +272,7 @@ const emptyCompliance: ComplianceAudit = {
   nodeMeetsRequirement: false,
   nodeIssueReason: null,
   commandShellKind: 'posix',
+  workerCliExample: "'/bin/node' '/mcp/cli.mjs' get 'ctx://scope/key' --section 1",
   registerCommandExample:
     'orca bot tools add "\'<node24-absolute-path>\' \'/repo/bots-context-hub/mcp/server.mjs\'" --name bots-context-hub --bot \'<bot-name>\' --environment local',
   refreshedAt: 1796890000000

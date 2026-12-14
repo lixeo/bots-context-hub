@@ -238,6 +238,7 @@ test('P1-10: byte-trimmed 9-entry scope shows next page, irregular offset stack 
               hasSoulDiscipline: true,
               hasSkillFile: true,
               compliant: true,
+              mcpStatus: 'unknown', serviceName: null, transport: null, matchesCurrent: null, issue: 'unavailable', l1Status: 'unknown',
               registerCommand: null
             }
           ],
@@ -246,6 +247,7 @@ test('P1-10: byte-trimmed 9-entry scope shows next page, irregular offset stack 
           nodeVersion: '24.21.0',
           nodeMeetsRequirement: true,
           commandShellKind: 'posix' as const,
+          workerCliExample: "'/bin/node' '/mcp/cli.mjs' get 'ctx://scope/key' --section 1",
           registerCommandExample: "orca bot tools add 'node' --name bots-context-hub --bot '<bot>' --environment local",
           refreshedAt: 1
         }) satisfies ComplianceAudit,
@@ -346,6 +348,7 @@ test('Round-4: persisted selectedScope v2 migration (all / scope:long9 / __all__
             nodeVersion: '24.21.0',
             nodeMeetsRequirement: true,
             commandShellKind: 'posix' as const,
+            workerCliExample: "'/bin/node' '/mcp/cli.mjs' get 'ctx://scope/key' --section 1",
             registerCommandExample: "orca bot tools add 'node' --name bots-context-hub --bot '<bot>' --environment local",
             refreshedAt: 1
           }) satisfies ComplianceAudit,
@@ -519,6 +522,7 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
           nodeVersion: '24.21.0',
           nodeMeetsRequirement: true,
           commandShellKind: 'posix' as const,
+          workerCliExample: "'/bin/node' '/mcp/cli.mjs' get 'ctx://scope/key' --section 1",
           registerCommandExample: "orca bot tools add 'node' --name bots-context-hub --bot 'bot-builder-1' --environment local",
           refreshedAt: 1
         }) satisfies ComplianceAudit,
@@ -741,6 +745,7 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
           nodeVersion: '24.21.0',
           nodeMeetsRequirement: true,
           commandShellKind: 'posix' as const,
+          workerCliExample: "'/bin/node' '/mcp/cli.mjs' get 'ctx://scope/key' --section 1",
           registerCommandExample: "orca bot tools add 'node' --name bots-context-hub --bot '<bot>' --environment local",
           refreshedAt: 1
         }) satisfies ComplianceAudit,
@@ -790,14 +795,20 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
           }
           return worker.readHubEntryDetail(input)
         },
-        'metrics.usage': () => usageFixture,
+        'metrics.usage': () => ({
+          ...usageFixture,
+          claude: { ...usageFixture.claude, freshnessStatus: 'stale_48h' as const },
+          codex: { ...usageFixture.codex, freshnessStatus: 'no_recent_activity' as const },
+          l3: { ...usageFixture.l3, status: 'ok' as const, totalChars: 888,
+            days: [{ day: '2026-03-01', created: 1, updated: 1 }] }
+        }),
         'compliance.audit': () =>
           ({
             botsDir: '/tmp/bots',
             botsDirExists: true,
             activeBotCheckAvailable: true,
-            totalBots: 2,
-            activeBots: 2,
+            totalBots: 3,
+            activeBots: 3,
             compliantBots: 1,
             bots: [
               {
@@ -809,7 +820,14 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
                 hasSoulDiscipline: true,
                 hasSkillFile: true,
                 compliant: true,
+                mcpStatus: 'missing', serviceName: null, transport: null, matchesCurrent: null, issue: null, l1Status: 'missing',
                 registerCommand: 'orca bot tools add "\'/bin/node\' \'/mcp/server.mjs\'" --name bots-context-hub --bot \'bot-id-a\' --environment local'
+              },
+              {
+                dirName: 'wrong-package', botId: 'other', botName: 'Other', activeInOrca: true,
+                hasSoulFile: false, hasSoulDiscipline: false, hasSkillFile: true, compliant: false,
+                mcpStatus: 'attached_other_source', serviceName: 'bots-context-hub', transport: 'stdio',
+                matchesCurrent: false, issue: 'other_source', l1Status: 'matched', registerCommand: null
               },
               {
                 dirName: 'codex-b',
@@ -820,6 +838,7 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
                 hasSoulDiscipline: false,
                 hasSkillFile: false,
                 compliant: false,
+                mcpStatus: 'missing', serviceName: null, transport: null, matchesCurrent: null, issue: null, l1Status: 'missing',
                 registerCommand: 'orca bot tools add "\'/bin/node\' \'/mcp/server.mjs\'" --name bots-context-hub --bot \'bot-id-b\' --environment local'
               }
             ],
@@ -829,6 +848,7 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
             nodeMeetsRequirement: true,
             nodeIssueReason: null,
             commandShellKind: 'posix',
+            workerCliExample: "'/bin/node' '/mcp/cli.mjs' get 'ctx://scope/key' --section 1",
             registerCommandExample: 'orca bot tools add "\'/bin/node\' \'/mcp/server.mjs\'" --name bots-context-hub --bot \'bot-id-a\' --environment local',
             refreshedAt: 1
           }) satisfies ComplianceAudit,
@@ -917,14 +937,32 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
     await view.press({ text: '回退查看全文' })
     assert.ok(view.find({ text: /All sections restored/ }))
 
-    // 2. Tab 3: duplicate bot names use botId ?? dirName as Select value and switch commands accurately
+    await view.select({ label: 'Context Hub 视图' }, 'metrics')
+    assert.ok(view.find({ text: /扫描新鲜，未见近期活动/ }))
+    assert.ok(view.find({ text: /快照已超过 48 小时/ }))
+    assert.ok(view.find({ text: /正文 888/ }))
+
+    // Only explicit missing selections can produce commands, even when names collide.
     await view.select({ label: 'Context Hub 视图' }, 'compliance')
+    assert.equal(view.find({ label: 'orca bot tools add 命令' }), null)
+    assert.ok(view.find({ text: /其他来源，请人工检查/ }))
+    assert.equal(view.find({ text: '选择接入 · other' }), null)
+    await view.select({ label: '接入筛选' }, 'mcp')
+    assert.equal(view.find({ text: /其他来源，请人工检查/ }), null)
+    await view.press({ text: '选择接入 · bot-id-a' })
     const firstCode = view.find({ label: 'orca bot tools add 命令' })
     assert.ok(firstCode && JSON.stringify(firstCode).includes('bot-id-a'))
-    await view.select({ label: '目标 Bot（实时注册表已校验）' }, 'bot-id-b')
+    assert.ok(!JSON.stringify(firstCode).includes('bot-id-b'))
+    await view.press({ text: '选择接入 · bot-id-b' })
+    assert.ok(view.find({ text: /增量接入命令 \(2\)/ }))
+    await view.press({ text: '取消接入 · bot-id-a' })
     const secondCode = view.find({ label: 'orca bot tools add 命令' })
     assert.ok(secondCode && JSON.stringify(secondCode).includes('bot-id-b'))
-    assert.ok(view.find({ text: /全部活跃 Bot 批量接入命令 \(2\)/ }))
+    assert.ok(!JSON.stringify(secondCode).includes('bot-id-a'))
+    await view.select({ label: '接入筛选' }, 'l1')
+    await view.press({ text: '前往 L1 投影 · bot-id-a' })
+    assert.ok(view.find({ label: '目标活跃 Bot（实时注册表已校验）' }))
+    assert.equal(applyProjectionCalls, 0)
 
     // 3. Tab 4: legacy recovery disables "确认应用投影" button
     await view.select({ label: 'Context Hub 视图' }, 'skills')
