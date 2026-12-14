@@ -919,6 +919,18 @@ test('v0.2.0 Tab 4 worker handlers: read-only inventory, dry-run archive/restore
     assert.equal(fs.existsSync(vaultDir), false)
     assert.equal(JSON.stringify(archPreview).includes(root), false)
 
+    const nextPreview = () => worker.request('skills.previewArchive', { skillIds: ['principle-fix-root-causes'] })
+    const confirm = (previewToken: string) => worker.request('skills.archive', { previewToken })
+    const cancelled = await nextPreview()
+    await assert.rejects(() => confirm(archPreview.previewToken), /PREVIEW_STALE/)
+    const revoked = await worker.request('skills.invalidatePreview', { previewToken: cancelled.previewToken })
+    assert.equal(revoked.invalidated, true)
+    await assert.rejects(() => confirm(cancelled.previewToken), /PREVIEW_STALE/)
+    const beforeRefresh = await nextPreview()
+    await worker.request('skills.inventory')
+    await assert.rejects(() => confirm(beforeRefresh.previewToken), /PREVIEW_STALE/)
+    assert.equal(fs.existsSync(vaultDir), false)
+
     // 3. B5: Mutating package on disk between preview and confirm -> PREVIEW_STALE!
     const stalePreview = await worker.request('skills.previewArchive', {
       skillIds: ['principle-fix-root-causes']
@@ -937,6 +949,8 @@ test('v0.2.0 Tab 4 worker handlers: read-only inventory, dry-run archive/restore
     const freshArchPreview = await worker.request('skills.previewArchive', {
       skillIds: ['principle-fix-root-causes']
     })
+    const lateCancel = await worker.request('skills.invalidatePreview', { previewToken: beforeRefresh.previewToken })
+    assert.equal(lateCancel.invalidated, false)
     const archApply = await worker.request('skills.archive', {
       previewToken: freshArchPreview.previewToken
     })

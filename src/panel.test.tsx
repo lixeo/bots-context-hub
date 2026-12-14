@@ -408,6 +408,7 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
   const projectionTokens: string[] = []
   const maintenanceTokens: string[] = []
   const targetHandles: string[] = []
+  const cancellations: string[] = []
   let expiresAt = Date.now() + 300_000
 
   const skillsInv: SkillGovernanceInventory = {
@@ -519,6 +520,10 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
           refreshedAt: 1
         }) satisfies ComplianceAudit,
       'skills.inventory': () => skillsInv,
+      'skills.invalidatePreview': input => {
+        cancellations.push(input.previewToken)
+        return { invalidated: true }
+      },
       'skills.previewMaintenance': () => ({
         skillId: 'fixture-pending',
         displayName: null,
@@ -645,10 +650,12 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
   await view.press({ text: '预览归档 Diff' })
   assert.ok(view.find({ text: /Dry-Run 归档预览/ }))
   await view.press({ text: '取消 pstack-workflow' })
+  assert.deepEqual(cancellations, ['tok-arch-1'])
   assert.ok(!view.find({ text: /Dry-Run 归档预览/ }))
   assert.ok(view.find({ text: /预计剩余 13.*25 tokens/ }))
   await view.press({ text: '预览归档 Diff' })
   await view.press({ text: '刷新' })
+  assert.deepEqual(cancellations, ['tok-arch-1', 'tok-arch-1'])
   assert.ok(!view.find({ text: /Dry-Run 归档预览/ }))
   await view.press({ text: '预览归档 Diff' })
   assert.equal(archiveTokens.length, 0)
@@ -681,6 +688,7 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
   assert.ok(view.find({ text: /维护预览 · fixture-pending/ }))
   await view.press({ text: '确认维护' })
   assert.deepEqual(maintenanceTokens, ['tok-maintenance'])
+  assert.ok(!cancellations.includes('tok-maintenance'))
   assert.equal(view.find({ text: /投影预览已过期/ }), null)
   assert.ok(view.find({ text: /已退出 fixture-pending 的未完成事务/ }))
   await view.unmount()

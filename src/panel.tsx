@@ -385,7 +385,17 @@ async function loadComplianceAudit(refresh = true): Promise<void> {
   }
 }
 
+function revokePreview(previewToken: string | null | undefined): void {
+  if (!previewToken) return
+  void plugin.request('skills.invalidatePreview', { previewToken }).catch(() => {
+    set(skillsActionError, '无法确认预览令牌已作废，请刷新技能盘点。')
+  })
+}
+
 function invalidatePendingSkillPreviews(): void {
+  const pending = read(pendingArchivePreview) ?? read(pendingRestorePreview) ?? read(pendingProjectionPreview)
+    ?? read(pendingClearPreview) ?? read(pendingMaintenance)
+  revokePreview(pending?.previewToken)
   skillsPreviewSeq += 1
   set(skillsPreviewBusy, false)
   set(pendingArchivePreview, null)
@@ -525,7 +535,7 @@ async function requestArchivePreview(ids = read(selectedArchiveIds)): Promise<vo
   set(skillsActionNotice, null)
   try {
     const preview = await plugin.request('skills.previewArchive', { skillIds: ids })
-    if (seq !== skillsPreviewSeq) return
+    if (seq !== skillsPreviewSeq) return revokePreview(preview.previewToken)
     set(pendingArchivePreview, preview)
   } catch (err) {
     if (seq !== skillsPreviewSeq) return
@@ -574,7 +584,7 @@ async function requestRestorePreview(skillIds: string[] | 'all'): Promise<void> 
   set(skillsActionNotice, null)
   try {
     const preview = await plugin.request('skills.previewRestore', { skillIds })
-    if (seq !== skillsPreviewSeq) return
+    if (seq !== skillsPreviewSeq) return revokePreview(preview.previewToken)
     set(pendingRestorePreview, preview)
   } catch (err) {
     if (seq !== skillsPreviewSeq) return
@@ -622,7 +632,7 @@ async function requestProjectionPreview(botHandle: string, profileName: string):
   set(skillsActionNotice, null)
   try {
     const preview = await plugin.request('skills.previewProjection', { botHandle, profileName })
-    if (seq !== skillsPreviewSeq) return
+    if (seq !== skillsPreviewSeq) return revokePreview(preview.previewToken)
     set(pendingProjectionPreview, preview)
   } catch (err) {
     if (seq !== skillsPreviewSeq) return
@@ -671,7 +681,7 @@ async function requestClearProjectionPreview(botHandle: string): Promise<void> {
   set(skillsActionNotice, null)
   try {
     const preview = await plugin.request('skills.previewClearProjection', { botHandle })
-    if (seq !== skillsPreviewSeq) return
+    if (seq !== skillsPreviewSeq) return revokePreview(preview.previewToken)
     set(pendingClearPreview, preview)
   } catch (err) {
     if (seq !== skillsPreviewSeq) return
@@ -720,7 +730,8 @@ async function requestMaintenancePreview(input: SkillMaintenanceInput): Promise<
   set(skillsActionNotice, null)
   try {
     const preview = await plugin.request('skills.previewMaintenance', input)
-    if (seq === skillsPreviewSeq) set(pendingMaintenance, preview)
+    if (seq !== skillsPreviewSeq) return revokePreview(preview.previewToken)
+    set(pendingMaintenance, preview)
   } catch (err) {
     if (seq === skillsPreviewSeq) set(skillsActionError, toErrorMessage(err))
   } finally {
@@ -737,7 +748,7 @@ async function confirmMaintenance(): Promise<void> {
     set(skillsActionError, '维护预览已过期，请重新预览后再确认。')
     return
   }
-  invalidatePendingSkillPreviews()
+  set(pendingMaintenance, null)
   set(skillsWriting, true)
   set(skillsActionError, null)
   set(skillsActionNotice, null)

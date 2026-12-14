@@ -465,6 +465,7 @@ declare module 'orca' {
     'compliance.audit': { input: { refresh?: boolean } | undefined; output: ComplianceAudit }
     'compliance.buildCommands': { input: LocalCommandRequest; output: { command: string } }
     'skills.inventory': { output: SkillGovernanceInventory }
+    'skills.invalidatePreview': { input: { previewToken: string }; output: { invalidated: boolean } }
     'skills.previewArchive': {
       input: { skillIds: string[] }
       output: SkillArchivePreview

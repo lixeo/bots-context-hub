@@ -1796,22 +1796,21 @@ type PreviewIntents = {
 }
 
 type PreviewTokenRecord = { [A in keyof PreviewIntents]: { action: A; expiresAt: number; intent: PreviewIntents[A] } }[keyof PreviewIntents]
-const previewTokenStore = new Map<string, PreviewTokenRecord>()
+let activePreview: { token: string; record: PreviewTokenRecord } | null = null
 
-function pruneExpiredPreviewTokens(now = Date.now()): void {
-  for (const [token, rec] of previewTokenStore.entries()) {
-    if (rec.expiresAt <= now) {
-      previewTokenStore.delete(token)
-    }
-  }
+// Target the exact token so a delayed cancellation cannot invalidate a newer preview.
+function takePreview(token: string): PreviewTokenRecord | null {
+  if (!activePreview || activePreview.token !== token) return null
+  const { record } = activePreview
+  activePreview = null
+  return record
 }
 
 function issuePreviewToken<A extends keyof PreviewIntents>(action: A, intent: PreviewIntents[A]): { token: string; expiresAt: number } {
   const now = Date.now()
-  pruneExpiredPreviewTokens(now)
   const token = crypto.randomBytes(24).toString('base64url')
   const expiresAt = now + PREVIEW_TOKEN_TTL_MS
-  previewTokenStore.set(token, { action, intent, expiresAt } as PreviewTokenRecord)
+  activePreview = { token, record: { action, intent, expiresAt } as PreviewTokenRecord }
   return { token, expiresAt }
 }
 
@@ -1820,15 +1819,12 @@ function consumePreviewToken<A extends keyof PreviewIntents>(
   expectedAction: A
 ): PreviewIntents[A] {
   const now = Date.now()
-  pruneExpiredPreviewTokens(now)
   if (typeof token !== 'string' || token.trim().length === 0) {
     const err = new Error('PREVIEW_STALE: 缺少有效的预览令牌，请先重新预览。') as Error & { code?: string }
     err.code = 'PREVIEW_STALE'
     throw err
   }
-  const rec = previewTokenStore.get(token)
-  // Always delete on lookup so tokens are strictly one-time use.
-  previewTokenStore.delete(token)
+  const rec = takePreview(token)
   if (!rec || rec.action !== expectedAction || rec.expiresAt <= now) {
     const err = new Error('PREVIEW_STALE: 预览令牌已失效或过期，请重新预览。') as Error & { code?: string }
     err.code = 'PREVIEW_STALE'
@@ -1909,6 +1905,7 @@ function assertBotStillActive(target: BotPreviewIntent['target']): void {
 }
 
 export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
+  activePreview = null
   return runSanitizedSkillOp(() => {
     const inv = scanSkillInventory()
     const activeLookup = queryActiveOrcaBots()
@@ -2223,6 +2220,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('metrics.usage', async () => buildUsageMetrics())
   orca.panels.handle('compliance.audit', async input => buildComplianceAudit(input?.refresh === true))
   orca.panels.handle('compliance.buildCommands', async input => buildLocalCommands(input))
+  orca.panels.handle('skills.invalidatePreview', async input => ({ invalidated: !!takePreview(input?.previewToken) }))
   orca.panels.handle('skills.inventory', async () => buildSkillGovernanceInventory())
   orca.panels.handle('skills.previewArchive', async (input) => previewArchiveAction(input))
   orca.panels.handle('skills.archive', async (input) => applyArchiveAction(input))
