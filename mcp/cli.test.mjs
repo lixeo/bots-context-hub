@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { openReadonlyDatabase, openStore } from './store.mjs'
 import { archiveSkills } from './skills-store.mjs'
@@ -125,7 +126,7 @@ test('last writer closes between snapshot open and first query without recreatin
   assert.deepEqual(fs.readdirSync(root), ['hub.sqlite'])
 })
 
-for (const mode of ['DELETE', 'TRUNCATE', 'PERSIST']) {
+for (const mode of ['DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY']) {
   test(mode + ' rollback journal blocks spilled dirty pages until rollback', t => {
     const { dbPath, run } = fixture(t)
     const root = path.dirname(dbPath)
@@ -142,7 +143,7 @@ for (const mode of ['DELETE', 'TRUNCATE', 'PERSIST']) {
         BEGIN IMMEDIATE;
         UPDATE entries SET summary='new-summary';
       `)
-      const active = ['hub.sqlite', 'hub.sqlite-journal']
+      const active = mode === 'MEMORY' ? ['hub.sqlite'] : ['hub.sqlite', 'hub.sqlite-journal']
       assert.deepEqual(fs.readdirSync(root).sort(), active)
       // Inspect the spill in the child so closing a raw file descriptor cannot release the writer's POSIX locks.
       const error = run(['index'], false, `
@@ -150,40 +151,85 @@ for (const mode of ['DELETE', 'TRUNCATE', 'PERSIST']) {
         if (!fs.readFileSync(process.env.BOTS_CONTEXT_HUB_DB).includes('new-summary')) {
           throw Error('dirty pages must have reached the main file')
         }`)
-      assert.equal(error.code, 'ROLLBACK_JOURNAL_ACTIVE')
+      assert.equal(error.code, mode === 'MEMORY' ? 'SNAPSHOT_BUSY' : 'ROLLBACK_JOURNAL_ACTIVE')
       assert.match(error.message, /retry/i)
       assert.throws(() => openReadonlyDatabase(dbPath), { code: error.code })
+      if (mode === 'MEMORY') {
+        // Even after the same-process attempt, the writer's EXCLUSIVE lock must remain intact.
+        assert.equal(run(['index'], false).code, 'SNAPSHOT_BUSY')
+        const direct = spawnSync(process.execPath, ['--input-type=module', '-e', `
+          import { openReadonlyDatabase } from '${new URL('./store.mjs', import.meta.url).href}'
+          try { openReadonlyDatabase(process.argv[1]).close() }
+          catch (error) { console.log(error.code) }
+        `, dbPath], { encoding: 'utf8' })
+        assert.equal(direct.status, 0, direct.stderr)
+        assert.equal(direct.stdout.trim(), 'SNAPSHOT_BUSY')
+      }
       assert.deepEqual(fs.readdirSync(root).sort(), active)
       db.exec('ROLLBACK')
       const idle = mode === 'DELETE' ? ['hub.sqlite'] : active
       assert.deepEqual(fs.readdirSync(root).sort(), idle)
       if (mode === 'TRUNCATE') assert.equal(fs.statSync(dbPath + '-journal').size, 0)
       if (mode === 'PERSIST') assert.deepEqual(fs.readFileSync(dbPath + '-journal').subarray(0, 28), Buffer.alloc(28))
-      const entries = run(['index']).entries
-      assert.ok(entries.length > 0 && entries.every(row => row.summary === 'old-summary'))
+      const entries = run(['index', '--limit', '64']).entries
+      assert.equal(entries.length, 64)
+      assert.ok(entries.every(row => row.summary === 'old-summary'))
       const reader = openReadonlyDatabase(dbPath)
       try {
+        assert.equal(reader.isTransaction, true)
+        assert.equal(reader.prepare('PRAGMA query_only').get().query_only, 1)
         assert.equal(reader.prepare("SELECT count(*) AS n FROM entries WHERE summary='old-summary'").get().n, 64)
+        db.exec('PRAGMA busy_timeout = 10')
+        assert.throws(() => db.exec('BEGIN EXCLUSIVE'), /locked/)
       } finally { reader.close() }
+      reader.close()
+      assert.equal(reader.isOpen, false)
+      db.exec('BEGIN EXCLUSIVE; ROLLBACK')
       assert.deepEqual(fs.readdirSync(root).sort(), idle)
     } finally { writer.close() }
   })
 }
 
-test('snapshot retries journal changes during the copy and refuses partial or active headers', t => {
+test('switch from rollback to WAL during open retries on a private snapshot', t => {
+  const { dbPath } = fixture(t)
+  const writer = openStore({ dbPath })
+  writer.putEntry(doc)
+  writer.db.exec('PRAGMA journal_mode=DELETE')
+  writer.close()
+  const exec = DatabaseSync.prototype.exec
+  let switched = false
+  t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
+    exec.call(this, sql)
+    if (switched || !sql.includes('BEGIN DEFERRED')) return
+    switched = true
+    const other = new DatabaseSync(dbPath)
+    try { other.exec('PRAGMA journal_mode=WAL') } finally { other.close() }
+  })
+  const reader = openReadonlyDatabase(dbPath)
+  try {
+    assert.equal(switched, true)
+    assert.notEqual(reader.prepare('PRAGMA database_list').get().file, dbPath)
+    assert.equal(reader.prepare('SELECT summary FROM entries').get().summary, doc.summary)
+  } finally { reader.close() }
+  assert.deepEqual(fs.readdirSync(path.dirname(dbPath)), ['hub.sqlite'])
+})
+
+test('snapshot retries journal changes while acquiring the lock and refuses partial or active headers', t => {
   const { dbPath } = fixture(t)
   const writer = openStore({ dbPath })
   writer.putEntry(doc)
   writer.db.exec('PRAGMA journal_mode=DELETE')
   writer.close()
   const journal = dbPath + '-journal'
-  const write = fs.writeFileSync
+  const prepare = DatabaseSync.prototype.prepare
   let attempts = 0
-  const hook = t.mock.method(fs, 'writeFileSync', (...args) => {
-    write(...args)
-    if (++attempts === 1) write(journal, '')
-    else if (attempts === 2) write(journal, Buffer.alloc(28))
-    else fs.unlinkSync(journal)
+  const hook = t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+    if (sql.includes('sqlite_schema')) {
+      if (++attempts === 1) fs.writeFileSync(journal, '')
+      else if (attempts === 2) fs.writeFileSync(journal, Buffer.alloc(28))
+      else fs.unlinkSync(journal)
+    }
+    return prepare.call(this, sql)
   })
   assert.throws(() => openReadonlyDatabase(dbPath), { code: 'ROLLBACK_JOURNAL_ACTIVE' })
   assert.equal(attempts, 3)

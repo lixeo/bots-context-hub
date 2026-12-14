@@ -1456,6 +1456,29 @@ test('L3 UTC snapshot uses UTF-16 pointer net savings and separate create/update
   assert.deepEqual(fs.readdirSync(path.dirname(dbPath)).sort(), ['hub.sqlite', 'hub.sqlite-journal'])
 })
 
+test('bot tools gives slow Codex probes 8s each and shares 20s across batches of three', async () => {
+  const root = createTempRoot()
+  const server = path.join(root, 'server.mjs')
+  const ids = Array.from({ length: 18 }, (_, i) => 'codex-' + i)
+  const timeouts: number[] = []
+  const now = Date.now
+  let clock = now()
+  try {
+    Date.now = () => clock
+    const probes = await main.probeBotTools(ids, path.join(root, 'orca-ide'), server, true,
+      async (_cli, _args, timeout) => {
+        timeouts.push(timeout)
+        if (timeouts.length % 3 === 0) clock += 2917
+        if (timeout < 2917) throw new Error('deadline exceeded')
+        return JSON.stringify({ ok: true, result: { inherited: [], own: [
+          { name: 'bots-context-hub', remote: false, detail: 'node ' + server }
+        ] } })
+      })
+    assert.deepEqual(timeouts, [...Array(15).fill(8000), ...Array(3).fill(20000 - 5 * 2917)])
+    assert.ok(ids.every(id => probes.get(id)?.mcpStatus === 'attached_current'))
+  } finally { Date.now = now }
+})
+
 test('bot tools uses three concurrent reads, sanitized DTOs, isolated cache, forced refresh and total timeout', async () => {
   const root = createTempRoot()
   const cli = path.join(root, 'orca-ide')

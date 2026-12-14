@@ -59,6 +59,8 @@ const NODE24_PLACEHOLDER = '<node24-absolute-path>'
 const SINGLE_PROBE_TIMEOUT_MS = 1500
 const DEFAULT_TOTAL_PROBE_BUDGET_MS = 3500
 const ORCA_CLI_SINGLE_TIMEOUT_MS = 2500
+const BOT_TOOLS_SINGLE_TIMEOUT_MS = 8000
+const BOT_TOOLS_BUDGET_MS = 20000
 const ORCA_CLI_TOTAL_BUDGET_MS = 4000
 
 export interface ResolvedNodeRuntime {
@@ -858,7 +860,6 @@ export function readL3Metrics(now: Date): L3Metrics {
   try {
     db = openReadonlyDatabase(dbPath)
     if (!db) return empty
-    db.exec('PRAGMA busy_timeout = 250; BEGIN')
     // Stream metadata only. Never show partial totals as complete when a budget is reached.
     let rows = 0
     for (const row of db.prepare(
@@ -884,12 +885,11 @@ export function readL3Metrics(now: Date): L3Metrics {
         updated_at: Number(row.updated_at), goalMissing: !String(row.goal ?? '').trim() })
     }
     result.ssots.sort((a, b) => b.updated_at - a.updated_at)
-    db.exec('COMMIT')
     return result
   } catch (error) {
     if (isRecord(error)) {
       if (error.code === 'DB_SIDECAR') return { ...empty, status: 'wal_unavailable' }
-      if (error.code === 'DB_UNSTABLE' || error.code === 'ROLLBACK_JOURNAL_ACTIVE') {
+      if (error.code === 'DB_UNSTABLE' || error.code === 'ROLLBACK_JOURNAL_ACTIVE' || error.code === 'SNAPSHOT_BUSY') {
         return { ...empty, status: 'snapshot_unstable' }
       }
       if (error.code === 'DB_TOO_LARGE') return { ...empty, status: 'budget_exceeded' }
@@ -1467,7 +1467,7 @@ const runBotTools: ToolsRunner = (cli, args, timeout, env) => new Promise((resol
 })
 
 export async function probeBotTools(ids: string[], cli: string, server: string, refresh: boolean,
-  run = runBotTools, budgetMs = 8000, verifiedNodes = verifiedNodePaths()): Promise<Map<string, McpAudit>> {
+  run = runBotTools, budgetMs = BOT_TOOLS_BUDGET_MS, verifiedNodes = verifiedNodePaths()): Promise<Map<string, McpAudit>> {
   const env = buildOrcaCliSubprocessEnv()
   const namespace = [os.hostname(), cli, server, verifiedNodes, resolveOrcaAppDataDir(), resolveBotsDir(),
     env.ORCA_PROFILE, env.ORCA_USER_DATA_DIR, env.ORCA_HOME, env.HOME, env.USERPROFILE]
@@ -1494,7 +1494,7 @@ export async function probeBotTools(ids: string[], cli: string, server: string, 
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       if (!await acquireToolSlot(deadline)) return
-      const timeout = Math.min(ORCA_CLI_SINGLE_TIMEOUT_MS, deadline - Date.now())
+      const timeout = Math.min(BOT_TOOLS_SINGLE_TIMEOUT_MS, deadline - Date.now())
       if (timeout <= 0) {
         releaseToolSlot()
         return

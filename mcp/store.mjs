@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -803,37 +804,24 @@ function copySnapshotFile(source, dest, stat, buffer) {
   return true
 }
 
-function copyStableSnapshot(source, dest) {
-  const wal = source + '-wal'
-  const journal = source + '-journal'
-  const mainBefore = sourceStat(source)
-  const walBefore = sourceStat(wal, true)
-  const journalBefore = idleJournalStat(journal)
-  if (!mainBefore) return false
-  if (mainBefore.size + (walBefore?.size ?? 0n) > SNAPSHOT_MAX_BYTES) {
-    throw createStoreError('DB_TOO_LARGE', 'Hub database and WAL exceed the 256 MiB snapshot budget.')
+function journalMode(file, source = false) {
+  // Closing any descriptor for the same inode drops this process's POSIX
+  // record locks, including those held by another SQLite connection.
+  if (source && process.platform !== 'win32') {
+    const probe = spawnSync('/usr/bin/head', ['-c', '20', file], {
+      env: {}, timeout: 500, maxBuffer: 1024, stdio: ['ignore', 'pipe', 'ignore']
+    })
+    if (probe.status !== 0) throw createStoreError('DB_HEADER', 'Unable to inspect SQLite header safely.')
+    return probe.stdout.length === 20 ? probe.stdout.readUInt16BE(18) : null
   }
-  const buffer = Buffer.allocUnsafe(256 * 1024)
-  if (!copySnapshotFile(source, dest, mainBefore, buffer)) return false
-  if (walBefore && !copySnapshotFile(wal, dest + '-wal', walBefore, buffer)) return false
-  if (!sameFile(journalBefore, idleJournalStat(journal))) throw journalBusy()
-  if (!sameFile(mainBefore, sourceStat(source)) || !sameFile(walBefore, sourceStat(wal, true))) return false
-  if (mainBefore.size < 100n) throw createStoreError('DB_INVALID', 'Incomplete SQLite database.')
-  // Bytes 18–19 distinguish WAL from rollback, but DELETE, TRUNCATE and
-  // PERSIST share 01 01. Only allow stable idle journals in rollback mode.
-  const fd = fs.openSync(dest, 'r')
+  const fd = fs.openSync(file, SOURCE_READ_FLAGS)
   try {
-    if (fs.readSync(fd, buffer, 0, 2, 18) !== 2) return false
-    const mode = buffer.readUInt16BE(0)
-    if (journalBefore && mode !== 0x0101) throw journalBusy()
-    if (mode !== 0x0101 && mode !== 0x0202) throw createStoreError('DB_INVALID', 'Invalid SQLite journal mode.')
+    const header = Buffer.alloc(2)
+    if (fs.readSync(fd, header, 0, 2, 18) !== 2) return null
+    return header.readUInt16BE(0)
   } finally {
     fs.closeSync(fd)
   }
-  if (walBefore && walBefore.size > 0n && walBefore.size < 32n) {
-    throw createStoreError('DB_SIDECAR', 'Incomplete WAL header.')
-  }
-  return true
 }
 
 function removeSnapshot(dir) {
@@ -843,18 +831,19 @@ function removeSnapshot(dir) {
 class ReadonlySnapshot extends DatabaseSync {
   #dir
 
-  constructor(file) {
-    super(file, { readOnly: true })
-    this.#dir = path.dirname(file)
+  constructor(file, tempDir) {
+    super(file, { readOnly: true, timeout: tempDir ? 250 : 100 })
+    this.#dir = tempDir
   }
 
   close() {
-    if (!this.#dir) return
+    if (!this.isOpen) return
     try {
-      super.close()
+      if (this.isTransaction) this.exec('ROLLBACK')
     } finally {
-      removeSnapshot(this.#dir)
-      this.#dir = null
+      try { super.close() } finally {
+        if (this.#dir) removeSnapshot(this.#dir)
+      }
     }
   }
 
@@ -863,36 +852,72 @@ class ReadonlySnapshot extends DatabaseSync {
   }
 }
 
-// SQLite opens only the private copy. Its lazy WAL index creation is then
-// independent of the lifetime of the last writer on the source database.
+function openSnapshotAttempt(source) {
+  const wal = source + '-wal'
+  const journal = source + '-journal'
+  const mainBefore = sourceStat(source)
+  const walBefore = sourceStat(wal, true)
+  const journalBefore = idleJournalStat(journal)
+  if (!mainBefore) return null
+  if (mainBefore.size + (walBefore?.size ?? 0n) > SNAPSHOT_MAX_BYTES) {
+    throw createStoreError('DB_TOO_LARGE', 'Hub database and WAL exceed the 256 MiB snapshot budget.')
+  }
+  if (mainBefore.size < 100n) throw createStoreError('DB_INVALID', 'Incomplete SQLite database.')
+  const mode = journalMode(source, true)
+  if (!sameFile(mainBefore, sourceStat(source)) || !sameFile(walBefore, sourceStat(wal, true))) return null
+  if (mode !== 0x0101 && mode !== 0x0202) throw createStoreError('DB_INVALID', 'Invalid SQLite journal mode.')
+  if (walBefore && walBefore.size > 0n && walBefore.size < 32n) {
+    throw createStoreError('DB_SIDECAR', 'Incomplete WAL header.')
+  }
+
+  let dir
+  let db
+  let ready = false
+  try {
+    let file = source
+    if (mode === 0x0202) {
+      // SQLite may lazily create WAL sidecars, so only open a private copy.
+      if (journalBefore) throw journalBusy()
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'context-hub-read-'))
+      fs.chmodSync(dir, 0o700)
+      file = path.join(dir, 'hub.sqlite')
+      const buffer = Buffer.allocUnsafe(256 * 1024)
+      if (!copySnapshotFile(source, file, mainBefore, buffer)) return null
+      if (walBefore && !copySnapshotFile(wal, file + '-wal', walBefore, buffer)) return null
+      if (journalMode(file) !== mode) return null
+    }
+    db = new ReadonlySnapshot(file, dir)
+    db.exec('PRAGMA query_only = ON; BEGIN DEFERRED')
+    if (!sameFile(mainBefore, sourceStat(source))) return null
+    // MEMORY and OFF can spill uncommitted pages without a disk journal.
+    // Pin a SQLite SHARED lock before exposing any rollback-mode data.
+    db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()
+    if (!dir && db.prepare('PRAGMA journal_mode').get().journal_mode === 'wal') return null
+    if (!sameFile(journalBefore, idleJournalStat(journal))) throw journalBusy()
+    if (!sameFile(mainBefore, sourceStat(source)) || !sameFile(walBefore, sourceStat(wal, true))) return null
+    ready = true
+    return db
+  } finally {
+    if (!ready) {
+      if (db) db.close()
+      else if (dir) removeSnapshot(dir)
+    }
+  }
+}
+
 export function openReadonlyDatabase(dbPath) {
   if (!fs.statSync(dbPath, { throwIfNoEntry: false })) return null
   const source = fs.realpathSync(dbPath)
   for (let attempt = 0; attempt < SNAPSHOT_ATTEMPTS; attempt++) {
     if (attempt) sleepSync(attempt * 10)
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'context-hub-read-'))
-    const file = path.join(dir, 'hub.sqlite')
-    let db
-    let ready = false
     try {
-      fs.chmodSync(dir, 0o700)
-      try {
-        if (!copyStableSnapshot(source, file)) continue
-      } catch (err) {
-        if (err?.code === 'ENOENT') continue
-        if (err?.code === 'ROLLBACK_JOURNAL_ACTIVE' && attempt + 1 < SNAPSHOT_ATTEMPTS) continue
-        throw err
-      }
-      db = new ReadonlySnapshot(file)
-      db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 250;')
-      db.prepare('SELECT name FROM sqlite_schema LIMIT 1').get()
-      ready = true
-      return db
-    } finally {
-      if (!ready) {
-        if (db) db.close()
-        else removeSnapshot(dir)
-      }
+      const db = openSnapshotAttempt(source)
+      if (db) return db
+    } catch (err) {
+      if (err?.code === 'ENOENT') continue
+      if (err?.code === 'ROLLBACK_JOURNAL_ACTIVE' && attempt + 1 < SNAPSHOT_ATTEMPTS) continue
+      if (isRetryableBusyError(err)) throw createStoreError('SNAPSHOT_BUSY', 'SQLite database is busy. Retry later.')
+      throw err
     }
   }
   throw createStoreError('DB_UNSTABLE', 'Hub database or WAL changed during all snapshot attempts. Retry later.')

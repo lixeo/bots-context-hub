@@ -64,14 +64,11 @@ async function run(argv) {
   const store = openStore({ readonly: true })
   try {
     if (store.missingReadonlyDb) fail('DB_MISSING', 'Hub database unavailable.')
-    store.db.exec('PRAGMA busy_timeout = 1200; BEGIN')
     const table = tool === 'ctx_ssot_get' ? 'ssot' : 'entries'
     if (!store.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)) {
       fail('DB_INVALID', 'Expected an initialized Hub database.')
     }
-    const result = callReadTool(store, tool, args)
-    store.db.exec('COMMIT')
-    return result
+    return callReadTool(store, tool, args)
   } finally {
     store.close()
   }
