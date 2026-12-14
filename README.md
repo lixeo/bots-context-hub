@@ -70,7 +70,9 @@ bots-context-hub/
 '/abs/node' '/plugin/mcp/cli.mjs' skill-get review --ref references/guide.md
 ```
 
-用 `-h` 或 `--help` 查看参数。成功时查询结果为 JSON，失败时退出码非零并在 stderr 返回结构化错误。CLI、Tab 1 和 L3 读取 WAL 库时使用私有只读快照，主库与 WAL 文件合计上限为 256 MiB，关闭时删除快照。非 WAL 库使用只读事务持有 SQLite 共享锁，最多等待 100 毫秒。Linux 和 macOS 使用系统 /usr/bin/head 独立读取文件头，避免释放同进程其他连接的锁。文件发生变化或回滚日志活跃时最多尝试三次。遇到 `ROLLBACK_JOURNAL_ACTIVE` 或 `SNAPSHOT_BUSY` 时，请等待写事务结束后重试。两个技能命令不打开 SQLite。父子进程如使用自定义库或 Vault，应使用相同的路径配置。
+用 `-h` 或 `--help` 查看参数。成功时查询结果为 JSON，失败时退出码非零并在 stderr 返回结构化错误。两个技能命令不打开 SQLite。父子进程如使用自定义库或 Vault，应使用相同的路径配置。
+
+CLI、Tab 1 和 L3 的 SQLite 只读连接只打开私有临时快照，关闭连接时删除快照。主库与 WAL 文件合计上限为 256 MiB。默认 WAL 库无需 Python。Linux 和 macOS 读取非 WAL 库时，由系统 `/usr/bin/python3` 在 SQLite 共享锁内复核日志模式、检查回滚日志并复制主库，复制完成即释放锁。缺少锁支持或在其他平台读取非 WAL 库时返回 `SNAPSHOT_UNSUPPORTED`。文件变化或锁冲突时最多尝试三次。遇到 `ROLLBACK_JOURNAL_ACTIVE` 或 `SNAPSHOT_BUSY` 时，请等待写事务结束后重试。
 
 ### 1. MCP 工具（`mcp/server.mjs`）
 

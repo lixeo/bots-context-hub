@@ -781,8 +781,92 @@ function idleJournalStat(file) {
   return stat
 }
 
+// lockf uses the platform's native struct flock for F_SETLK. A separate
+// process both observes this process's SQLite locks and leaves them intact.
+const lockedCopy = String.raw`
+import errno, fcntl, os, stat, sys
+source, dest, limit = sys.argv[1:]
+flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+with os.fdopen(os.open(source, flags), 'rb') as db:
+    fd = db.fileno()
+    pending = 0x40000000
+    shared = fcntl.LOCK_SH | fcntl.LOCK_NB
+    try:
+        fcntl.lockf(fd, shared, 1, pending)
+        fcntl.lockf(fd, shared, 510, pending + 2)
+        fcntl.lockf(fd, fcntl.LOCK_UN, 1, pending)
+    except OSError as err:
+        sys.exit('BUSY' if err.errno in (errno.EAGAIN, errno.EACCES) else 'UNSUPPORTED')
+
+    mode = os.pread(fd, 2, 18)
+    if mode == b'\x02\x02':
+        sys.exit('IS_WAL')
+    if mode != b'\x01\x01':
+        sys.exit('CHANGED')
+    try:
+        journal = os.open(source + '-journal', flags)
+    except FileNotFoundError:
+        pass
+    else:
+        with os.fdopen(journal, 'rb') as log:
+            info = os.fstat(journal)
+            if not stat.S_ISREG(info.st_mode) or (info.st_size and log.read(28) != bytes(28)):
+                sys.exit('ACTIVE')
+
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > int(limit):
+        sys.exit('CHANGED')
+    with os.fdopen(os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as out:
+        remaining = info.st_size
+        while remaining:
+            chunk = db.read(min(remaining, 256 * 1024))
+            if not chunk:
+                sys.exit('CHANGED')
+            out.write(chunk)
+            remaining -= len(chunk)
+`
+
+function copyRollbackSnapshot(source, dest) {
+  const unsupported = () => createStoreError('SNAPSHOT_UNSUPPORTED',
+    'Non-WAL reads require a working system Python 3 with POSIX byte-range locks on Linux or macOS.')
+  if (process.platform !== 'linux' && process.platform !== 'darwin') throw unsupported()
+  const result = spawnSync('/usr/bin/python3', ['-I', '-S', '-B', '-c', lockedCopy,
+    source, dest, String(SNAPSHOT_MAX_BYTES)], { env: {}, encoding: 'utf8', timeout: 5000, maxBuffer: 4096 })
+  if (result.status === 0) return true
+  if (result.error?.code === 'ETIMEDOUT') throw createStoreError('SNAPSHOT_BUSY', 'Snapshot timed out. Retry later.')
+  switch (result.stderr?.trim()) {
+    case 'BUSY': throw createStoreError('SNAPSHOT_BUSY', 'SQLite database is busy. Retry later.')
+    case 'IS_WAL':
+    case 'CHANGED': return false
+    case 'ACTIVE': throw journalBusy()
+    default: throw unsupported()
+  }
+}
+
+// Closing any descriptor for the same inode drops this process's POSIX
+// record locks. Keep both header and main-file reads in a separate process.
+function readSourcePrefix(file, bytes, output = 'pipe') {
+  const options = { env: {}, timeout: output === 'pipe' ? 500 : 5000, maxBuffer: 1024,
+    stdio: ['ignore', output, 'ignore'] }
+  let result = spawnSync('/usr/bin/head', ['-c', String(bytes), file], options)
+  if (result.error?.code === 'ENOENT') {
+    result = spawnSync(process.execPath, ['-e',
+      'require("node:fs").createReadStream(process.argv[1], {end: Number(process.argv[2])-1}).pipe(process.stdout)',
+      file, String(bytes)], { ...options, env: { ELECTRON_RUN_AS_NODE: '1' } })
+  }
+  if (result.status !== 0) throw createStoreError('DB_HEADER', 'Unable to read SQLite source safely.')
+  return result.stdout
+}
+
 // Copy exactly the sampled length. A growing WAL must never extend the byte budget.
-function copySnapshotFile(source, dest, stat, buffer) {
+function copySnapshotFile(source, dest, stat, buffer, main = false) {
+  if (main && process.platform !== 'win32') {
+    const output = fs.openSync(dest, 'wx', 0o600)
+    try {
+      readSourcePrefix(source, stat.size, output)
+      return fs.fstatSync(output, { bigint: true }).size === stat.size
+    } finally { fs.closeSync(output) }
+  }
   const input = fs.openSync(source, SOURCE_READ_FLAGS)
   try {
     if (!sameFile(stat, fs.fstatSync(input, { bigint: true }))) return false
@@ -805,14 +889,9 @@ function copySnapshotFile(source, dest, stat, buffer) {
 }
 
 function journalMode(file, source = false) {
-  // Closing any descriptor for the same inode drops this process's POSIX
-  // record locks, including those held by another SQLite connection.
   if (source && process.platform !== 'win32') {
-    const probe = spawnSync('/usr/bin/head', ['-c', '20', file], {
-      env: {}, timeout: 500, maxBuffer: 1024, stdio: ['ignore', 'pipe', 'ignore']
-    })
-    if (probe.status !== 0) throw createStoreError('DB_HEADER', 'Unable to inspect SQLite header safely.')
-    return probe.stdout.length === 20 ? probe.stdout.readUInt16BE(18) : null
+    const header = readSourcePrefix(file, 20)
+    return header.length === 20 ? header.readUInt16BE(18) : null
   }
   const fd = fs.openSync(file, SOURCE_READ_FLAGS)
   try {
@@ -831,8 +910,8 @@ function removeSnapshot(dir) {
 class ReadonlySnapshot extends DatabaseSync {
   #dir
 
-  constructor(file, tempDir) {
-    super(file, { readOnly: true, timeout: tempDir ? 250 : 100 })
+  constructor(tempDir) {
+    super(path.join(tempDir, 'hub.sqlite'), { readOnly: true, timeout: 250 })
     this.#dir = tempDir
   }
 
@@ -842,7 +921,7 @@ class ReadonlySnapshot extends DatabaseSync {
       if (this.isTransaction) this.exec('ROLLBACK')
     } finally {
       try { super.close() } finally {
-        if (this.#dir) removeSnapshot(this.#dir)
+        removeSnapshot(this.#dir)
       }
     }
   }
@@ -870,29 +949,25 @@ function openSnapshotAttempt(source) {
     throw createStoreError('DB_SIDECAR', 'Incomplete WAL header.')
   }
 
-  let dir
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'context-hub-read-'))
+  const file = path.join(dir, 'hub.sqlite')
   let db
   let ready = false
   try {
-    let file = source
+    fs.chmodSync(dir, 0o700)
     if (mode === 0x0202) {
-      // SQLite may lazily create WAL sidecars, so only open a private copy.
       if (journalBefore) throw journalBusy()
-      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'context-hub-read-'))
-      fs.chmodSync(dir, 0o700)
-      file = path.join(dir, 'hub.sqlite')
       const buffer = Buffer.allocUnsafe(256 * 1024)
-      if (!copySnapshotFile(source, file, mainBefore, buffer)) return null
+      if (!copySnapshotFile(source, file, mainBefore, buffer, true)) return null
       if (walBefore && !copySnapshotFile(wal, file + '-wal', walBefore, buffer)) return null
-      if (journalMode(file) !== mode) return null
+      if (!sameFile(walBefore, sourceStat(wal, true))) return null
+    } else if (!copyRollbackSnapshot(source, file)) {
+      return null
     }
-    db = new ReadonlySnapshot(file, dir)
+    if (journalMode(file) !== mode || !sameFile(mainBefore, sourceStat(source))) return null
+    db = new ReadonlySnapshot(dir)
     db.exec('PRAGMA query_only = ON; BEGIN DEFERRED')
-    if (!sameFile(mainBefore, sourceStat(source))) return null
-    // MEMORY and OFF can spill uncommitted pages without a disk journal.
-    // Pin a SQLite SHARED lock before exposing any rollback-mode data.
     db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()
-    if (!dir && db.prepare('PRAGMA journal_mode').get().journal_mode === 'wal') return null
     if (!sameFile(journalBefore, idleJournalStat(journal))) throw journalBusy()
     if (!sameFile(mainBefore, sourceStat(source)) || !sameFile(walBefore, sourceStat(wal, true))) return null
     ready = true
@@ -900,7 +975,7 @@ function openSnapshotAttempt(source) {
   } finally {
     if (!ready) {
       if (db) db.close()
-      else if (dir) removeSnapshot(dir)
+      else removeSnapshot(dir)
     }
   }
 }
@@ -915,7 +990,8 @@ export function openReadonlyDatabase(dbPath) {
       if (db) return db
     } catch (err) {
       if (err?.code === 'ENOENT') continue
-      if (err?.code === 'ROLLBACK_JOURNAL_ACTIVE' && attempt + 1 < SNAPSHOT_ATTEMPTS) continue
+      if ((err?.code === 'ROLLBACK_JOURNAL_ACTIVE' || err?.code === 'SNAPSHOT_BUSY') &&
+          attempt + 1 < SNAPSHOT_ATTEMPTS) continue
       if (isRetryableBusyError(err)) throw createStoreError('SNAPSHOT_BUSY', 'SQLite database is busy. Retry later.')
       throw err
     }

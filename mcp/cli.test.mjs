@@ -10,6 +10,8 @@ import { archiveSkills } from './skills-store.mjs'
 
 const cli = path.join(import.meta.dirname, 'cli.mjs')
 const doc = { scope: 'test', key: 'one', title: 'title', summary: 'summary', content: '# 章节\n中文正文' }
+const rollbackTest = ['linux', 'darwin'].includes(process.platform) && fs.existsSync('/usr/bin/python3')
+  ? test : test.skip
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-cli-'))
@@ -127,7 +129,7 @@ test('last writer closes between snapshot open and first query without recreatin
 })
 
 for (const mode of ['DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY']) {
-  test(mode + ' rollback journal blocks spilled dirty pages until rollback', t => {
+  rollbackTest(mode + ' rollback journal blocks spilled dirty pages until rollback', t => {
     const { dbPath, run } = fixture(t)
     const root = path.dirname(dbPath)
     const writer = openStore({ dbPath })
@@ -179,8 +181,11 @@ for (const mode of ['DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY']) {
         assert.equal(reader.isTransaction, true)
         assert.equal(reader.prepare('PRAGMA query_only').get().query_only, 1)
         assert.equal(reader.prepare("SELECT count(*) AS n FROM entries WHERE summary='old-summary'").get().n, 64)
-        db.exec('PRAGMA busy_timeout = 10')
-        assert.throws(() => db.exec('BEGIN EXCLUSIVE'), /locked/)
+        assert.notEqual(reader.prepare('PRAGMA database_list').get().file, dbPath)
+        // The copy releases its source lock before returning the isolated reader.
+        db.exec("PRAGMA busy_timeout = 10; BEGIN EXCLUSIVE; UPDATE entries SET summary='later'")
+        assert.equal(reader.prepare("SELECT count(*) AS n FROM entries WHERE summary='old-summary'").get().n, 64)
+        db.exec('ROLLBACK')
       } finally { reader.close() }
       reader.close()
       assert.equal(reader.isOpen, false)
@@ -190,31 +195,113 @@ for (const mode of ['DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY']) {
   })
 }
 
-test('switch from rollback to WAL during open retries on a private snapshot', t => {
+rollbackTest('OFF mode respects exclusive locks without a disk journal and cleans all attempts', t => {
+  const { dbPath } = fixture(t)
+  const scratch = path.join(path.dirname(dbPath), 'snapshots')
+  fs.mkdirSync(scratch)
+  t.mock.method(os, 'tmpdir', () => scratch)
+  const attempts = t.mock.method(fs, 'mkdtempSync')
+  const writer = openStore({ dbPath })
+  try {
+    writer.putEntry(doc)
+    writer.db.enableDefensive?.(false)
+    assert.equal(writer.db.prepare('PRAGMA journal_mode=OFF').get().journal_mode, 'off')
+    writer.db.exec('BEGIN EXCLUSIVE')
+    assert.throws(() => openReadonlyDatabase(dbPath), { code: 'SNAPSHOT_BUSY' })
+    assert.equal(attempts.mock.callCount(), 3)
+    assert.deepEqual(fs.readdirSync(scratch), [])
+    writer.db.exec('ROLLBACK')
+    const reader = openReadonlyDatabase(dbPath)
+    try { assert.equal(reader.prepare('SELECT summary FROM entries').get().summary, doc.summary) }
+    finally { reader.close() }
+    assert.deepEqual(fs.readdirSync(scratch), [])
+  } finally { writer.close() }
+})
+
+test('non-WAL reads require a lock helper, while WAL needs neither Python nor head', t => {
+  const { dbPath, run } = fixture(t)
+  const missing = `
+    import child from 'node:child_process'
+    import sqlite from 'node:sqlite'
+    import { syncBuiltinESMExports } from 'node:module'
+    const spawn = child.spawnSync
+    child.spawnSync = (exe, ...args) => ['/usr/bin/python3', '/usr/bin/head'].includes(exe)
+      ? { error: { code: 'ENOENT' }, status: null } : spawn(exe, ...args)
+    sqlite.DatabaseSync = class extends sqlite.DatabaseSync {
+      constructor(file, opts) {
+        if (file === process.env.BOTS_CONTEXT_HUB_DB || !opts.readOnly) throw Error('unsafe fallback')
+        super(file, opts)
+      }
+    }
+    syncBuiltinESMExports()`
+  const writer = openStore({ dbPath })
+  writer.putEntry(doc)
+  writer.close()
+  assert.equal(run(['index'], true, missing).entries[0].summary, doc.summary)
+  const other = new DatabaseSync(dbPath)
+  try { other.exec('PRAGMA journal_mode=DELETE') } finally { other.close() }
+  assert.equal(run(['index'], false, missing).code, 'SNAPSHOT_UNSUPPORTED')
+  assert.deepEqual(fs.readdirSync(path.dirname(dbPath)), ['hub.sqlite'])
+})
+
+rollbackTest('source switched to WAL before the helper took the lock is resampled', t => {
   const { dbPath } = fixture(t)
   const writer = openStore({ dbPath })
   writer.putEntry(doc)
   writer.db.exec('PRAGMA journal_mode=DELETE')
   writer.close()
-  const exec = DatabaseSync.prototype.exec
-  let switched = false
-  t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
-    exec.call(this, sql)
-    if (switched || !sql.includes('BEGIN DEFERRED')) return
-    switched = true
-    const other = new DatabaseSync(dbPath)
-    try { other.exec('PRAGMA journal_mode=WAL') } finally { other.close() }
+  const create = fs.mkdtempSync
+  let attempts = 0
+  t.mock.method(fs, 'mkdtempSync', (...args) => {
+    if (++attempts === 1) {
+      const other = new DatabaseSync(dbPath)
+      try { other.exec("PRAGMA journal_mode=WAL; UPDATE entries SET summary='after switch'") }
+      finally { other.close() }
+    }
+    return create(...args)
   })
   const reader = openReadonlyDatabase(dbPath)
   try {
-    assert.equal(switched, true)
-    assert.notEqual(reader.prepare('PRAGMA database_list').get().file, dbPath)
-    assert.equal(reader.prepare('SELECT summary FROM entries').get().summary, doc.summary)
+    assert.equal(attempts, 2)
+    assert.equal(reader.prepare('SELECT summary FROM entries').get().summary, 'after switch')
+    assert.equal(reader.prepare('PRAGMA journal_mode').get().journal_mode, 'wal')
   } finally { reader.close() }
   assert.deepEqual(fs.readdirSync(path.dirname(dbPath)), ['hub.sqlite'])
 })
 
-test('snapshot retries journal changes while acquiring the lock and refuses partial or active headers', t => {
+for (const stage of ['exec', 'prepare']) {
+  rollbackTest('switch from rollback to WAL at first ' + stage + ' leaves no source sidecars', t => {
+    const { dbPath } = fixture(t)
+    const writer = openStore({ dbPath })
+    writer.putEntry(doc)
+    writer.db.exec('PRAGMA journal_mode=DELETE')
+    writer.close()
+    const original = DatabaseSync.prototype[stage]
+    let switched = false
+    function switchMode() {
+      switched = true
+      const other = new DatabaseSync(dbPath)
+      try { other.exec('PRAGMA journal_mode=WAL') } finally { other.close() }
+      assert.deepEqual(fs.readdirSync(path.dirname(dbPath)), ['hub.sqlite'])
+    }
+    t.mock.method(DatabaseSync.prototype, stage, function (sql) {
+      if (!switched && stage === 'prepare' && sql.includes('sqlite_schema')) switchMode()
+      const result = original.call(this, sql)
+      if (!switched && stage === 'exec' && sql.includes('BEGIN DEFERRED')) switchMode()
+      return result
+    })
+    const reader = openReadonlyDatabase(dbPath)
+    try {
+      assert.equal(switched, true)
+      assert.notEqual(reader.prepare('PRAGMA database_list').get().file, dbPath)
+      assert.equal(reader.prepare('SELECT summary FROM entries').get().summary, doc.summary)
+      assert.deepEqual(fs.readdirSync(path.dirname(dbPath)), ['hub.sqlite'])
+    } finally { reader.close() }
+    assert.deepEqual(fs.readdirSync(path.dirname(dbPath)), ['hub.sqlite'])
+  })
+}
+
+rollbackTest('snapshot retries journal changes during validation and refuses partial or active headers', t => {
   const { dbPath } = fixture(t)
   const writer = openStore({ dbPath })
   writer.putEntry(doc)
@@ -279,7 +366,7 @@ test('snapshot retries changes, bounds unstable or oversized copies, and removes
   fs.writeFileSync(dbPath, 'invalid'.repeat(100))
   assert.throws(() => openReadonlyDatabase(dbPath), { code: 'DB_INVALID' })
   const corrupt = Buffer.alloc(100)
-  corrupt.writeUInt16BE(0x0101, 18)
+  corrupt.writeUInt16BE(0x0202, 18)
   fs.writeFileSync(dbPath, corrupt)
   assert.throws(() => openReadonlyDatabase(dbPath), { code: 'ERR_SQLITE_ERROR' })
   assert.deepEqual(fs.readdirSync(scratch), [])

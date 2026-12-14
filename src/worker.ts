@@ -889,6 +889,7 @@ export function readL3Metrics(now: Date): L3Metrics {
   } catch (error) {
     if (isRecord(error)) {
       if (error.code === 'DB_SIDECAR') return { ...empty, status: 'wal_unavailable' }
+      if (error.code === 'SNAPSHOT_UNSUPPORTED') return { ...empty, status: 'snapshot_unsupported' }
       if (error.code === 'DB_UNSTABLE' || error.code === 'ROLLBACK_JOURNAL_ACTIVE' || error.code === 'SNAPSHOT_BUSY') {
         return { ...empty, status: 'snapshot_unstable' }
       }
