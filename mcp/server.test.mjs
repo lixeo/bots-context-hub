@@ -17,6 +17,7 @@ import {
   safeSliceRange
 } from './store.mjs'
 import {
+  createSessionState,
   handleJsonRpcMessage,
   LATEST_PROTOCOL_VERSION,
   MAX_RESPONSE_FRAME_BYTES,
@@ -39,7 +40,8 @@ import {
   readVaultManifest,
   resolveWindowsPowerShellPath,
   restoreSkills,
-  scanSkillInventory
+  scanSkillInventory,
+  searchSkills
 } from './skills-store.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -1575,7 +1577,7 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
     const client = createMcpClient(fx.dbPath, fx.env)
     try {
       const init = await client.request('initialize', VALID_INIT_2025)
-      assert.equal(init.msg.result.serverInfo.version, '0.3.0')
+      assert.equal(init.msg.result.serverInfo.version, '0.4.0')
       client.notify('notifications/initialized', {})
 
       const listRes = await client.request('tools/list', {})
@@ -2100,4 +2102,232 @@ test('metadata hints preserve authors and optimistic locking while allowing inco
   assert.equal(store.patchSsot({ ...patch, expected_version: 1, goal: 'ship' }).metadata_warnings, undefined)
   assert.equal(store.patchSsot({ ...patch, expected_version: 2 }).metadata_warnings, undefined)
   assert.deepEqual(store.patchSsot({ ...patch, expected_version: 3, goal: '  ' }).metadata_warnings, ['SSOT_GOAL_MISSING'])
+})
+
+describe('v0.4.0 regressions (SSOT tail-first, CJK/substring/handle search, listIndex perf, actionable errors, skill_search pagination)', () => {
+  test('Item 1: ctx_ssot_get keeps latest decisions and open_questions by default, paginates forward, and flags out-of-bounds offset as truncated', () => {
+    const store = openStore({ dbPath: makeTempDb('ssot-v04.sqlite') })
+    try {
+      const decisions = Array.from({ length: 73 }, (_, i) => `D${String(i + 1).padStart(2, '0')}: ${'决策说明内容细节'.repeat(24)}`)
+      const constraints = Array.from({ length: 4 }, (_, i) => `C${i + 1}: 约束条款 ${'红线'.repeat(20)}`)
+      const openQuestions = Array.from({ length: 6 }, (_, i) => `Q${i + 1}: 待决问题 ${'验收确认'.repeat(16)}`)
+      store.patchSsot({
+        scope: 'watermark-v5',
+        expected_version: 0,
+        goal: 'Watermark v5 release target',
+        add_decisions: decisions,
+        add_constraints: constraints,
+        add_open_questions: openQuestions
+      })
+
+      const latestView = store.getSsot({ scope: 'watermark-v5' })
+      assert.equal(latestView.decision_count, 73)
+      assert.equal(latestView.constraint_count, 4)
+      assert.equal(latestView.open_question_count, 6)
+      assert.equal(latestView.truncated_by_budget, true)
+      assert.equal(latestView.decisions.at(-1), decisions[72])
+      assert.ok(latestView.decisions.length < 73 && latestView.decisions.length > 10)
+      assert.deepEqual(latestView.open_questions, openQuestions)
+      assert.deepEqual(latestView.constraints, constraints)
+      assert.equal(latestView.lists.decisions.total, 73)
+      assert.equal(latestView.lists.decisions.returned, latestView.decisions.length)
+      assert.equal(latestView.lists.decisions.offset, 73 - latestView.decisions.length)
+      assert.equal(latestView.lists.decisions.omitted_before, 73 - latestView.decisions.length)
+      assert.equal(latestView.lists.decisions.omitted_after, 0)
+      assert.equal(latestView.lists.decisions.truncated, true)
+      assert.equal(latestView.lists.open_questions.truncated, false)
+
+      const page1 = store.getSsot({ scope: 'watermark-v5', list_offset: 0, list_limit: 5 })
+      assert.equal(page1.decisions[0], decisions[0])
+      assert.equal(page1.decisions.length, 5)
+      assert.equal(page1.lists.decisions.next_offset, 5)
+      assert.equal(page1.lists.decisions.omitted_after, 68)
+      assert.equal(page1.lists.open_questions.returned, 5)
+      assert.equal(page1.lists.open_questions.next_offset, 5)
+      assert.equal(page1.truncated_by_budget, true)
+
+      const page2 = store.getSsot({ scope: 'watermark-v5', list_offset: 5, list_limit: 5 })
+      assert.equal(page2.decisions[0], decisions[5])
+      assert.equal(page2.open_questions.length, 1)
+      assert.equal(page2.open_questions[0], openQuestions[5])
+      assert.equal(page2.lists.open_questions.next_offset, null)
+      assert.equal(page2.lists.open_questions.omitted_before, 5)
+      assert.equal(page2.lists.open_questions.truncated, true)
+
+      const oob = store.getSsot({ scope: 'watermark-v5', list_offset: 500, list_limit: 10 })
+      assert.deepEqual(oob.decisions, [])
+      assert.deepEqual(oob.open_questions, [])
+      assert.equal(oob.lists.decisions.truncated, true)
+      assert.equal(oob.lists.decisions.omitted_before, 73)
+      assert.equal(oob.lists.decisions.next_offset, null)
+      assert.equal(oob.lists.open_questions.truncated, true)
+      assert.equal(oob.truncated_by_budget, true)
+    } finally {
+      store.close()
+    }
+  })
+
+  test('Item 2: multi-word CJK, English substring, exact handle priority, ctx_search pagination, and listIndex sections_json fast path', () => {
+    const store = openStore({ dbPath: makeTempDb('search-v04.sqlite') })
+    try {
+      store.putEntry({
+        scope: 'wm',
+        key: 'target-spec',
+        title: 'WaterMarkV5 盲水印方案',
+        summary: '核心设计与验收清单',
+        content: '# 方案\n本文描述盲水印算法与最终验收标准。'
+      })
+      store.putEntry({
+        scope: 'wm',
+        key: 'citing-review',
+        title: '评审引用 ctx://wm/target-spec',
+        summary: '评审记录',
+        content: '参见 ctx://wm/target-spec 的 WaterMarkV5 实现，包含水印和验收记录。'
+      })
+      store.putEntry({
+        scope: 'wm',
+        key: 'other-wm',
+        title: '水印压测报告',
+        summary: '仅压测数据',
+        content: '盲水印耗时统计，不含其他关键词。'
+      })
+      store.db.prepare('UPDATE entries SET updated_at = updated_at + 10000 WHERE key = ?').run('citing-review')
+
+      const cjkMulti = store.searchEntries({ query: '水印 验收', scope: 'wm' })
+      assert.equal(cjkMulti.hits.length, 2)
+      assert.ok(cjkMulti.hits.some((h) => h.handle === 'ctx://wm/target-spec'))
+      assert.ok(cjkMulti.hits.some((h) => h.handle === 'ctx://wm/citing-review'))
+      assert.ok(!cjkMulti.hits.some((h) => h.handle === 'ctx://wm/other-wm'))
+
+      const cjkSingle = store.searchEntries({ query: '水印', scope: 'wm' })
+      assert.equal(cjkSingle.total_count, 3)
+
+      const engSub = store.searchEntries({ query: 'watermark', scope: 'wm' })
+      assert.equal(engSub.total_count, 2)
+
+      const handleRes = store.searchEntries({ query: 'ctx://wm/target-spec' })
+      assert.equal(handleRes.hits[0].handle, 'ctx://wm/target-spec')
+      assert.equal(handleRes.hits[1].handle, 'ctx://wm/citing-review')
+
+      const p1 = store.searchEntries({ query: '水印', scope: 'wm', limit: 2, offset: 0 })
+      assert.equal(p1.count, 2)
+      assert.equal(p1.total_count, 3)
+      assert.equal(p1.offset, 0)
+      assert.equal(p1.has_more, true)
+      assert.equal(p1.next_offset, 2)
+      const p2 = store.searchEntries({ query: '水印', scope: 'wm', limit: 2, offset: p1.next_offset })
+      assert.equal(p2.count, 1)
+      assert.equal(p2.has_more, false)
+      assert.equal(p2.next_offset, null)
+      assert.equal(new Set([...p1.hits, ...p2.hits].map((h) => h.handle)).size, 3)
+
+      const fakeSections = Array.from({ length: 7 }, (_, i) => ({ index: i + 1, level: 1, heading: `S${i + 1}`, start: 0, end: 1, chars: 1 }))
+      store.db.prepare('UPDATE entries SET sections_json = ? WHERE key = ?').run(JSON.stringify(fakeSections), 'target-spec')
+      store.db.prepare('UPDATE entries SET sections_json = ? WHERE key = ?').run('[]', 'other-wm')
+      const idx = store.listIndex({ scope: 'wm' })
+      assert.equal(idx.entries.find((e) => e.key === 'target-spec')?.section_count, 7)
+      assert.equal(idx.entries.find((e) => e.key === 'other-wm')?.section_count, 1)
+    } finally {
+      store.close()
+    }
+  })
+
+  test('Item 3: actionable NOT_FOUND/SECTION_NOT_FOUND/INVALID_PARAMS diagnostics and 16 KiB UTF-8 byte budget fields', () => {
+    const store = openStore({ dbPath: makeTempDb('errors-v04.sqlite') })
+    const session = createSessionState()
+    handleJsonRpcMessage(store, {
+      jsonrpc: '2.0', id: 1, method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } }
+    }, session)
+    handleJsonRpcMessage(store, { jsonrpc: '2.0', method: 'notifications/initialized' }, session)
+
+    try {
+      store.putEntry({
+        scope: 'docs',
+        key: 'alpha-spec',
+        title: 'Alpha',
+        summary: 'Summary',
+        content: '# Intro\n' + '汉'.repeat(8000) + '\n## Details\nSecond section.'
+      })
+      store.putEntry({ scope: 'docs', key: 'alpha-notes', title: 'Notes', summary: 'S', content: 'Body' })
+
+      const notFound = handleJsonRpcMessage(store, {
+        jsonrpc: '2.0', id: 2, method: 'tools/call',
+        params: { name: 'ctx_get', arguments: { handle: 'ctx://docs/alpha-missing' } }
+      }, session)
+      const nf = notFound.result.structuredContent
+      assert.equal(nf.error_code, 'NOT_FOUND')
+      assert.equal(nf.scope_total_entries, 2)
+      assert.ok(nf.available_handles.includes('ctx://docs/alpha-spec'))
+      assert.ok(nf.available_handles.length <= 5)
+
+      const badSec = handleJsonRpcMessage(store, {
+        jsonrpc: '2.0', id: 3, method: 'tools/call',
+        params: { name: 'ctx_get', arguments: { handle: 'ctx://docs/alpha-spec', section: 99 } }
+      }, session)
+      const sf = badSec.result.structuredContent
+      assert.equal(sf.error_code, 'SECTION_NOT_FOUND')
+      assert.equal(sf.total_sections, 2)
+      assert.equal(sf.valid_section_range, '1..2')
+      assert.equal(sf.available_sections.length, 2)
+      assert.equal(sf.available_sections[0].heading, 'Intro')
+
+      const badLimit = handleJsonRpcMessage(store, {
+        jsonrpc: '2.0', id: 4, method: 'tools/call',
+        params: { name: 'ctx_index', arguments: { limit: 999 } }
+      }, session)
+      assert.equal(badLimit.error.code, -32602)
+      assert.match(badLimit.error.message, /limit.*1.*200/)
+
+      const bigCjk = store.getEntry({ handle: 'ctx://docs/alpha-spec', max_chars: 16000 })
+      assert.equal(bigCjk.byte_budget, 16384)
+      assert.equal(bigCjk.truncated_by_bytes, true)
+      assert.match(bigCjk.truncation_notice, /16 KiB UTF-8/)
+      assert.ok(Buffer.byteLength(bigCjk.text, 'utf8') <= 16384)
+    } finally {
+      store.close()
+    }
+  })
+
+  test('Item 7: skill_search paginates cleanly across 21 Vault skills', (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bch-vault-page-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const globalSkillsDir = path.join(root, 'global')
+    const vaultDir = path.join(root, 'vault')
+    fs.mkdirSync(globalSkillsDir, { recursive: true })
+    const opts = { globalSkillsDir, vaultDir, aliasDirs: [] }
+
+    const ids = []
+    for (let i = 1; i <= 21; i += 1) {
+      const id = `vault-skill-${String(i).padStart(2, '0')}`
+      ids.push(id)
+      const dir = path.join(globalSkillsDir, id)
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${id}\ndescription: Vault item ${i}\n---\n# ${id}\nBody`, 'utf8')
+    }
+    archiveSkills(ids, opts)
+
+    const p1 = searchSkills({ query: '*', source: 'vault', limit: 10, offset: 0 }, opts)
+    assert.equal(p1.total, 21)
+    assert.equal(p1.count, 10)
+    assert.equal(p1.offset, 0)
+    assert.equal(p1.has_more, true)
+    assert.equal(p1.next_offset, 10)
+    assert.equal(p1.truncated, true)
+
+    const p2 = searchSkills({ query: '*', source: 'vault', limit: 10, offset: p1.next_offset }, opts)
+    assert.equal(p2.count, 10)
+    assert.equal(p2.has_more, true)
+    assert.equal(p2.next_offset, 20)
+    assert.equal(p2.truncated, true)
+
+    const p3 = searchSkills({ query: '*', source: 'vault', limit: 10, offset: p2.next_offset }, opts)
+    assert.equal(p3.count, 1)
+    assert.equal(p3.has_more, false)
+    assert.equal(p3.next_offset, null)
+    assert.equal(p3.truncated, false)
+
+    const allIds = new Set([...p1.hits, ...p2.hits, ...p3.hits].map((h) => h.skill_id))
+    assert.equal(allIds.size, 21)
+  })
 })

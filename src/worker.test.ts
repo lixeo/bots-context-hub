@@ -1740,3 +1740,201 @@ test('audit keeps private paths out, preserves diskless MCP results and rechecks
   assert.equal((await audit()).canGenerateWorkerCliCommand, false)
   await assert.rejects(workerCli, /本机命令不可用/)
 })
+
+test('v0.4.0 Tab 2: source_newer_than_snapshot detection, relative scan age, and Provider coverage blind-spot counts without path leaks', () => {
+  const root = createTempRoot()
+  const appData = path.join(root, 'orca-appdata')
+  const codexSessions = path.join(root, 'private-user-codex', 'sessions', '2026', '04', '14')
+  const claudeProjects = path.join(root, 'private-user-claude', 'projects', 'proj-1')
+  fs.mkdirSync(appData, { recursive: true })
+  fs.mkdirSync(codexSessions, { recursive: true })
+  fs.mkdirSync(claudeProjects, { recursive: true })
+
+  const now = new Date('2026-04-14T20:00:00Z')
+  const staleScanMs = now.getTime() - 19.1 * 3600000
+  const freshSourceMs = now.getTime() - 10 * 60000
+  const codexFile = path.join(appData, 'orca-codex-usage.json')
+  const claudeFile = path.join(appData, 'orca-claude-usage.json')
+  fs.writeFileSync(codexFile, JSON.stringify({
+    scanState: { enabled: true, lastScanCompletedAt: staleScanMs },
+    dailyAggregates: [{ day: '2026-04-14', inputTokens: 1000, outputTokens: 200, cachedInputTokens: 900 }]
+  }))
+  fs.writeFileSync(claudeFile, JSON.stringify({
+    scanState: { enabled: true, lastScanCompletedAt: now.getTime() - 15 * 60000 },
+    dailyAggregates: [{ day: '2026-04-14', inputTokens: 500, outputTokens: 100, cacheReadTokens: 400 }]
+  }))
+
+  const rollout = path.join(codexSessions, 'rollout-1.jsonl')
+  fs.writeFileSync(rollout, '{"secret":"never-read"}')
+  fs.utimesSync(rollout, new Date(freshSourceMs), new Date(freshSourceMs))
+
+  const codexSummary = main.readProviderUsage('codex', codexFile, now, { sourceDir: path.join(root, 'private-user-codex', 'sessions') })
+  assert.equal(codexSummary.freshnessStatus, 'source_newer_than_snapshot')
+  assert.equal(codexSummary.sourceNewerThanSnapshot, true)
+  assert.ok((codexSummary.scanAgeMinutes ?? 0) >= 1140)
+  assert.ok((codexSummary.sourceLagMinutes ?? 0) >= 1100)
+  assert.match(codexSummary.note ?? '', /源会话有新活动/)
+  assert.ok(!JSON.stringify(codexSummary).includes('private-user-codex'))
+  assert.ok(!JSON.stringify(codexSummary).includes('never-read'))
+
+  process.env.BOTS_CONTEXT_HUB_ORCA_APPDATA = appData
+  process.env.BOTS_CONTEXT_HUB_NOW_ISO = now.toISOString()
+  process.env.BOTS_CONTEXT_HUB_CODEX_SESSIONS_DIR = path.join(root, 'private-user-codex', 'sessions')
+  process.env.BOTS_CONTEXT_HUB_CLAUDE_PROJECTS_DIR = path.join(root, 'private-user-claude', 'projects')
+  process.env.BOTS_CONTEXT_HUB_DB = path.join(root, 'missing.sqlite')
+  process.env.BOTS_CONTEXT_HUB_SKILLS_DIR = path.join(root, 'skills')
+
+  const activeBots = [
+    { id: 'b1', name: 'Lead', agent: 'antigravity' },
+    { id: 'b2', name: 'Dev1', agent: 'codex' },
+    { id: 'b3', name: 'Dev2', agent: 'codex' },
+    { id: 'b4', name: 'Rev1', agent: 'claude' },
+    { id: 'b5', name: 'Rev2', agent: 'claude' },
+    { id: 'b6', name: 'Rev3', agent: 'claude' },
+    { id: 'b7', name: 'Res1', agent: 'antigravity' },
+    { id: 'b8', name: 'Ver1', agent: 'antigravity' },
+    { id: 'b9', name: 'Pi1', agent: 'pi' }
+  ]
+  const lookup = main.queryActiveOrcaBots({ env: { BOTS_CONTEXT_HUB_ACTIVE_BOTS: JSON.stringify(activeBots) } })
+  const usage = main.buildUsageMetrics(lookup)
+  assert.equal(usage.codex.freshnessStatus, 'source_newer_than_snapshot')
+  assert.equal(usage.claude.freshnessStatus, 'fresh')
+  assert.equal(usage.providerCoverage?.available, true)
+  assert.equal(usage.providerCoverage?.totalActiveBots, 9)
+  assert.equal(usage.providerCoverage?.coveredBots, 5)
+  assert.equal(usage.providerCoverage?.uncoveredBots, 4)
+  assert.deepEqual(usage.providerCoverage?.uncoveredByProvider, [
+    { provider: 'antigravity', count: 3 },
+    { provider: 'pi', count: 1 }
+  ])
+  const serialized = JSON.stringify(usage)
+  assert.ok(!serialized.includes(root) && !serialized.includes('private-user-codex'))
+})
+
+test('v0.4.0 Tab 3: stale contentHash detection, rm+add reattach command formatting, and runtime_unavailable classification', async () => {
+  const root = createTempRoot()
+  const currentServer = path.join(root, 'plugins', 'local.bots-context-hub', 'newhash999', 'mcp', 'server.mjs')
+  const staleServer = path.join(root, 'plugins', 'local.bots-context-hub', 'oldhash111', 'mcp', 'server.mjs')
+  const otherServer = path.join(root, 'custom-mcp', 'server.mjs')
+  fs.mkdirSync(path.dirname(currentServer), { recursive: true })
+  fs.writeFileSync(currentServer, '')
+  fs.writeFileSync(path.join(path.dirname(currentServer), 'cli.mjs'), '')
+
+  const response = (own: unknown[]) => JSON.stringify({ ok: true, result: { own, inherited: [], problems: {} } })
+  const staleRes = main.classifyTools(
+    response([{ name: 'bots-context-hub', remote: false, detail: `${process.execPath} ${staleServer}` }]),
+    currentServer
+  )
+  assert.equal(staleRes.mcpStatus, 'attached_stale_version')
+  assert.equal(staleRes.staleHubInstall, true)
+  assert.equal(staleRes.issue, 'stale_version')
+
+  const otherRes = main.classifyTools(
+    response([{ name: 'bots-context-hub', remote: false, detail: `${process.execPath} ${otherServer}` }]),
+    currentServer
+  )
+  assert.equal(otherRes.mcpStatus, 'attached_other_source')
+  assert.equal(otherRes.staleHubInstall, false)
+
+  // Transient runtime errors must NOT be classified as missing
+  assert.equal(
+    main.classifyTools(JSON.stringify({ ok: false, error: 'daemon offline' }), currentServer).issue,
+    'runtime_unavailable'
+  )
+  assert.equal(
+    main.classifyTools(JSON.stringify({ ok: true, result: { runtimeId: null, own: [], inherited: [] } }), currentServer).issue,
+    'runtime_unavailable'
+  )
+  const cliFailProbe = await main.probeBotTools(
+    ['bot-err'],
+    '/fake/orca-ide',
+    currentServer,
+    true,
+    async () => { throw Object.assign(new Error('exit 1'), { code: 1 }) }
+  )
+  assert.equal(cliFailProbe.get('bot-err')?.mcpStatus, 'unknown')
+  assert.equal(cliFailProbe.get('bot-err')?.issue, 'runtime_unavailable')
+
+  // Cross-platform rm + add formatting
+  const posixReattach = main.formatBotToolsReattachCommand(currentServer, 'bot-1', '/opt/node24/bin/node', 'linux')
+  assert.match(posixReattach, /^orca-ide bot tools rm bots-context-hub --bot 'bot-1' --environment local && orca-ide bot tools add /)
+  const winReattach = main.formatBotToolsReattachCommand('C:\\hub\\mcp\\server.mjs', "bot'1", 'C:\\node\\node.exe', 'win32')
+  assert.match(winReattach, /^orca bot tools rm bots-context-hub --bot 'bot''1' --environment local; if \(\$\?\) \{ orca bot tools add /)
+
+  // End-to-end audit + on-demand reattach command with zero path leak in audit DTO
+  process.env.BOTS_CONTEXT_HUB_NODE_PATH = process.execPath
+  process.env.BOTS_CONTEXT_HUB_BOTS_DIR = path.join(root, 'empty-bots')
+  const registry = [{ id: 'stale-bot', name: 'StaleBot' }, { id: 'cur-bot', name: 'CurBot' }]
+  const lookup = {
+    ...main.queryActiveOrcaBots({ env: { BOTS_CONTEXT_HUB_ACTIVE_BOTS: JSON.stringify(registry) } }),
+    cliPath: path.join(root, 'orca-ide')
+  }
+  const runTools = async (_cli: string, args: string[]) => {
+    const id = args[5]
+    const srv = id === 'stale-bot' ? staleServer : currentServer
+    return response([{ name: 'bots-context-hub', remote: false, detail: `${process.execPath} ${srv}` }])
+  }
+  const audit = await main.buildComplianceAudit(true, lookup, { serverPath: currentServer, runTools })
+  assert.equal(audit.mcpAttachedCurrent, 1)
+  assert.equal(audit.mcpStaleVersion, 1)
+  assert.equal(audit.bots.find((b) => b.botId === 'stale-bot')?.canGenerateReattachCommand, true)
+  assert.equal(audit.bots.find((b) => b.botId === 'cur-bot')?.canGenerateReattachCommand, false)
+  assert.ok(!JSON.stringify(audit).includes(root))
+  assert.ok(!JSON.stringify(audit).includes('oldhash111'))
+
+  const { command } = await main.buildLocalCommands({ kind: 'reattach', botIds: ['stale-bot'] }, { serverPath: currentServer, runTools }, lookup)
+  assert.ok(command.includes('bot tools rm bots-context-hub') && command.includes(currentServer))
+  await assert.rejects(
+    () => main.buildLocalCommands({ kind: 'reattach', botIds: ['cur-bot'] }, { serverPath: currentServer, runTools }, lookup),
+    /本机命令不可用/
+  )
+})
+
+test('v0.4.0 Tab 4: SkillGovernanceInventory reports per-bot expectedSkills/missingSources/profileStatus and global reference protection metadata', () => {
+  const root = createTempRoot()
+  const globalDir = path.join(root, 'global')
+  const vaultDir = path.join(root, 'vault')
+  const botsDir = path.join(root, 'bots')
+  fs.mkdirSync(globalDir, { recursive: true })
+  fs.mkdirSync(vaultDir, { recursive: true })
+  fs.mkdirSync(botsDir, { recursive: true })
+
+  for (const id of ['bots-group-context-discipline', 'architect', 'unreferenced-skill']) {
+    const dir = path.join(globalDir, id)
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${id}\ndescription: Desc ${id}\n---\n# ${id}\nBody`, 'utf8')
+  }
+
+  const botDir = path.join(botsDir, 'lead-bot')
+  fs.mkdirSync(botDir, { recursive: true })
+  fs.writeFileSync(path.join(botDir, 'bot.json'), JSON.stringify({ id: 'lead-1', name: 'LeadBot' }))
+
+  process.env.BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR = globalDir
+  process.env.BOTS_CONTEXT_HUB_ALIAS_DIRS = '[]'
+  process.env.BOTS_CONTEXT_HUB_SKILL_VAULT = vaultDir
+  process.env.BOTS_CONTEXT_HUB_BOTS_DIR = botsDir
+  process.env.BOTS_CONTEXT_HUB_ACTIVE_BOTS = JSON.stringify([{ id: 'lead-1', name: 'LeadBot', agent: 'antigravity' }])
+
+  const before = main.buildSkillGovernanceInventory()
+  const leadBefore = before.bots.find((b) => b.botId === 'lead-1')!
+  assert.equal(leadBefore.profileStatus, 'unassigned')
+  assert.deepEqual(leadBefore.expectedSkills, [])
+  assert.deepEqual(leadBefore.missingSources, [])
+
+  const preview = main.previewProjectionAction({ botHandle: leadBefore.botHandle, profileName: 'lead' })
+  main.applyProjectionAction({ previewToken: preview.previewToken })
+
+  const after = main.buildSkillGovernanceInventory()
+  const leadAfter = after.bots.find((b) => b.botId === 'lead-1')!
+  assert.equal(leadAfter.profile, 'lead')
+  assert.equal(leadAfter.profileStatus, 'partial_missing_sources')
+  assert.deepEqual(leadAfter.expectedSkills, ['bots-group-context-discipline', 'architect', 'plan'])
+  assert.deepEqual(leadAfter.missingSources, ['plan'])
+
+  const archGlobal = after.globalSkills.find((s) => s.skillId === 'architect')!
+  const unrefGlobal = after.globalSkills.find((s) => s.skillId === 'unreferenced-skill')!
+  assert.ok(archGlobal.referencedByBots?.includes('LeadBot'))
+  assert.ok(archGlobal.referencedByProfiles?.includes('lead'))
+  assert.deepEqual(unrefGlobal.referencedByBots, [])
+  assert.deepEqual(unrefGlobal.referencedByProfiles, [])
+})

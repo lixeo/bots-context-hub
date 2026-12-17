@@ -666,7 +666,9 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
   assert.deepEqual(archiveTokens, ['tok-arch-1'])
   assert.ok(view.find({ text: /已归档 1 项到 Vault/ }))
 
-  // 3. Role projection Dry-Run preview -> shows manual conflict -> Confirm sends bound previewToken
+  // 3. Role projection Dry-Run preview: unassigned bot starts without profile selected, then selecting builder enables preview
+  assert.equal((view.find({ text: '预览投影 Diff' })?.props as { disabled?: boolean } | undefined)?.disabled, true)
+  await view.select({ label: '角色 Profile 模板' }, 'builder')
   await view.press({ text: '预览投影 Diff' })
   assert.equal(projectionTokens.length, 0)
   assert.ok(view.find({ text: /typescript-best-practices（存在同名手工技能）/ }))
@@ -1015,4 +1017,265 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
     else process.env.BOTS_CONTEXT_HUB_DB = prevDbEnv
     fs.rmSync(tempRoot, { recursive: true, force: true })
   }
+})
+
+test('v0.4.0 Panel: Tab 2 stale source/coverage/auto-refresh, Tab 3 denoised L1 & stale reattach, Tab 4 profile sync/gap & reference protection', async () => {
+  let usageRequests = 0
+  const reattachCalls: string[][] = []
+  let usageRefreshedAt = Date.now() - 120_000
+
+  const skillsInvV04: SkillGovernanceInventory = {
+    ...emptySkillsFixture,
+    healthStatus: 'warning',
+    globalCount: 14,
+    globalEstimatedTokens: 200,
+    categoryCounts: { 'pstack-principle': 1, 'pstack-workflow': 1, 'orca-bundled': 0, 'bot-discipline': 1, custom: 0 },
+    profiles: {
+      'group-common': ['bots-group-context-discipline'],
+      lead: ['bots-group-context-discipline', 'architect', 'plan'],
+      reviewer: ['bots-group-context-discipline', 'interrogate', 'blast-radius']
+    },
+    globalSkills: [
+      {
+        skillId: 'bots-group-context-discipline',
+        name: 'bots-group-context-discipline',
+        description: 'Group discipline',
+        source: 'global',
+        category: 'bot-discipline',
+        sha256: 'd1',
+        charCount: 300,
+        sectionCount: 2,
+        hasReferences: false,
+        hasScripts: false,
+        estimatedMetadataTokens: 20,
+        aliasCount: 0,
+        aliasLabels: [],
+        upstreamVersion: null,
+        upstreamCommit: null,
+        updatedAt: 1,
+        referencedByBots: [],
+        referencedByProfiles: ['group-common', 'lead', 'reviewer']
+      },
+      {
+        skillId: 'architect',
+        name: 'architect',
+        description: 'Architecture workflow',
+        source: 'global',
+        category: 'pstack-workflow',
+        sha256: 'a1',
+        charCount: 300,
+        sectionCount: 2,
+        hasReferences: false,
+        hasScripts: false,
+        estimatedMetadataTokens: 20,
+        aliasCount: 0,
+        aliasLabels: [],
+        upstreamVersion: null,
+        upstreamCommit: null,
+        updatedAt: 1,
+        referencedByBots: ['Lead-Bot'],
+        referencedByProfiles: ['lead']
+      },
+      {
+        skillId: 'principle-unused',
+        name: 'principle-unused',
+        description: 'Unreferenced principle',
+        source: 'global',
+        category: 'pstack-principle',
+        sha256: 'p1',
+        charCount: 300,
+        sectionCount: 2,
+        hasReferences: false,
+        hasScripts: false,
+        estimatedMetadataTokens: 15,
+        aliasCount: 0,
+        aliasLabels: [],
+        upstreamVersion: null,
+        upstreamCommit: null,
+        updatedAt: 1,
+        referencedByBots: [],
+        referencedByProfiles: []
+      }
+    ],
+    activeBotCheckAvailable: true,
+    bots: [
+      {
+        botHandle: 'bot-h-lead',
+        botName: 'Lead-Bot',
+        botId: 'bot-lead-1',
+        dirName: 'lead',
+        displayName: 'Lead-Bot (lead · bot-lead-1)',
+        activeInOrca: true,
+        profile: 'lead',
+        expectedSkills: ['bots-group-context-discipline', 'architect', 'plan'],
+        missingSources: ['plan'],
+        profileStatus: 'partial_missing_sources',
+        pendingAction: null,
+        canExitPending: false,
+        retainedSkills: [],
+        registeredManagedCount: 1,
+        manifestRevision: 1,
+        managedSkills: [{ skillId: 'architect', source: 'global', sha256: 'a1', packageSha256: 'pa1', profile: 'lead', projectedAt: 1 }],
+        manualSkills: []
+      },
+      {
+        botHandle: 'bot-h-new',
+        botName: 'Fresh-Bot',
+        botId: 'bot-new-2',
+        dirName: 'fresh',
+        displayName: 'Fresh-Bot (fresh · bot-new-2)',
+        activeInOrca: true,
+        profile: null,
+        expectedSkills: [],
+        missingSources: [],
+        profileStatus: 'unassigned',
+        pendingAction: null,
+        canExitPending: false,
+        retainedSkills: [],
+        registeredManagedCount: 0,
+        manifestRevision: 0,
+        managedSkills: [],
+        manualSkills: []
+      }
+    ]
+  }
+
+  const host = mockHost({
+    requests: {
+      'hub.overview': () => ({
+        dbPath: 'hub.sqlite', dbExists: true, scopeFilter: null, scopes: [], ssots: [],
+        entries: [], entriesOffset: 0, entriesLimit: 50, entriesHasMore: false, entriesNextOffset: null,
+        totalEntries: 0, totalChars: 0, estimatedSavedChars: 0, phase1Files: [], refreshedAt: 1
+      }) satisfies HubOverview,
+      'hub.entryDetail': (input: { handle: string }) => makeDetail(input.handle),
+      'metrics.usage': () => {
+        usageRequests += 1
+        return {
+          ...usageFixture,
+          codex: {
+            ...usageFixture.codex,
+            available: true,
+            freshnessStatus: 'source_newer_than_snapshot' as const,
+            scanAgeMinutes: 1146,
+            sourceLatestMtimeMs: Date.now() - 300_000,
+            sourceNewerThanSnapshot: true,
+            sourceLagMinutes: 1140,
+            note: '源会话有新活动但 Orca 快照未刷新，请从 Orca 原生用量入口触发采集。'
+          },
+          providerCoverage: {
+            available: true,
+            totalActiveBots: 9,
+            coveredBots: 5,
+            uncoveredBots: 4,
+            coveredByProvider: [{ provider: 'claude', count: 3 }, { provider: 'codex', count: 2 }],
+            uncoveredByProvider: [{ provider: 'antigravity', count: 3 }, { provider: 'pi', count: 1 }]
+          },
+          refreshedAt: usageRefreshedAt
+        } satisfies UsageMetrics
+      },
+      'compliance.audit': () => ({
+        botsDirExists: true,
+        activeBotCheckAvailable: true,
+        totalBots: 2,
+        activeBots: 2,
+        compliantBots: 0,
+        mcpAttachedCurrent: 0,
+        mcpStaleVersion: 1,
+        l1Matched: 1,
+        bots: [
+          {
+            dirName: 'lead',
+            botName: 'Lead-Bot',
+            botId: 'bot-lead-1',
+            activeInOrca: true,
+            hasSoulFile: true,
+            hasSoulDiscipline: false,
+            hasSkillFile: true,
+            compliant: false,
+            mcpStatus: 'attached_stale_version',
+            serviceName: 'bots-context-hub',
+            transport: 'stdio',
+            matchesCurrent: false,
+            staleHubInstall: true,
+            issue: 'stale_version',
+            l1Status: 'matched',
+            canGenerateRegisterCommand: false,
+            canGenerateReattachCommand: true
+          },
+          {
+            dirName: 'fresh',
+            botName: 'Fresh-Bot',
+            botId: 'bot-new-2',
+            activeInOrca: true,
+            hasSoulFile: false,
+            hasSoulDiscipline: false,
+            hasSkillFile: false,
+            compliant: false,
+            mcpStatus: 'unknown',
+            serviceName: null,
+            transport: null,
+            matchesCurrent: null,
+            issue: 'runtime_unavailable',
+            l1Status: 'missing',
+            canGenerateRegisterCommand: false,
+            canGenerateReattachCommand: false
+          }
+        ],
+        nodeVersion: '24.21.0',
+        nodeMeetsRequirement: true,
+        serverScriptReadable: true,
+        workerCliReadable: true,
+        canGenerateRegisterCommand: true,
+        canGenerateWorkerCliCommand: true,
+        commandShellKind: 'posix',
+        refreshedAt: 1
+      }) satisfies ComplianceAudit,
+      'compliance.buildCommands': (input) => {
+        if (input.kind === 'reattach') {
+          reattachCalls.push(input.botIds)
+          return { command: `orca-ide bot tools rm bots-context-hub --bot '${input.botIds[0]}' --environment local && orca-ide bot tools add '...'` }
+        }
+        return { command: 'worker-cmd' }
+      },
+      'skills.inventory': () => skillsInvV04
+    }
+  })
+
+  view = await mount(panel, { host, persisted: { plugin: { activeTab: stored('hub', 1) } } })
+  const initialUsageCalls = usageRequests
+
+  // Tab 2: stale usage auto-refreshes when switching to metrics, shows source_newer_than_snapshot & coverage blind-spot banner
+  await view.select({ label: 'Context Hub 视图' }, 'metrics')
+  assert.equal(usageRequests, initialUsageCalls + 1)
+  assert.ok(view.find({ text: /源会话有新活动，快照未刷新/ }))
+  assert.ok(view.find({ text: /Provider 覆盖盲区/ }))
+  assert.ok(view.find({ text: /antigravity 3、pi 1/ }))
+  assert.ok(view.find({ text: /scope=orca/ }))
+
+  // Tab 3: no "SOUL 缺纪律标题" noise, shows runtime_unavailable and stale reattach workflow
+  await view.select({ label: 'Context Hub 视图' }, 'compliance')
+  assert.equal(view.find({ text: /SOUL 缺纪律标题/ }), null)
+  assert.ok(view.find({ text: /运行时\/CLI 暂不可用/ }))
+  assert.ok(view.find({ text: /已挂载旧版插件，可升级重挂/ }))
+  await view.press({ text: '选择升级重挂 · bot-lead-1' })
+  await view.press({ text: '查看升级重挂命令（仅用于本机复制）' })
+  assert.deepEqual(reattachCalls, [['bot-lead-1']])
+  assert.ok(view.find({ label: 'orca bot tools rm + add 升级重挂命令' }))
+
+  // Tab 4: auto-preselects saved profile ('lead'), shows missing source 'plan' before preview,
+  // switching to unassigned bot clears profile instead of defaulting to 'builder',
+  // and batch select excludes referenced skill 'architect' while showing '受引用保护'
+  await view.select({ label: 'Context Hub 视图' }, 'skills')
+  assert.ok(view.find({ text: /缺失技能源：plan/ }))
+  assert.ok(view.find({ text: '受引用保护' }))
+  await view.press({ text: '全选当前筛选结果' })
+  assert.ok(view.find({ text: /已选择 1 项待归档/ }))
+
+  await view.select({ label: '目标活跃 Bot（实时注册表已校验）' }, 'bot-h-new')
+  assert.ok(view.find({ text: /尚未预选角色 Profile/ }))
+  assert.equal((view.find({ text: '预览投影 Diff' })?.props as { disabled?: boolean } | undefined)?.disabled, true)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
 })

@@ -35,6 +35,7 @@ import type {
   LocalCommandRequest,
   McpAudit,
   Phase1ContextFile,
+  ProviderCoverageSummary,
   ProviderUsageSummary,
   SkillArchiveApply,
   SkillArchivePreview,
@@ -464,6 +465,22 @@ export function formatBotToolsAddCommand(
   return `${cliName} bot tools add ${posixOuterQuote(innerCmd)} --name bots-context-hub --bot ${posixSingleQuote(botTarget)} --environment local`
 }
 
+export function formatBotToolsReattachCommand(
+  mcpServerPath: string,
+  botTarget: string,
+  nodePath: string = resolveMcpNodeRuntime().executablePath,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const addCmd = formatBotToolsAddCommand(mcpServerPath, botTarget, nodePath, platform)
+  if (platform === 'win32') {
+    const rmCmd = `orca bot tools rm bots-context-hub --bot ${psSingleQuote(escapePsNativeArg(botTarget))} --environment local`
+    return `${rmCmd}; if ($?) { ${addCmd} }`
+  }
+  const cliName = platform === 'linux' ? 'orca-ide' : 'orca'
+  const rmCmd = `${cliName} bot tools rm bots-context-hub --bot ${posixSingleQuote(botTarget)} --environment local`
+  return `${rmCmd} && ${addCmd}`
+}
+
 function extractMarkdownTitle(filePath: string, fallback: string): string {
   try {
     const fd = fs.openSync(filePath, 'r')
@@ -664,7 +681,87 @@ function scanTime(value: unknown): number | null {
   return typeof ms === 'number' && Number.isFinite(ms) && ms > 0 && ms <= 8.64e15 ? ms : null
 }
 
-export function readProviderUsage(provider: 'claude' | 'codex', filePath: string, now: Date): ProviderUsageSummary {
+const SOURCE_PROBE_MAX_ENTRIES = 400
+const SOURCE_PROBE_MAX_DEPTH = 4
+const SOURCE_PROBE_BUDGET_MS = 150
+const SOURCE_NEWER_GRACE_MS = 5 * 60 * 1000
+
+export function probeLatestSourceActivityMtime(
+  rootDir: string,
+  options?: { maxEntries?: number; maxDepth?: number; budgetMs?: number }
+): { latestMtimeMs: number | null; truncated: boolean } {
+  const maxEntries = options?.maxEntries ?? SOURCE_PROBE_MAX_ENTRIES
+  const maxDepth = options?.maxDepth ?? SOURCE_PROBE_MAX_DEPTH
+  const deadline = Date.now() + (options?.budgetMs ?? SOURCE_PROBE_BUDGET_MS)
+  let visited = 0
+  let latestMtimeMs: number | null = null
+  let truncated = false
+
+  let rootStat: fs.Stats
+  try {
+    rootStat = fs.lstatSync(rootDir)
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      return { latestMtimeMs: null, truncated: false }
+    }
+  } catch {
+    return { latestMtimeMs: null, truncated: false }
+  }
+
+  const walk = (dir: string, depth: number): void => {
+    if (depth > maxDepth || truncated) return
+    if (Date.now() > deadline || visited >= maxEntries) {
+      truncated = true
+      return
+    }
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    // Visit lexicographically newest subdirectories first (e.g. YYYY/MM/DD session folders).
+    entries.sort((a, b) => b.name.localeCompare(a.name))
+    for (const entry of entries) {
+      if (Date.now() > deadline || visited >= maxEntries) {
+        truncated = true
+        return
+      }
+      if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue
+      visited += 1
+      const fullPath = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(fullPath, depth + 1)
+      } else if (entry.isFile()) {
+        try {
+          const st = fs.lstatSync(fullPath)
+          if (!st.isSymbolicLink() && st.isFile() && Number.isFinite(st.mtimeMs)) {
+            const mtime = Math.trunc(st.mtimeMs)
+            if (latestMtimeMs === null || mtime > latestMtimeMs) {
+              latestMtimeMs = mtime
+            }
+          }
+        } catch {
+          // Skip unreadable or vanished session files.
+        }
+      }
+    }
+  }
+
+  walk(rootDir, 0)
+  return { latestMtimeMs, truncated }
+}
+
+export interface ReadProviderUsageOptions {
+  sourceDir?: string | null
+  sourceLatestMtimeMs?: number | null
+}
+
+export function readProviderUsage(
+  provider: 'claude' | 'codex',
+  filePath: string,
+  now: Date,
+  options?: ReadProviderUsageOptions
+): ProviderUsageSummary {
   const ratioLabel = provider === 'claude' ? '缓存读取 / 总输入' : '缓存输入 / 总输入'
   const empty: ProviderUsageSummary = {
     provider,
@@ -683,7 +780,12 @@ export function readProviderUsage(provider: 'claude' | 'codex', filePath: string
     windowDates: [],
     freshnessSource: null,
     freshnessAgeMs: null,
+    scanAgeMinutes: null,
     freshnessStatus: 'missing',
+    sourceLatestMtimeMs: null,
+    sourceNewerThanSnapshot: false,
+    sourceLagMinutes: null,
+    sourceProbeTruncated: false,
     daysWindow: USAGE_WINDOW_DAYS,
     activeDays: 0,
     inputTokens: 0,
@@ -724,8 +826,28 @@ export function readProviderUsage(provider: 'claude' | 'codex', filePath: string
   empty.lastScanCompletedAt = scanTime(state.lastScanCompletedAt)
   empty.lastScanError = state.lastScanError ? 'scan_error' : null
   empty.freshnessSource = empty.lastScanCompletedAt === null ? 'fileMtimeMs' : 'lastScanCompletedAt'
-  const age = now.getTime() - (empty.lastScanCompletedAt ?? empty.fileMtimeMs)
+  const snapshotTime = empty.lastScanCompletedAt ?? empty.fileMtimeMs
+  const age = snapshotTime !== null ? now.getTime() - snapshotTime : null
   empty.freshnessAgeMs = age
+  empty.scanAgeMinutes = age !== null && age >= 0 ? Math.round(age / 60000) : null
+
+  let sourceLatestMtimeMs: number | null = null
+  let sourceProbeTruncated = false
+  if (options?.sourceLatestMtimeMs !== undefined) {
+    sourceLatestMtimeMs = typeof options.sourceLatestMtimeMs === 'number' && Number.isFinite(options.sourceLatestMtimeMs)
+      ? Math.trunc(options.sourceLatestMtimeMs)
+      : null
+  } else if (options?.sourceDir) {
+    const probe = probeLatestSourceActivityMtime(options.sourceDir)
+    sourceLatestMtimeMs = probe.latestMtimeMs
+    sourceProbeTruncated = probe.truncated
+  }
+  if (sourceLatestMtimeMs !== null && sourceLatestMtimeMs > now.getTime() + 60_000) {
+    sourceLatestMtimeMs = null
+  }
+  empty.sourceLatestMtimeMs = sourceLatestMtimeMs
+  empty.sourceProbeTruncated = sourceProbeTruncated
+
   const dailyAggregates = Array.isArray(record.dailyAggregates) ? record.dailyAggregates : null
   if (!dailyAggregates) {
     return {
@@ -798,20 +920,33 @@ export function readProviderUsage(provider: 'claude' | 'codex', filePath: string
   }
 
   const windowDates = [...activeDaySet].sort()
+  const sourceNewerThanSnapshot = Boolean(
+    sourceLatestMtimeMs !== null &&
+    snapshotTime !== null &&
+    sourceLatestMtimeMs > snapshotTime + SOURCE_NEWER_GRACE_MS
+  )
+  const sourceLagMinutes =
+    sourceNewerThanSnapshot && sourceLatestMtimeMs !== null && snapshotTime !== null
+      ? Math.round((sourceLatestMtimeMs - snapshotTime) / 60000)
+      : null
+
   let freshnessStatus: ProviderUsageSummary['freshnessStatus'] = 'fresh'
   if (empty.scanEnabled === false) freshnessStatus = 'scan_disabled'
   else if (empty.lastScanError) freshnessStatus = 'scan_error'
   else if ((state.lastScanStartedAt != null && empty.lastScanStartedAt === null) ||
            (state.lastScanCompletedAt != null && empty.lastScanCompletedAt === null)) freshnessStatus = 'invalid_format'
-  else if (age < 0 || (empty.lastScanStartedAt ?? 0) > now.getTime()) freshnessStatus = 'future_timestamp'
-  else if (age > 48 * 3600000) freshnessStatus = 'stale_48h'
-  else if (age > 24 * 3600000) freshnessStatus = 'stale_24h'
+  else if ((age !== null && age < 0) || (empty.lastScanStartedAt ?? 0) > now.getTime()) freshnessStatus = 'future_timestamp'
+  else if (sourceNewerThanSnapshot) freshnessStatus = 'source_newer_than_snapshot'
+  else if (age !== null && age > 48 * 3600000) freshnessStatus = 'stale_48h'
+  else if (age !== null && age > 24 * 3600000) freshnessStatus = 'stale_24h'
   else if (!windowDates.length) freshnessStatus = 'no_recent_activity'
 
   return {
     ...empty,
     available: true,
     freshnessStatus,
+    sourceNewerThanSnapshot,
+    sourceLagMinutes,
     windowDates,
     windowFirstDate: windowDates[0] ?? null,
     windowLastDate: windowDates.at(-1) ?? null,
@@ -828,7 +963,9 @@ export function readProviderUsage(provider: 'claude' | 'codex', filePath: string
     turnOrEventCount,
     note: freshnessStatus === 'invalid_format'
       ? (state.lastScanStartedAt != null && empty.lastScanStartedAt === null ? '扫描开始时间格式异常' : '扫描完成时间格式异常')
-      : activeDaySet.size === 0 ? `近 ${USAGE_WINDOW_DAYS} 天无用量记录` : null
+      : freshnessStatus === 'source_newer_than_snapshot'
+        ? '源会话有新活动但 Orca 快照未刷新，请从 Orca 原生用量入口触发采集。'
+        : activeDaySet.size === 0 ? `近 ${USAGE_WINDOW_DAYS} 天无用量记录` : null
   }
 }
 
@@ -901,17 +1038,71 @@ export function readL3Metrics(now: Date): L3Metrics {
   }
 }
 
-export function buildUsageMetrics(): UsageMetrics {
+const COVERED_USAGE_PROVIDERS = new Set(['claude', 'codex'])
+
+function buildProviderCoverage(lookup: ReturnType<typeof queryActiveOrcaBots>): ProviderCoverageSummary {
+  if (!lookup.available) {
+    return {
+      available: false,
+      totalActiveBots: 0,
+      coveredBots: 0,
+      uncoveredBots: 0,
+      coveredByProvider: [],
+      uncoveredByProvider: []
+    }
+  }
+  const entries = lookup.entries ?? [...lookup.byId.values()]
+  const coveredMap = new Map<string, number>()
+  const uncoveredMap = new Map<string, number>()
+  let coveredBots = 0
+  let uncoveredBots = 0
+  for (const bot of entries) {
+    const provider = bot.agent?.trim().toLowerCase() || 'unknown'
+    if (COVERED_USAGE_PROVIDERS.has(provider)) {
+      coveredBots += 1
+      coveredMap.set(provider, (coveredMap.get(provider) ?? 0) + 1)
+    } else {
+      uncoveredBots += 1
+      uncoveredMap.set(provider, (uncoveredMap.get(provider) ?? 0) + 1)
+    }
+  }
+  const toSorted = (map: Map<string, number>) =>
+    Array.from(map, ([provider, count]) => ({ provider, count })).sort(
+      (a, b) => b.count - a.count || a.provider.localeCompare(b.provider)
+    )
+  return {
+    available: true,
+    totalActiveBots: entries.length,
+    coveredBots,
+    uncoveredBots,
+    coveredByProvider: toSorted(coveredMap),
+    uncoveredByProvider: toSorted(uncoveredMap)
+  }
+}
+
+export function buildUsageMetrics(activeLookup = queryActiveOrcaBots()): UsageMetrics {
   const now = getNowDate()
   const orcaDir = resolveOrcaAppDataDir()
   const skillsDir = resolveSkillsDir()
-  const claude = readProviderUsage('claude', path.join(orcaDir, 'orca-claude-usage.json'), now)
-  const codex = readProviderUsage('codex', path.join(orcaDir, 'orca-codex-usage.json'), now)
+  const isolatedAppData = Boolean(process.env.BOTS_CONTEXT_HUB_ORCA_APPDATA?.trim())
+  const claudeSourceDir =
+    process.env.BOTS_CONTEXT_HUB_CLAUDE_PROJECTS_DIR?.trim() ||
+    (!isolatedAppData ? path.join(os.homedir(), '.claude', 'projects') : null)
+  const codexSourceDir =
+    process.env.BOTS_CONTEXT_HUB_CODEX_SESSIONS_DIR?.trim() ||
+    (!isolatedAppData ? path.join(os.homedir(), '.codex', 'sessions') : null)
+  const claude = readProviderUsage('claude', path.join(orcaDir, 'orca-claude-usage.json'), now, {
+    sourceDir: claudeSourceDir
+  })
+  const codex = readProviderUsage('codex', path.join(orcaDir, 'orca-codex-usage.json'), now, {
+    sourceDir: codexSourceDir
+  })
   const globalSkillsCount = countGlobalSkills(skillsDir)
 
   return {
     claude,
     codex,
+    providerCoverage: buildProviderCoverage(activeLookup),
     globalSkillsCount,
     globalSkillsThreshold: GLOBAL_SKILLS_THRESHOLD,
     globalSkillsWarning: globalSkillsCount > GLOBAL_SKILLS_THRESHOLD,
@@ -1005,6 +1196,7 @@ export function hasRealDisciplineHeading(soulText: string): boolean {
 interface ActiveBotEntry {
   id: string | null
   name: string
+  agent: string | null
 }
 
 export interface OrcaCliDiscoveryOptions {
@@ -1241,28 +1433,39 @@ export function resetOrcaCliCache(): void {
 export function queryActiveOrcaBots(options?: QueryActiveOrcaBotsOptions): {
   available: boolean
   cliPath?: string
+  entries: ActiveBotEntry[]
   byName: Map<string, ActiveBotEntry>
   nameCounts: Map<string, number>
   byId: Map<string, ActiveBotEntry>
 } {
   const empty = {
     available: false,
+    entries: [] as ActiveBotEntry[],
     byName: new Map<string, ActiveBotEntry>(),
     nameCounts: new Map<string, number>(),
     byId: new Map<string, ActiveBotEntry>()
   }
 
   const addEntry = (
+    entries: ActiveBotEntry[],
     byName: Map<string, ActiveBotEntry>,
     nameCounts: Map<string, number>,
     byId: Map<string, ActiveBotEntry>,
     name: string,
-    id: string | null
+    id: string | null,
+    agent: string | null
   ) => {
-    const rec: ActiveBotEntry = { id, name }
+    const rec: ActiveBotEntry = { id, name, agent }
+    entries.push(rec)
     nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1)
     byName.set(name, rec)
     if (id) byId.set(id, rec)
+  }
+
+  const extractAgent = (rec: Record<string, unknown>): string | null => {
+    const raw = typeof rec.agent === 'string' ? rec.agent : typeof rec.runtime === 'string' ? rec.runtime : null
+    const trimmed = raw?.trim().toLowerCase() ?? ''
+    return trimmed && /^[a-z0-9._-]{1,40}$/.test(trimmed) ? trimmed : null
   }
 
   const useDefaultCache = options === undefined || options.enableCache === true
@@ -1284,20 +1487,21 @@ export function queryActiveOrcaBots(options?: QueryActiveOrcaBotsOptions): {
     try {
       const parsed = JSON.parse(envOverride) as unknown
       if (Array.isArray(parsed)) {
+        const entries: ActiveBotEntry[] = []
         const byName = new Map<string, ActiveBotEntry>()
         const nameCounts = new Map<string, number>()
         const byId = new Map<string, ActiveBotEntry>()
         for (const item of parsed) {
           if (typeof item === 'string' && item.trim()) {
-            addEntry(byName, nameCounts, byId, item.trim(), null)
+            addEntry(entries, byName, nameCounts, byId, item.trim(), null, null)
           } else if (item && typeof item === 'object' && !Array.isArray(item)) {
             const rec = item as Record<string, unknown>
             const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : null
             const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : null
-            if (name) addEntry(byName, nameCounts, byId, name, id)
+            if (name) addEntry(entries, byName, nameCounts, byId, name, id, extractAgent(rec))
           }
         }
-        return { available: true, byName, nameCounts, byId }
+        return { available: true, entries, byName, nameCounts, byId }
       }
     } catch {
       return empty
@@ -1345,6 +1549,7 @@ export function queryActiveOrcaBots(options?: QueryActiveOrcaBotsOptions): {
       const list = Array.isArray(result?.bots) ? result.bots : null
       if (!list) continue
 
+      const entries: ActiveBotEntry[] = []
       const byName = new Map<string, ActiveBotEntry>()
       const nameCounts = new Map<string, number>()
       const byId = new Map<string, ActiveBotEntry>()
@@ -1353,12 +1558,12 @@ export function queryActiveOrcaBots(options?: QueryActiveOrcaBotsOptions): {
         const rec = item as Record<string, unknown>
         const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : null
         const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : null
-        if (name) addEntry(byName, nameCounts, byId, name, id)
+        if (name) addEntry(entries, byName, nameCounts, byId, name, id, extractAgent(rec))
       }
       if (useDefaultCache) {
         cachedVerifiedOrcaCli = { cacheKey, cliPath }
       }
-      return { available: true, byName, nameCounts, byId, cliPath }
+      return { available: true, entries, byName, nameCounts, byId, cliPath }
     } catch {
       // Try next safe candidate within remaining time budget.
     }
@@ -1420,12 +1625,31 @@ function verifiedNodePaths(runtime = resolveMcpNodeRuntime()): string[] {
   return canonical && canonical !== executable ? [executable, canonical] : [executable]
 }
 
+function isStaleHubServerPath(scriptPath: string, currentServerPath: string): boolean {
+  if (path.relative(currentServerPath, scriptPath) === '') return false
+  const normScript = scriptPath.replace(/\\/g, '/')
+  if (/(?:^|\/)(?:local\.)?bots-context-hub\/[^/]+\/mcp\/server\.mjs$/i.test(normScript)) {
+    return true
+  }
+  const normCurrent = currentServerPath.replace(/\\/g, '/')
+  const rootMatch = /^(.+\/(?:local\.)?bots-context-hub)\/[^/]+\/mcp\/server\.mjs$/i.exec(normCurrent)
+  if (rootMatch && normScript.toLowerCase().startsWith(`${rootMatch[1].toLowerCase()}/`) && /\/mcp\/server\.mjs$/i.test(normScript)) {
+    return true
+  }
+  return false
+}
+
 // Orca returns a display string in own[].detail. Never execute it or pass it to the panel.
 export function classifyTools(stdout: string, server: string, verifiedNodes = verifiedNodePaths()): McpAudit {
   const invalid = unknownMcp('invalid_response')
   let response: unknown
   try { response = JSON.parse(stdout) } catch { return invalid }
-  if (!isRecord(response) || response.ok !== true || !isRecord(response.result)) return invalid
+  if (!isRecord(response)) return invalid
+  if (response.ok === false) return unknownMcp('runtime_unavailable')
+  if (response.ok !== true || !isRecord(response.result)) return invalid
+  if (response.result.runtimeId === null && (!Array.isArray(response.result.own) || response.result.own.length === 0)) {
+    return unknownMcp('runtime_unavailable')
+  }
   const { own, inherited, problems } = response.result
   if (!Array.isArray(own) || !Array.isArray(inherited) ||
       ![...own, ...inherited].every(row => isRecord(row) && typeof row.name === 'string' && row.name.trim())) return invalid
@@ -1433,7 +1657,7 @@ export function classifyTools(stdout: string, server: string, verifiedNodes = ve
   const matches = own.filter(row => row.name === serviceName)
   const inheritedHub = inherited.some(row => row.name === serviceName)
   const other: McpAudit = { mcpStatus: 'attached_other_source', issue: 'other_source',
-    serviceName, transport: null, matchesCurrent: null }
+    serviceName, transport: null, matchesCurrent: null, staleHubInstall: false }
   const broken: McpAudit = { ...other, mcpStatus: 'misconfigured', issue: 'invalid_config' }
   if (problems != null && (!isRecord(problems) || Object.keys(problems).length)) {
     return isRecord(problems) && Object.hasOwn(problems, serviceName) ? broken : invalid
@@ -1455,9 +1679,16 @@ export function classifyTools(stdout: string, server: string, verifiedNodes = ve
     return { ...broken, transport: 'stdio', matchesCurrent: false }
   }
   const matchesCurrent = path.relative(server, script) === ''
-  return { ...other, transport: 'stdio', matchesCurrent,
-    mcpStatus: matchesCurrent ? 'attached_current' : 'attached_other_source',
-    issue: matchesCurrent ? null : 'other_source' }
+  if (matchesCurrent) {
+    return { ...other, transport: 'stdio', matchesCurrent: true, staleHubInstall: false,
+      mcpStatus: 'attached_current', issue: null }
+  }
+  if (isStaleHubServerPath(script, server)) {
+    return { ...other, transport: 'stdio', matchesCurrent: false, staleHubInstall: true,
+      mcpStatus: 'attached_stale_version', issue: 'stale_version' }
+  }
+  return { ...other, transport: 'stdio', matchesCurrent: false, staleHubInstall: false,
+    mcpStatus: 'attached_other_source', issue: 'other_source' }
 }
 
 type ToolsRunner = (cli: string, args: string[], timeout: number, env: NodeJS.ProcessEnv) => Promise<string>
@@ -1510,7 +1741,13 @@ export async function probeBotTools(ids: string[], cli: string, server: string, 
       ])
       if (output !== null) audit = classifyTools(output, server, verifiedNodes)
     } catch (err) {
-      audit = unknownMcp(isRecord(err) && err.killed ? 'timeout' : 'unavailable')
+      audit = unknownMcp(
+        isRecord(err) && err.killed
+          ? 'timeout'
+          : isRecord(err) && typeof err.code === 'number' && err.code !== 0
+            ? 'runtime_unavailable'
+            : 'unavailable'
+      )
     } finally {
       clearTimeout(timer)
       results.set(id, audit)
@@ -1583,17 +1820,19 @@ export async function buildLocalCommands(
     if (!status.canGenerateWorkerCliCommand) throw new Error(unavailable)
     return { command: formatWorkerCli(node, server) }
   }
-  if (input?.kind !== 'register' || !Array.isArray(input.botIds) || !input.botIds.length ||
+  if ((input?.kind !== 'register' && input?.kind !== 'reattach') || !Array.isArray(input.botIds) || !input.botIds.length ||
       !input.botIds.every(id => typeof id === 'string' && botIdPattern.test(id))) throw new Error(unavailable)
   const ids = [...new Set(input.botIds)]
   const active = lookup ?? queryActiveOrcaBots()
   if (!active.available || !active.cliPath || !ids.every(id => active.byId.has(id))) throw new Error(unavailable)
-  const current = await probeBotTools(ids, active.cliPath, server, true, options.runTools)
-  const { node, status } = localCommandSupport(server)
-  if (!status.canGenerateRegisterCommand || !ids.every(id => current.get(id)?.mcpStatus === 'missing')) {
+  const { node, verifiedNodes, status } = localCommandSupport(server)
+  const current = await probeBotTools(ids, active.cliPath, server, true, options.runTools, undefined, verifiedNodes)
+  const expectedStatus = input.kind === 'reattach' ? 'attached_stale_version' : 'missing'
+  if (!status.canGenerateRegisterCommand || !ids.every(id => current.get(id)?.mcpStatus === expectedStatus)) {
     throw new Error(unavailable)
   }
-  return { command: ids.map(id => formatBotToolsAddCommand(server, id, node)).join('\n') }
+  const formatter = input.kind === 'reattach' ? formatBotToolsReattachCommand : formatBotToolsAddCommand
+  return { command: ids.map(id => formatter(server, id, node)).join('\n') }
 }
 
 export async function buildComplianceAudit(
@@ -1729,7 +1968,9 @@ export async function buildComplianceAudit(
         hasSkillFile,
         compliant: hasSoulDiscipline && hasSkillFile,
         canGenerateRegisterCommand: status.canGenerateRegisterCommand && activeInOrca
-          && !!resolvedId && mcp.mcpStatus === 'missing'
+          && !!resolvedId && mcp.mcpStatus === 'missing',
+        canGenerateReattachCommand: status.canGenerateRegisterCommand && activeInOrca
+          && !!resolvedId && mcp.mcpStatus === 'attached_stale_version'
       })
     }
     bots.sort((a, b) => {
@@ -1744,7 +1985,9 @@ export async function buildComplianceAudit(
     const mcp = audits.get(botId) ?? unknownMcp('unavailable')
     bots.push({ ...mcp, l1Status: 'unknown', dirName: '', botName: bot.name,
       botId, activeInOrca: true, hasSoulFile: null, hasSoulDiscipline: null, hasSkillFile: null,
-      compliant: null, canGenerateRegisterCommand: status.canGenerateRegisterCommand && mcp.mcpStatus === 'missing' })
+      compliant: null,
+      canGenerateRegisterCommand: status.canGenerateRegisterCommand && mcp.mcpStatus === 'missing',
+      canGenerateReattachCommand: status.canGenerateRegisterCommand && mcp.mcpStatus === 'attached_stale_version' })
   }
   const activeBotsList = bots.filter(b => b.activeInOrca)
 
@@ -1755,6 +1998,9 @@ export async function buildComplianceAudit(
     totalBots: bots.length,
     activeBots: activeBotsList.length,
     compliantBots: bots.filter((b) => b.compliant).length,
+    mcpAttachedCurrent: activeBotsList.filter((b) => b.mcpStatus === 'attached_current').length,
+    mcpStaleVersion: activeBotsList.filter((b) => b.mcpStatus === 'attached_stale_version').length,
+    l1Matched: activeBotsList.filter((b) => b.l1Status === 'matched').length,
     bots,
     commandShellKind,
     refreshedAt: Date.now()
@@ -1954,6 +2200,9 @@ export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
           displayName: formatSkillBotDisplayName(resolvedName, resolvedId, bot.dirName),
           activeInOrca: Boolean(matchedLive) && isUnique,
           profile: bot.profile,
+          expectedSkills: bot.expectedSkills,
+          missingSources: bot.missingSources,
+          profileStatus: bot.profileStatus,
           pendingAction: bot.pendingAction,
           canExitPending: bot.canExitPending,
           retainedSkills: bot.retainedSkills,
@@ -1974,6 +2223,29 @@ export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
       )
     })
 
+    const activeBotRefsBySkill = new Map<string, string[]>()
+    for (const bot of bots) {
+      if (!bot.activeInOrca) continue
+      for (const managed of bot.managedSkills) {
+        const list = activeBotRefsBySkill.get(managed.skillId) ?? []
+        if (!list.includes(bot.botName)) list.push(bot.botName)
+        activeBotRefsBySkill.set(managed.skillId, list)
+      }
+    }
+    const profileRefsBySkill = new Map<string, string[]>()
+    for (const [profileName, skillIds] of Object.entries(inv.profiles)) {
+      for (const skillId of skillIds) {
+        const list = profileRefsBySkill.get(skillId) ?? []
+        if (!list.includes(profileName)) list.push(profileName)
+        profileRefsBySkill.set(skillId, list)
+      }
+    }
+    const globalSkills = inv.globalSkills.map((skill) => ({
+      ...skill,
+      referencedByBots: activeBotRefsBySkill.get(skill.skillId) ?? [],
+      referencedByProfiles: profileRefsBySkill.get(skill.skillId) ?? []
+    }))
+
     return {
       paths: inv.paths,
       vaultManifestRevision: inv.vaultManifestRevision,
@@ -1989,7 +2261,7 @@ export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
       vaultEstimatedTokens: inv.vaultEstimatedTokens,
       savedEstimatedTokens: inv.savedEstimatedTokens,
       categoryCounts: inv.categoryCounts,
-      globalSkills: inv.globalSkills,
+      globalSkills,
       vaultSkills: inv.vaultSkills,
       profiles: inv.profiles,
       activeBotCheckAvailable: activeLookup.available,

@@ -79,6 +79,7 @@ const PROFILE_LABELS: Record<string, string> = {
 
 const ALL_SCOPES_VALUE = 'all'
 const SCOPE_PREFIX = 'scope:'
+const UNSELECTED_PROFILE = '__unselected__'
 const ENTRIES_PAGE_SIZE = 50
 const PREVIEW_PAGE_CHARS = 2400
 
@@ -118,6 +119,7 @@ const selectedSection = atom<string>('all')
 const pageHistory = atom<number[]>([0])
 const handleBoxOpen = atom<boolean>(false)
 const selectedMountIds = atom<string[]>([])
+const selectedReattachIds = atom<string[]>([])
 const localCommand = atom<{ kind: LocalCommandRequest['kind']; code: string } | null>(null)
 const commandLoading = atom<boolean>(false)
 const commandError = atom<string | null>(null)
@@ -147,7 +149,7 @@ const selectedArchiveIds = atom<string[]>([])
 const pendingArchivePreview = atom<SkillArchivePreview | null>(null)
 const pendingRestorePreview = atom<SkillRestorePreview | null>(null)
 const selectedProjectionBotHandle = atom<string>('')
-const selectedProjectionProfile = atom<string>('builder')
+const selectedProjectionProfile = atom<string>('')
 const pendingProjectionPreview = atom<SkillProjectionPreview | null>(null)
 const pendingClearPreview = atom<SkillClearProjectionPreview | null>(null)
 const pendingMaintenance = atom<SkillMaintenancePreview | null>(null)
@@ -351,6 +353,11 @@ function selectMountIds(ids: string[]): void {
   set(selectedMountIds, ids)
 }
 
+function selectReattachIds(ids: string[]): void {
+  clearLocalCommand()
+  set(selectedReattachIds, ids)
+}
+
 async function showLocalCommand(input: LocalCommandRequest): Promise<void> {
   clearLocalCommand()
   const seq = commandSeq
@@ -367,6 +374,7 @@ async function showLocalCommand(input: LocalCommandRequest): Promise<void> {
 
 async function loadComplianceAudit(refresh = true): Promise<void> {
   selectMountIds([])
+  selectReattachIds([])
   set(complianceAtom, null)
   const seq = ++complianceSeq
   set(complianceLoading, true)
@@ -464,19 +472,23 @@ async function loadSkillInventory(): Promise<void> {
     set(selectedArchiveIds, filteredSelected)
 
     const activeBots = inv.activeBotCheckAvailable ? inv.bots.filter((b) => b.activeInOrca) : []
+    const profileKeys = Object.keys(inv.profiles)
+    const savedProfileFor = (bot: SkillGovernanceInventory['bots'][number] | undefined): string =>
+      bot?.profile && profileKeys.includes(bot.profile) ? bot.profile : ''
+
     const curBotHandle = read(selectedProjectionBotHandle)
+    const curProfile = read(selectedProjectionProfile)
     if (activeBots.length > 0) {
-      if (!curBotHandle || !activeBots.some((b) => b.botHandle === curBotHandle)) {
+      const existingBot = activeBots.find((b) => b.botHandle === curBotHandle)
+      if (!existingBot) {
         set(selectedProjectionBotHandle, activeBots[0].botHandle)
+        set(selectedProjectionProfile, savedProfileFor(activeBots[0]))
+      } else if (curProfile && !profileKeys.includes(curProfile)) {
+        set(selectedProjectionProfile, savedProfileFor(existingBot))
       }
     } else {
       set(selectedProjectionBotHandle, '')
-    }
-
-    const profileKeys = Object.keys(inv.profiles)
-    const curProfile = read(selectedProjectionProfile)
-    if (profileKeys.length > 0 && !profileKeys.includes(curProfile)) {
-      set(selectedProjectionProfile, profileKeys[0])
+      set(selectedProjectionProfile, '')
     }
   } catch (err) {
     if (seq !== skillsSeq) return
@@ -501,9 +513,33 @@ function selectArchiveGroup(ids: string[], selected: boolean): void {
   set(selectedArchiveIds, [...next])
 }
 
+function getGlobalSkillReferences(
+  inv: SkillGovernanceInventory,
+  skill: SkillGovernanceInventory['globalSkills'][number]
+): { bots: string[]; profiles: string[]; referenced: boolean } {
+  const bots =
+    Array.isArray(skill.referencedByBots)
+      ? skill.referencedByBots
+      : inv.bots
+          .filter((b) => b.activeInOrca && b.managedSkills.some((m) => m.skillId === skill.skillId))
+          .map((b) => b.botName)
+  const profiles =
+    Array.isArray(skill.referencedByProfiles)
+      ? skill.referencedByProfiles
+      : Object.entries(inv.profiles)
+          .filter(([, ids]) => ids.includes(skill.skillId))
+          .map(([name]) => name)
+  return { bots, profiles, referenced: bots.length > 0 || profiles.length > 0 }
+}
+
 function applyArchiveQuickFilter(inv: SkillGovernanceInventory, mode: 'low-freq-orca' | 'excess'): void {
   if (mode === 'low-freq-orca') {
-    selectArchiveGroup(inv.globalSkills.filter(s => LOW_FREQ_ORCA_SKILL_IDS.has(s.skillId)).map(s => s.skillId), true)
+    selectArchiveGroup(
+      inv.globalSkills
+        .filter((s) => LOW_FREQ_ORCA_SKILL_IDS.has(s.skillId) && !getGlobalSkillReferences(inv, s).referenced)
+        .map((s) => s.skillId),
+      true
+    )
     return
   }
   const excessCount = Math.max(0, inv.globalCount - inv.healthyLimit)
@@ -516,7 +552,7 @@ function applyArchiveQuickFilter(inv: SkillGovernanceInventory, mode: 'low-freq-
     return 99
   }
   const candidates = inv.globalSkills
-    .filter((s) => s.category !== 'bot-discipline')
+    .filter((s) => s.category !== 'bot-discipline' && !getGlobalSkillReferences(inv, s).referenced)
     .slice()
     .sort((a, b) => {
       const diff = priority(a.category, a.skillId) - priority(b.category, b.skillId)
@@ -1246,20 +1282,54 @@ function renderHubTab() {
 }
 
 const freshnessLabels: Record<ProviderUsageSummary['freshnessStatus'], string> = {
-  fresh: '扫描新鲜', stale_24h: '快照已超过 24 小时', stale_48h: '快照已超过 48 小时',
-  scan_error: '最近扫描出错', scan_disabled: '用量扫描已关闭', missing: '快照不存在',
-  read_error: '快照读取失败', invalid_format: '快照格式异常', future_timestamp: '时间戳在未来，请检查系统时间',
+  fresh: '扫描新鲜',
+  source_newer_than_snapshot: '源会话有新活动，快照未刷新',
+  stale_24h: '快照已超过 24 小时',
+  stale_48h: '快照已超过 48 小时',
+  scan_error: '最近扫描出错',
+  scan_disabled: '用量扫描已关闭',
+  missing: '快照不存在',
+  read_error: '快照读取失败',
+  invalid_format: '快照格式异常',
+  future_timestamp: '时间戳在未来，请检查系统时间',
   no_recent_activity: '扫描新鲜，未见近期活动'
+}
+
+function formatScanAge(minutes: number | null | undefined): string {
+  if (minutes == null || !Number.isFinite(minutes) || minutes < 0) return '—'
+  if (minutes < 1) return '<1 分钟前'
+  if (minutes < 60) return `${Math.round(minutes)} 分钟前`
+  return `${(minutes / 60).toFixed(1)} 小时前`
+}
+
+function formatDurationMinutes(minutes: number | null | undefined): string {
+  if (minutes == null || !Number.isFinite(minutes) || minutes < 0) return '—'
+  if (minutes < 60) return `${Math.round(minutes)} 分钟`
+  return `${(minutes / 60).toFixed(1)} 小时`
 }
 
 function renderProviderCard(summary: ProviderUsageSummary, label: string) {
   const status = summary.freshnessStatus
   const fallback = summary.freshnessSource === 'fileMtimeMs'
   const labelText = fallback ? freshnessLabels[status].replace('扫描新鲜', '文件近期更新') : freshnessLabels[status]
-  const time = (ms: number | null) => ms == null ? '—' : new Date(ms).toLocaleString()
+  const time = (ms: number | null | undefined) => ms == null ? '—' : new Date(ms).toLocaleString()
+  const scanAgeMinutes = summary.scanAgeMinutes ?? (
+    summary.freshnessAgeMs != null && summary.freshnessAgeMs >= 0
+      ? Math.round(summary.freshnessAgeMs / 60000)
+      : null
+  )
   const items = [
     { label: '扫描开始', value: time(summary.lastScanStartedAt) },
     { label: '扫描完成', value: time(summary.lastScanCompletedAt) },
+    { label: '扫描距今', value: formatScanAge(scanAgeMinutes) },
+    ...(summary.sourceLatestMtimeMs != null
+      ? [{
+          label: '源会话最近活动',
+          value: summary.sourceNewerThanSnapshot && summary.sourceLagMinutes != null
+            ? `${time(summary.sourceLatestMtimeMs)}（领先快照 ${formatDurationMinutes(summary.sourceLagMinutes)}）`
+            : time(summary.sourceLatestMtimeMs)
+        }]
+      : []),
     { label: fallback ? '文件修改时间（回退依据）' : '文件修改时间', value: time(summary.fileMtimeMs) },
     { label: '全部覆盖', value: summary.overallFirstDate ? `${summary.overallFirstDate} 至 ${summary.overallLastDate}` : '—' },
     { label: '近窗有记录日期', value: summary.windowDates.join('、') || '—' },
@@ -1386,7 +1456,29 @@ function renderMetricsTab() {
               usage.l3.status === 'snapshot_unstable' ? '数据库或回滚日志暂不稳定，未取得快照，请稍后刷新。' :
               usage.l3.status === 'budget_exceeded' ? '统计超过只读预算，未展示部分结果' : 'L3 读取失败'}</Text>}
           </Card>
-          <Text size="xs">刷新仅重读本地快照。请从 Orca 原生用量入口触发采集，再刷新此面板。</Text>
+          <Row justify="between" align="center">
+            <Text muted size="xs">本地快照与覆盖说明</Text>
+            {usage.refreshedAt > 0 ? <RelativeTime at={usage.refreshedAt} muted /> : null}
+          </Row>
+          {usage.providerCoverage?.available ? (
+            <Callout
+              tone={usage.providerCoverage.uncoveredBots > 0 ? 'warning' : 'success'}
+              title={
+                usage.providerCoverage.uncoveredBots > 0
+                  ? `Provider 覆盖盲区 · 已覆盖 ${usage.providerCoverage.coveredBots}/${usage.providerCoverage.totalActiveBots} 个活跃 Bot`
+                  : `Provider 覆盖完整 · ${usage.providerCoverage.coveredBots}/${usage.providerCoverage.totalActiveBots} 个活跃 Bot`
+              }
+            >
+              <Text size="xs">
+                {usage.providerCoverage.uncoveredBots > 0
+                  ? `已覆盖：${usage.providerCoverage.coveredByProvider.map((p) => `${p.provider} ${p.count}`).join('、') || '无'}；未覆盖：${usage.providerCoverage.uncoveredByProvider.map((p) => `${p.provider} ${p.count}`).join('、')}（Orca 本地聚合文件不含这些运行时）。`
+                  : `已覆盖活跃运行时：${usage.providerCoverage.coveredByProvider.map((p) => `${p.provider} ${p.count}`).join('、') || '无'}。`}
+              </Text>
+            </Callout>
+          ) : null}
+          <Text size="xs" muted>
+            本页读取本机全量本地聚合文件，与 Orca 原生页默认 scope=orca 过滤及 Codex cachedInputTokens 包含口径可能存在差异。刷新仅重读本地快照，请从 Orca 原生用量入口触发采集。
+          </Text>
           {renderProviderCard(usage.claude, 'Claude 用量与缓存')}
           {renderProviderCard(usage.codex, 'Codex 用量与缓存')}
         </Stack>
@@ -1396,8 +1488,12 @@ function renderMetricsTab() {
 }
 
 const mcpLabels: Record<BotComplianceItem['mcpStatus'], string> = {
-  attached_current: '已挂载当前包', attached_other_source: '其他来源，请人工检查',
-  misconfigured: '配置异常，请人工检查', missing: '缺失', unknown: '未知，请人工检查'
+  attached_current: '已挂载当前包',
+  attached_stale_version: '已挂载旧版插件，可升级重挂',
+  attached_other_source: '其他来源，请人工检查',
+  misconfigured: '配置异常，请人工检查',
+  missing: '缺失',
+  unknown: '未知，请人工检查'
 }
 const l1Labels: Record<BotComplianceItem['l1Status'], string> = {
   matched: '受管且匹配', manual_only: '仅手动安装', drifted: '投影漂移', missing: '缺失', unknown: '未知'
@@ -1414,15 +1510,28 @@ function renderComplianceTab() {
   const filter = read(complianceFilter)
   const diskHints = audit.bots.filter(bot => bot.issue === 'unknown_with_disk_config').length
   const active = audit.activeBotCheckAvailable ? audit.bots.filter(bot => bot.activeInOrca) : []
+  const mcpAttachedCurrentCount = audit.mcpAttachedCurrent ?? active.filter(bot => bot.mcpStatus === 'attached_current').length
+  const mcpStaleCount = audit.mcpStaleVersion ?? active.filter(bot => bot.mcpStatus === 'attached_stale_version').length
+  const l1MatchedCount = audit.l1Matched ?? active.filter(bot => bot.l1Status === 'matched').length
   const visible = active.filter(bot => {
-    const mcp = bot.mcpStatus === 'missing'
-    const l1 = bot.l1Status === 'missing'
-    return filter === 'all' || (filter === 'mcp' ? mcp : filter === 'l1' ? l1 : mcp || l1)
+    const missingMcp = bot.mcpStatus === 'missing'
+    const staleMcp = bot.mcpStatus === 'attached_stale_version'
+    const l1Missing = bot.l1Status === 'missing'
+    if (filter === 'all') return true
+    if (filter === 'mcp') return missingMcp || staleMcp
+    if (filter === 'stale') return staleMcp
+    if (filter === 'l1') return l1Missing
+    return missingMcp || staleMcp || l1Missing
   })
   const candidates = audit.nodeMeetsRequirement && audit.canGenerateRegisterCommand
     ? active.filter(bot => bot.botId && bot.mcpStatus === 'missing' && bot.canGenerateRegisterCommand) : []
+  const reattachCandidates = audit.nodeMeetsRequirement && audit.canGenerateRegisterCommand
+    ? active.filter(bot => bot.botId && bot.mcpStatus === 'attached_stale_version' && (bot.canGenerateReattachCommand ?? true))
+    : []
   const selected = read(selectedMountIds)
   const targets = candidates.map(getComplianceBotKey).filter(id => selected.includes(id))
+  const selectedReattach = read(selectedReattachIds)
+  const reattachTargets = reattachCandidates.map(getComplianceBotKey).filter(id => selectedReattach.includes(id))
   const local = read(localCommand)
   const loading = read(commandLoading)
   const inventory = read(skillsInventoryAtom)
@@ -1446,34 +1555,62 @@ function renderComplianceTab() {
         </Stack>
       </Card>
       {read(commandError) ? <Callout tone="warning" title="无法生成命令"><Text size="xs">{read(commandError)}</Text></Callout> : null}
-      <Card title={`MCP 与 L1 核验 · 活跃 ${active.length}`} description="SOUL 纪律标题仅作提醒，不影响接入资格。">
+      <Card title={`MCP 与 L1 核验 · 活跃 ${active.length}`} description="L1 以受管技能包指纹匹配为准；插件升级后可勾选旧版挂载 Bot 生成重挂命令。">
         <Stack gap="sm">
           {!audit.activeBotCheckAvailable ? (
             <Callout tone="warning" title="无法获取本机活跃 Bot 清单">
               {diskHints ? <Text size="xs">{`${diskHints} 个目录发现私有配置，运行态未知`}</Text> : null}
               <Button size="xs" onPress={() => void loadComplianceAudit()}>重新检查 Bot 清单</Button>
             </Callout>
-          ) : null}
+          ) : (
+            <KeyValue
+              label="合规核验总览"
+              items={[
+                { label: '活跃 Bot', value: String(active.length) },
+                { label: 'MCP 已挂当前版', value: `${mcpAttachedCurrentCount} / ${active.length}` },
+                { label: 'L1 受管且匹配', value: `${l1MatchedCount} / ${active.length}` },
+                ...(mcpStaleCount > 0 ? [{ label: 'MCP 旧版待升级', value: String(mcpStaleCount) }] : [])
+              ]}
+            />
+          )}
           <Select label="接入筛选" value={filter} onChange={val => set(complianceFilter, val)}
-            options={[{ value: 'all', label: '全部活跃' }, { value: 'mcp', label: '缺 MCP' },
-              { value: 'l1', label: '缺 L1' }, { value: 'either', label: '缺任一' }]} />
+            options={[
+              { value: 'all', label: '全部活跃' },
+              { value: 'mcp', label: '缺 MCP / 旧版待升级' },
+              { value: 'stale', label: '仅旧版待升级' },
+              { value: 'l1', label: '缺 L1' },
+              { value: 'either', label: '缺任一' }
+            ]} />
           {!visible.length ? <Text size="xs">没有符合筛选条件的活跃 Bot</Text> : null}
           {visible.map(bot => {
             const id = getComplianceBotKey(bot)
             const checked = selected.includes(id)
+            const reattachChecked = selectedReattach.includes(id)
             const target = inventory?.activeBotCheckAvailable && bot.botId && bot.l1Status === 'missing'
               ? inventory.bots.find(b => b.activeInOrca && b.botId === bot.botId && b.dirName === bot.dirName)
               : null
+            const mcpDisplay =
+              bot.issue === 'unknown_with_disk_config'
+                ? '发现私有配置，运行态未知，请人工检查'
+                : bot.issue === 'runtime_unavailable'
+                  ? '运行时/CLI 暂不可用，请稍后刷新'
+                  : `${mcpLabels[bot.mcpStatus]}${bot.issue === 'timeout' ? '（超时）' : ''}`
             return (
               <Stack key={id} gap="xs">
                 <Text weight="semibold" size="sm">{formatComplianceBotLabel(bot)}</Text>
-                <Text size="xs">{`MCP · ${bot.issue === 'unknown_with_disk_config' ? '发现私有配置，运行态未知，请人工检查' : mcpLabels[bot.mcpStatus]}${bot.issue === 'timeout' ? '（超时）' : ''}`}</Text>
-                <Text size="xs">{`L1 · ${l1Labels[bot.l1Status]} · ${!bot.dirName ? '无唯一磁盘目录，SOUL 未知' : bot.hasSoulDiscipline ? 'SOUL 已含纪律标题' : 'SOUL 缺纪律标题'}`}</Text>
+                <Text size="xs">{`MCP · ${mcpDisplay}`}</Text>
+                <Text size="xs">{`L1 · ${l1Labels[bot.l1Status]}`}</Text>
                 <Row gap="xs" wrap>
                   {candidates.includes(bot) ? (
                     <Button size="xs" variant="outline" onPress={() =>
                       selectMountIds(checked ? selected.filter(key => key !== id) : [...selected, id])}>
                       {`${checked ? '取消' : '选择'}接入 · ${id}`}
+                    </Button>
+                  ) : null}
+                  {reattachCandidates.includes(bot) ? (
+                    <Button size="xs" variant="outline" onPress={() =>
+                      selectReattachIds(reattachChecked ? selectedReattach.filter(key => key !== id) : [...selectedReattach, id])}>
+                      {`${reattachChecked ? '取消' : '选择'}升级重挂 · ${id}`}
                     </Button>
                   ) : null}
                   {target ? (
@@ -1503,6 +1640,19 @@ function renderComplianceTab() {
           {targets.length ? <Button size="xs" variant="ghost" onPress={() => selectMountIds([])}>清空接入选择</Button> : null}
         </Stack>
       </Card>
+      {reattachCandidates.length > 0 || reattachTargets.length > 0 ? (
+        <Card title={`升级重挂命令 (${reattachTargets.length})`} description="先 rm 旧版 bots-context-hub 再 add 当前版，仅限已选旧版挂载的活跃 Bot。">
+          <Stack gap="xs">
+            {reattachTargets.length ? (
+              <Button size="xs" disabled={loading} onPress={() => void showLocalCommand({ kind: 'reattach', botIds: reattachTargets })}>
+                查看升级重挂命令（仅用于本机复制）
+              </Button>
+            ) : <Text size="xs">尚未选择待升级重挂的 Bot</Text>}
+            {local?.kind === 'reattach' ? <CodeView code={local.code} language="sh" label="orca bot tools rm + add 升级重挂命令" wrap /> : null}
+            {reattachTargets.length ? <Button size="xs" variant="ghost" onPress={() => selectReattachIds([])}>清空升级选择</Button> : null}
+          </Stack>
+        </Card>
+      ) : null}
     </Stack>
   )
 }
@@ -1540,7 +1690,39 @@ function renderSkillGovernanceTab() {
     activeBots.find((b) => b.botHandle === projBotHandle) ?? activeBots[0] ?? null
   const effectiveBotHandle = selectedBotObj?.botHandle ?? ''
   const profileKeys = inv ? Object.keys(inv.profiles) : []
-  const effectiveProfile = profileKeys.includes(projProfile) ? projProfile : profileKeys[0] ?? ''
+  const effectiveProfile = profileKeys.includes(projProfile) ? projProfile : ''
+  const availableSourceIds = new Set([
+    ...(inv?.globalSkills ?? []).map((s) => s.skillId),
+    ...(inv?.vaultSkills ?? []).map((s) => s.skillId)
+  ])
+  const selectedProfileExpected = inv && effectiveProfile ? inv.profiles[effectiveProfile] ?? [] : []
+  const selectedProfileMissing = selectedProfileExpected.filter((id) => !availableSourceIds.has(id))
+  const selectedProfileAvailable = selectedProfileExpected.filter((id) => availableSourceIds.has(id))
+  const botExpectedSkills =
+    selectedBotObj?.expectedSkills ??
+    (inv && selectedBotObj?.profile && Object.hasOwn(inv.profiles, selectedBotObj.profile)
+      ? inv.profiles[selectedBotObj.profile]
+      : [])
+  const botMissingSources =
+    selectedBotObj?.missingSources ??
+    botExpectedSkills.filter((id) => !availableSourceIds.has(id))
+  const botProfileStatus =
+    selectedBotObj?.profileStatus ??
+    (!selectedBotObj?.profile
+      ? 'unassigned'
+      : botMissingSources.length > 0
+        ? 'partial_missing_sources'
+        : 'complete')
+  const referencedSelectedInPreview = archivePreview && inv
+    ? archivePreview.toArchive
+        .map((item) => {
+          const skill = inv.globalSkills.find((s) => s.skillId === item.skillId)
+          if (!skill) return null
+          const refs = getGlobalSkillReferences(inv, skill)
+          return refs.referenced ? item.skillId : null
+        })
+        .filter((id): id is string => id !== null)
+    : []
 
   const healthBadgeTone =
     !inv
@@ -1657,7 +1839,9 @@ function renderSkillGovernanceTab() {
                 onChange={val => set(archivePrefix, val)} />
               <Row gap="xs" wrap>
                 {['pstack-principle', 'pstack-workflow', 'orca-bundled'].map(group => {
-                  const ids = inv.globalSkills.filter(s => s.category === group).map(s => s.skillId)
+                  const ids = inv.globalSkills
+                    .filter(s => s.category === group && !getGlobalSkillReferences(inv, s).referenced)
+                    .map(s => s.skillId)
                   const all = ids.length > 0 && ids.every(id => selected.has(id))
                   return (
                     <Button key={group} size="xs" variant="outline" disabled={busy || !ids.length}
@@ -1666,8 +1850,11 @@ function renderSkillGovernanceTab() {
                     </Button>
                   )
                 })}
-                <Button size="xs" variant="outline" disabled={busy || !visible.length}
-                  onPress={() => selectArchiveGroup(visible.map(s => s.skillId), true)}>
+                <Button size="xs" variant="outline" disabled={busy || !visible.some(s => !getGlobalSkillReferences(inv, s).referenced)}
+                  onPress={() => selectArchiveGroup(
+                    visible.filter(s => !getGlobalSkillReferences(inv, s).referenced).map(s => s.skillId),
+                    true
+                  )}>
                   全选当前筛选结果
                 </Button>
                 <Button
@@ -1704,17 +1891,22 @@ function renderSkillGovernanceTab() {
                 <List label="全局技能列表">
                   {visible.map((skill) => {
                     const isSelected = selectedIds.includes(skill.skillId)
+                    const refs = getGlobalSkillReferences(inv, skill)
+                    const refNotes = [
+                      refs.bots.length ? `活跃 Bot 投影：${refs.bots.join('、')}` : '',
+                      refs.profiles.length ? `Profile 引用：${refs.profiles.join('、')}` : ''
+                    ].filter(Boolean)
                     return (
                       <ListItem
                         key={skill.skillId}
                         icon="file-text"
                         title={skill.skillId}
-                        description={`${CATEGORY_LABELS[skill.category]} · ~${skill.estimatedMetadataTokens} tok · ${skill.sectionCount} 节${skill.aliasCount > 0 ? ` · ${skill.aliasCount} 个别名链接` : ''}`}
+                        description={`${CATEGORY_LABELS[skill.category]} · ~${skill.estimatedMetadataTokens} tok · ${skill.sectionCount} 节${skill.aliasCount > 0 ? ` · ${skill.aliasCount} 个别名链接` : ''}${refNotes.length ? ` · ${refNotes.join('；')}` : ''}`}
                         current={isSelected}
                         onPress={() => selectArchiveGroup([skill.skillId], !isSelected)}
                       >
-                        <Badge tone={isSelected ? 'accent' : 'neutral'}>
-                          {isSelected ? '已选' : CATEGORY_LABELS[skill.category]}
+                        <Badge tone={isSelected ? 'accent' : refs.referenced ? 'warning' : 'neutral'}>
+                          {isSelected ? (refs.referenced ? '已选（受引用）' : '已选') : refs.referenced ? '受引用保护' : CATEGORY_LABELS[skill.category]}
                         </Badge>
                       </ListItem>
                     )
@@ -1745,6 +1937,11 @@ function renderSkillGovernanceTab() {
                     {archivePreview.toArchive.length > 0 ? (
                       <Text size="xs">
                         {archivePreview.toArchive.map((i) => `${i.skillId}${i.cleanupOnly ? '（只清扫私有副本）' : ''}`).join('、')}
+                      </Text>
+                    ) : null}
+                    {referencedSelectedInPreview.length > 0 ? (
+                      <Text size="xs">
+                        {`引用保护提醒：包含被活跃 Bot 投影或角色 Profile 引用的技能（${referencedSelectedInPreview.join('、')}），请确认是否仍要归档至 Vault。`}
                       </Text>
                     ) : null}
                     {archivePreview.conflicts.length > 0 ? (
@@ -1898,23 +2095,43 @@ function renderSkillGovernanceTab() {
                     disabled={busy}
                     onChange={(val) => {
                       set(selectedProjectionBotHandle, val)
+                      const nextBot = activeBots.find((b) => b.botHandle === val)
+                      const nextProfile = nextBot?.profile && profileKeys.includes(nextBot.profile) ? nextBot.profile : ''
+                      set(selectedProjectionProfile, nextProfile)
                       invalidatePendingSkillPreviews()
                     }}
                   />
 
                   <Select
                     label="角色 Profile 模板"
-                    value={effectiveProfile}
-                    options={profileKeys.map((key) => ({
-                      value: key,
-                      label: Object.hasOwn(PROFILE_LABELS, key) ? PROFILE_LABELS[key] : key
-                    }))}
+                    value={effectiveProfile || UNSELECTED_PROFILE}
+                    options={[
+                      { value: UNSELECTED_PROFILE, label: '请选择角色 Profile（未预选）' },
+                      ...profileKeys.map((key) => ({
+                        value: key,
+                        label: Object.hasOwn(PROFILE_LABELS, key) ? PROFILE_LABELS[key] : key
+                      }))
+                    ]}
                     disabled={busy}
                     onChange={(val) => {
-                      set(selectedProjectionProfile, val)
+                      set(selectedProjectionProfile, val === UNSELECTED_PROFILE ? '' : val)
                       invalidatePendingSkillPreviews()
                     }}
                   />
+
+                  {!effectiveProfile ? (
+                    <Text muted size="xs">
+                      当前 Bot 尚未预选角色 Profile，请先选择模板后再预览投影 Diff。
+                    </Text>
+                  ) : null}
+
+                  {effectiveProfile && selectedProfileMissing.length > 0 ? (
+                    <Callout tone="warning" title={`所选 Profile 缺源 · ${effectiveProfile} (${selectedProfileAvailable.length}/${selectedProfileExpected.length})`}>
+                      <Text size="xs">
+                        {`缺失技能源：${selectedProfileMissing.join('、')}；可用源：${selectedProfileAvailable.join('、') || '无'}。`}
+                      </Text>
+                    </Callout>
+                  ) : null}
 
                   {selectedBotObj ? (
                     <KeyValue
@@ -1923,6 +2140,15 @@ function renderSkillGovernanceTab() {
                         { label: '目标 Bot', value: selectedBotObj.botName },
                         { label: '稳定标识 / 目录', value: `${selectedBotObj.botId} · ${selectedBotObj.dirName}` },
                         { label: '当前 Profile', value: selectedBotObj.profile ?? '未应用' },
+                        {
+                          label: 'Profile 覆盖与缺口',
+                          value:
+                            botProfileStatus === 'unassigned'
+                              ? '未分配'
+                              : botProfileStatus === 'complete'
+                                ? `完整 (${botExpectedSkills.length}/${botExpectedSkills.length})`
+                                : `缺源 (${botExpectedSkills.length - botMissingSources.length}/${botExpectedSkills.length}，缺失：${botMissingSources.join('、')})`
+                        },
                         {
                           label: '受管投影技能',
                           value:
@@ -1945,8 +2171,13 @@ function renderSkillGovernanceTab() {
                     <Button
                       size="xs"
                       variant="outline"
-                      disabled={busy || !effectiveBotHandle || !effectiveProfile || selectedBotObj?.pendingAction === 'clear_projection'}
-                      onPress={() => void requestProjectionPreview(effectiveBotHandle, effectiveProfile)}
+                      disabled={
+                        busy ||
+                        !effectiveBotHandle ||
+                        (!effectiveProfile && selectedBotObj?.pendingAction !== 'projection') ||
+                        selectedBotObj?.pendingAction === 'clear_projection'
+                      }
+                      onPress={() => void requestProjectionPreview(effectiveBotHandle, effectiveProfile || (selectedBotObj?.profile ?? 'group-common'))}
                     >
                       {selectedBotObj?.pendingAction === 'projection' ? '预览续做投影' : '预览投影 Diff'}
                     </Button>
@@ -2070,6 +2301,12 @@ export default function Panel() {
           invalidatePendingSkillPreviews()
           clearLocalCommand()
           set(activeTab, val)
+          if (val === 'metrics' && !read(usageLoading)) {
+            const cur = read(usageAtom)
+            if (!cur || Date.now() - cur.refreshedAt > 60_000) {
+              void loadUsageMetrics()
+            }
+          }
         }}
       >
         <Tab value="hub" label="上下文与 SSOT" icon="database">

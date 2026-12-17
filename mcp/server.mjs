@@ -33,7 +33,7 @@ import {
 
 export const SERVER_INFO = {
   name: 'bots-context-hub',
-  version: '0.3.0'
+  version: '0.4.0'
 }
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2024-11-05']
@@ -86,7 +86,7 @@ export const TOOLS = [
   {
     name: 'ctx_get',
     description:
-      'Fetch content from a ctx://<scope>/<key> handle by 1-based section integer, heading keyword string, or character offset with hard output budget truncation.',
+      'Fetch content from a ctx://<scope>/<key> handle by 1-based section integer, heading keyword string, or character offset with hard output budget truncation (max 16 KiB UTF-8 bytes per call; ~5,400 pure CJK / ~10,700 mixed Chinese-Markdown chars).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -100,7 +100,7 @@ export const TOOLS = [
           type: 'integer',
           minimum: 1,
           maximum: HARD_MAX_CHARS,
-          description: `Maximum characters to return (default ${DEFAULT_MAX_CHARS}, hard cap ${HARD_MAX_CHARS}).`
+          description: `Maximum characters to return (default ${DEFAULT_MAX_CHARS}, hard cap ${HARD_MAX_CHARS}; also capped at 16 KiB UTF-8 bytes, ~5,400 pure CJK / ~10,700 mixed Chinese-Markdown chars).`
         }
       },
       required: ['handle'],
@@ -110,13 +110,14 @@ export const TOOLS = [
   {
     name: 'ctx_search',
     description:
-      'Search across stored context documents (FTS5 + literal CJK/symbol search with deduplication and exact-match priority), returning handles, section hints, and <= 400 char snippets.',
+      'Search across stored context documents (FTS5 + multi-word AND literal CJK/substring/handle search with exact-handle and relevance priority and pagination), returning handles, section hints, and <= 400 char snippets.',
     inputSchema: {
       type: 'object',
       properties: {
         scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Optional scope filter.' },
-        query: { type: 'string', minLength: 1, maxLength: MAX_QUERY_CHARS, description: 'Search query (supports Chinese, English, punctuation, slashes).' },
-        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum hits to return (default 10).' }
+        query: { type: 'string', minLength: 1, maxLength: MAX_QUERY_CHARS, description: 'Search query (supports Chinese multi-word, English substrings, punctuation, slashes, ctx:// handles).' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum hits to return (default 10).' },
+        offset: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: 'Optional pagination offset (default 0).' }
       },
       required: ['query'],
       additionalProperties: false
@@ -124,12 +125,12 @@ export const TOOLS = [
   },
   {
     name: 'ctx_ssot_get',
-    description: 'Read the Single Source of Truth (SSOT) record for a scope (version, goal, decisions, constraints, open_questions, updated_at).',
+    description: 'Read the Single Source of Truth (SSOT) record for a scope (version, goal, decisions, constraints, open_questions, per-list pagination metadata, updated_at). Default view prioritizes latest entries.',
     inputSchema: {
       type: 'object',
       properties: {
         scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Target scope name.' },
-        list_offset: { type: 'integer', minimum: 0, description: 'Optional list slice offset for large SSOT arrays.' },
+        list_offset: { type: 'integer', minimum: 0, description: 'Optional forward list slice offset for paginating large SSOT arrays.' },
         list_limit: { type: 'integer', minimum: 1, maximum: MAX_SSOT_LIST_ITEMS, description: 'Optional list slice limit.' }
       },
       required: ['scope'],
@@ -189,6 +190,12 @@ export const TOOLS = [
           minimum: 1,
           maximum: 10,
           description: 'Maximum hits to return (default 5, max 10).'
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          maximum: Number.MAX_SAFE_INTEGER,
+          description: 'Optional pagination offset (default 0).'
         }
       },
       required: ['query'],
@@ -326,10 +333,50 @@ function buildSanitizedContextToolError(toolErr) {
   if (code === 'SECTION_NOT_FOUND' && safeContextLabel(details.section, MAX_QUERY_CHARS)) {
     payload.section = details.section
   }
-  for (const key of [...SKILL_TOOL_NUMERIC_DETAILS, 'expected_version', 'current_version']) {
+  for (const key of [...SKILL_TOOL_NUMERIC_DETAILS, 'expected_version', 'current_version', 'scope_total_entries']) {
     if (Number.isSafeInteger(details[key]) && details[key] >= 0) payload[key] = details[key]
   }
+  if (code === 'NOT_FOUND') {
+    if (Array.isArray(details.available_handles)) {
+      payload.available_handles = details.available_handles
+        .filter((h) => safeContextHandle(h))
+        .slice(0, 5)
+    }
+    if (Array.isArray(details.available_scopes)) {
+      const scopes = details.available_scopes.filter((s) => safeContextScope(s)).slice(0, 5)
+      if (scopes.length > 0) payload.available_scopes = scopes
+    }
+  }
+  if (code === 'SECTION_NOT_FOUND') {
+    if (Number.isSafeInteger(details.total_sections) && details.total_sections >= 1) {
+      payload.valid_section_range = `1..${details.total_sections}`
+    }
+    if (Array.isArray(details.available_sections)) {
+      payload.available_sections = details.available_sections
+        .slice(0, 20)
+        .filter((s) => isPlainObject(s) && Number.isSafeInteger(s.index) && s.index >= 1 && typeof s.heading === 'string')
+        .map((s) => ({
+          index: s.index,
+          heading: safeContextLabel(s.heading, 120) ? s.heading : '(section)'
+        }))
+    }
+  }
   return payload
+}
+
+function buildSanitizedInvalidParamsMessage(toolErr, isSkillTool) {
+  const prefix = isSkillTool ? 'Invalid skill tool arguments' : 'Invalid context tool arguments'
+  const candidate = toolErr?.details?.safeMessage
+  if (
+    typeof candidate === 'string' &&
+    candidate.length > 0 &&
+    candidate.length <= 240 &&
+    !/[\x00-\x1f\x7f]/.test(candidate) &&
+    !/(?:^|[\s"'`([{=])(?:~?\/(?:\S|$)|[a-z]:\/|file:\/)/i.test(candidate)
+  ) {
+    return `${prefix}: ${candidate}`
+  }
+  return `${prefix}.`
 }
 
 function buildSanitizedSkillToolErrorPayload(toolErr) {
@@ -540,9 +587,19 @@ function fitToolResultToWireBudget(toolName, id, resultObj, useStructured, frami
 
   if (toolName === 'ctx_search' || toolName === 'skill_search') {
     const hits = Array.isArray(resultObj.hits) ? resultObj.hits.slice() : []
+    const baseOffset = Number.isSafeInteger(resultObj.offset) ? resultObj.offset : 0
+    const patchSearch = (nextHits) => ({
+      ...resultObj,
+      hits: nextHits,
+      count: nextHits.length,
+      has_more: true,
+      next_offset: baseOffset + nextHits.length,
+      ...(toolName === 'skill_search' ? { truncated: true } : {}),
+      truncated_by_budget: true
+    })
     while (hits.length > 1) {
       hits.pop()
-      const cand = { ...resultObj, hits, count: hits.length, truncated_by_budget: true }
+      const cand = patchSearch(hits)
       if (fits(cand)) return buildToolSuccessEnvelope(id, cand, useStructured)
     }
     if (hits.length === 1) {
@@ -550,7 +607,18 @@ function fitToolResultToWireBudget(toolName, id, resultObj, useStructured, frami
         toolName === 'ctx_search'
           ? { ...hits[0], snippet: safeSliceRange(String(hits[0].snippet || ''), 0, 120).text }
           : { ...hits[0], description: safeSliceRange(String(hits[0].description || ''), 0, 120).text }
-      const cand = { ...resultObj, hits: [single], count: 1, truncated_by_budget: true }
+      const total = Number.isSafeInteger(resultObj.total_count) ? resultObj.total_count
+        : Number.isSafeInteger(resultObj.total) ? resultObj.total : 1
+      const hasMore = baseOffset + 1 < total
+      const cand = {
+        ...resultObj,
+        hits: [single],
+        count: 1,
+        has_more: hasMore,
+        next_offset: hasMore ? baseOffset + 1 : null,
+        ...(toolName === 'skill_search' ? { truncated: true } : {}),
+        truncated_by_budget: true
+      }
       if (fits(cand)) return buildToolSuccessEnvelope(id, cand, useStructured)
     }
   }
@@ -561,12 +629,40 @@ function fitToolResultToWireBudget(toolName, id, resultObj, useStructured, frami
       decisions: Array.isArray(resultObj.decisions) ? resultObj.decisions.slice() : [],
       constraints: Array.isArray(resultObj.constraints) ? resultObj.constraints.slice() : [],
       open_questions: Array.isArray(resultObj.open_questions) ? resultObj.open_questions.slice() : [],
+      lists: isPlainObject(resultObj.lists)
+        ? {
+            decisions: { ...resultObj.lists.decisions },
+            constraints: { ...resultObj.lists.constraints },
+            open_questions: { ...resultObj.lists.open_questions }
+          }
+        : undefined,
       truncated_by_budget: true
     }
-    for (const key of ['open_questions', 'constraints', 'decisions']) {
+    const trimKey = (key) => {
+      const meta = working.lists?.[key]
+      const tailView = Boolean(meta && meta.omitted_after === 0 && meta.next_offset === null)
       while (working[key].length > 0 && !fits(working)) {
-        working[key].pop()
+        if (tailView) {
+          working[key].shift()
+          if (meta) {
+            meta.returned = working[key].length
+            meta.offset += 1
+            meta.omitted_before += 1
+            meta.truncated = meta.returned < meta.total
+          }
+        } else {
+          working[key].pop()
+          if (meta) {
+            meta.returned = working[key].length
+            meta.omitted_after += 1
+            meta.next_offset = meta.offset + meta.returned
+            meta.truncated = meta.returned < meta.total
+          }
+        }
       }
+    }
+    for (const key of ['decisions', 'constraints', 'open_questions']) {
+      trimKey(key)
     }
     if (!fits(working) && typeof working.goal === 'string' && working.goal.length > 0) {
       const origGoal = working.goal
@@ -757,8 +853,9 @@ export function handleJsonRpcMessage(store, message, session = createSessionStat
               id,
               error: {
                 code: -32602,
-                message: isSkillTool ? 'Invalid skill tool arguments.'
-                  : code === 'UNKNOWN_TOOL' ? 'Unknown tool.' : 'Invalid context tool arguments.'
+                message: code === 'UNKNOWN_TOOL'
+                  ? 'Unknown tool.'
+                  : buildSanitizedInvalidParamsMessage(toolErr, isSkillTool)
               }
             }
           }

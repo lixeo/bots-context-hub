@@ -6,9 +6,9 @@
 
 ## 一、架构与实现基线
 
-- **零第三方运行时依赖**：完全基于 **Node.js 24** 原生 `node:sqlite`（WAL 模式 + `busy_timeout` + FTS5 全文索引）与 `node:test` 实现，无需 `npm install` 或原生 C++ 编译链。
-- **共享存储层**：MCP Server（`mcp/server.mjs`）与 Orca 侧边栏插件只读 Worker（`src/worker.ts`）共用同一份纯 ESM 存储模块 `mcp/store.mjs`，避免重复 SQL 与语义漂移。
-- **最小权限模型**：`orca-plugin.json` 使用 `execution: "trusted-worker"`，`capabilities: []`，不自动改写任何本地 Bot 配置或自动执行挂载命令。
+- **零第三方运行时依赖**：完全基于 **Node.js 24** 原生 `node:sqlite`（WAL 模式 + `busy_timeout` + FTS5 全文索引）与 `node:test` 实现，零 SQLite schema 迁移（保持 `PRAGMA user_version = 0`），无需 `npm install` 或原生 C++ 编译链。
+- **共享存储层**：MCP Server（`mcp/server.mjs`，v0.4.0，8 个固定顺序工具）、只读 CLI（`mcp/cli.mjs`，6 项只读白名单）与 Orca 侧边栏插件 Worker（`src/worker.ts`）共用同一份纯 ESM 存储模块 `mcp/store.mjs` 与 `mcp/skills-store.mjs`，避免重复 SQL 与语义漂移。
+- **最小权限模型**：`orca-plugin.json`（v0.4.0）保持 `execution: "trusted-worker"`、`capabilities: []` 与 `engines.orca: ">=1.4.246"`，常规审计与用量 DTO 零宿主私有绝对路径泄露。
 
 ---
 
@@ -16,10 +16,11 @@
 
 | 门禁命令 | 实测结果 | 覆盖要点 |
 | --- | --- | --- |
-| `node --test --test-timeout=15000 mcp/server.test.mjs` | **9/9 通过** | `store.mjs` CRUD/分页/SSOT 乐观锁、CommonMark 章节切分、CJK 与扩展区汉字/符号混合检索、Stdio JSON-RPC 2.0 端到端、64 KiB 整帧预算、单 drain 背压、并发冷启动 |
-| `orca plugin validate bots-context-hub --json` | **exit 0，`valid: true`** | 清单 v2 校验、`capabilities: []` 声明校验 |
-| `orca plugin test bots-context-hub --json` | **14/14 通过** | `src/worker.test.ts`（PowerShell 5.1 真实 argv 校验、本地午夜 7 天窗口、合规标题解析、活跃/遗留 Bot 区分）+ `src/panel.test.tsx`（分页、消失 Scope 回退、失败清旧态、多 Tab 故障隔离） |
-| `orca plugin check bots-context-hub --json` | **`ok: true`，0 issues / 0 warnings** | 侧边栏面板 `loaded` / `empty` / `error` 三态场景渲染检查 |
+| `node --test --test-timeout=15000 mcp/server.test.mjs` | **全绿（0 fail）** | `store.mjs` CRUD/分页/SSOT 最新优先尾窗与 `lists` 分页、多词中文/子串/精确句柄检索与 `ctx_search` 分页、`listIndex` 免正文重解析、CommonMark 章节切分、动作化错误提示、8 工具 MCP Stdio 端到端与 `skill_search` 分页 |
+| `node --test --test-timeout=15000 mcp/cli.test.mjs` | **全绿（0 fail）** | 6 项只读命令参数对齐、动作化错误诊断、WAL/回滚日志快照隔离、`SNAPSHOT_IO_ERROR` vs `SNAPSHOT_UNSUPPORTED` 分类、无库 Vault 技能读取 |
+| `orca plugin validate bots-context-hub --json` | **exit 0，`valid: true`** | 清单 v2 校验（`version: 0.4.0`）、`capabilities: []` 声明校验 |
+| `orca plugin test bots-context-hub --json` | **全绿（0 fail）** | `src/worker.test.ts`（跨平台 `add` 与 `rm + add` 升级重挂命令、源会话活动探测 `source_newer_than_snapshot`、Provider 覆盖统计、旧 hash 诊断与瞬时错误分类、Profile 缺口与引用保护）+ `src/panel.test.tsx`（4 Tab 交互与故障隔离） |
+| `orca plugin check bots-context-hub --json` | **`ok: true`，3/3，0 issues / 0 warnings** | 侧边栏面板 `loaded` / `empty` / `error` 三态场景渲染检查 |
 
 ---
 
@@ -34,9 +35,9 @@
 | 入库总字符量 | **50,680 字** | 完整证据、代码定位与详细推理留存在 L3 |
 | 群内同步总字符量 | **1,460 字** | 遵循 L1 微格式，仅广播结论、影响、阻塞与 `ctx://` 句柄 |
 | 群聊文本压缩率 | **97.1%** | $(50680 - 1460) / 50680 \approx 97.12\%$，显著降低多 Bot 广播上下文膨胀 |
-| MCP 工具固定开销 | **1,082 tokens** | 6 个工具（`ctx_put` / `ctx_index` / `ctx_get` / `ctx_search` / `ctx_ssot_get` / `ctx_ssot_patch`）的静态 Schema 注入成本 |
+| MCP 工具清单 | **8 工具固定顺序** | 6 个 `ctx_*`（`ctx_put` / `ctx_index` / `ctx_get` / `ctx_search` / `ctx_ssot_get` / `ctx_ssot_patch`）+ 2 个 `skill_*`（`skill_search` / `skill_get`）；v0.1 阶段 6 工具基线固定 Schema 开销实测 1,082 tokens |
 
-> 结论：在多份长报告协作场景下，一次性 1,082 tokens 的 MCP Schema 固定成本远低于将数万字长文反复广播到多 Bot 群聊历史中的累积输入开销。
+> 结论：在多份长报告协作场景下，8 工具 MCP Schema 的一次性固定成本远低于将数万字长文反复广播到多 Bot 群聊历史中的累积输入开销。
 
 ---
 

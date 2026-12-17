@@ -17,9 +17,9 @@
 | **待决 / 阻塞** | 仅列需负责人或下一棒成员处理的事项；无则省略 |
 | **证据指针** | `ctx://<scope>/<key>`（标明章节）、`~/.orca/bots/group-orca/context/<topic>/<file>.md` 或 `item:<n>` |
 
-### 1.2 `SOUL.md` 标准条款模板
+### 1.2 `SOUL.md` 可选条款模板
 
-将以下片段追加至各成员 Bot 的 `~/.orca/bots/<bot-name>/SOUL.md`（保留 `## 群聊上下文与 Token 纪律` 标题，侧边栏面板 **Tab 3 · 规范与接入** 会自动识别并校验该合规标题）：
+如需在 Bot 系统提示中强化 L1 规则，可将以下片段追加至各成员 Bot 的 `~/.orca/bots/<bot-name>/SOUL.md`（侧边栏面板 **Tab 3 · 规范与接入** 以受管技能包指纹匹配 `l1Status === 'matched'` 作为 L1 合规核心口径，`SOUL.md` 条款不制造误报）：
 
 ```markdown
 ## 群聊上下文与 Token 纪律
@@ -75,11 +75,11 @@ L1 控制群消息膨胀，L2 则保护单次对话与多轮推理的 **Prompt C
 - **Tier 2 · `~/.orca/skill-vault` 归档与一键无损回滚**：将低频技能（如 `principle-*` 或低频平台技能）经 Dry-Run 预览确认后归档至 Vault，自动记录原路径与 `~/.claude/skills`、`~/.gemini/config/skills` 中的已核验别名链接，随时可单条或一键全量无损回滚。
 - **MCP 懒加载兜底**：归档至 Vault 的技能无需常驻全局目录，Bot 可在需要时通过 `skill_search` 检索摘要、再用 `skill_get` 按章节或 `references/<rel>.md` 分段按需加载。
 
-### 2.5 子 Worker 派工速查（v0.3.0）
+### 2.5 子 Worker 派工速查（v0.4.0）
 
 1. 父 Bot 执行 `ctx_put`，注明 `author_bot`，并维护 SSOT 的 `goal` 与 `expected_version`。派工文本包含目标、验收条件、`ctx://` 句柄、章节和 Tab 3 的 Node 24 只读命令。
-2. 子 Worker 无私有 MCP 时，沿用该命令的绝对路径前缀，执行 `get 'ctx://release/report' --section 2` 或 `ssot-get release`。需要定位时使用 `index --scope release` 或 `search '验收' --scope release`。
-3. 点名低频流程时先用 `skill-search review --source vault`，再用 `skill-get <返回的技能ID> --section 1` 分段读取。可用 MCP 时对应 `skill_search` 和 `skill_get`。参考[完整示例](../skills/bots-group-context-discipline/SKILL.md)。
+2. 子 Worker 或无私有 MCP 的 Bot 严禁直接 `import ContextHubStore` 或直开 `hub.sqlite`，必须沿用 Tab 3 只读 CLI 命令前缀，执行 `get 'ctx://release/report' --section 2`、`ssot-get release --list-offset 0 --list-limit 20`、`index --scope release --offset 0` 或 `search '水印 验收' --scope release --offset 0`。
+3. 点名低频流程时先用 `skill-search review --source vault --category pstack-workflow --offset 0`（或 `skill-search '*' --source vault --limit 10 --offset 0` 分页枚举），再用 `skill-get <返回的技能ID> --source vault --section 1` 分段读取。可用 MCP 时对应 `skill_search` 和 `skill_get`。参考[完整示例](../skills/bots-group-context-discipline/SKILL.md)。
 4. 子 Worker 只回传结论、阻塞与证据指针。读取失败交父 Bot 核对库和 Vault 的路径与权限，父 Bot 负责最终写回。
 
-批量接入前在 Tab 3 刷新，只选明确缺 MCP 的活跃 Bot。缺 L1 的目标可跳转 Tab 4 预览角色投影。批量瘦身前核对筛选隐藏的已选项、别名与冲突。Tab 2 提示用量陈旧时先在 Orca 原生用量入口触发采集，再刷新面板。
+批量接入或插件升级后在 Tab 3 刷新，可勾选缺 MCP 的活跃 Bot 生成 `add` 命令，或勾选旧版插件挂载 Bot 生成 `rm + add` 升级重挂命令。缺 L1 的目标可跳转 Tab 4 预览角色投影，预览前即可核对 Profile 缺失技能源。批量瘦身默认跳过被活跃 Bot 或 Profile 引用的全局技能。Tab 2 提示源会话新于快照或陈旧时，先从 Orca 原生用量入口触发采集，再刷新面板。

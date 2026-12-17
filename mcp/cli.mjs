@@ -1,53 +1,110 @@
 #!/usr/bin/env node
 
-const help = `bots-context-hub 0.3.0 · read only
+const help = `bots-context-hub 0.4.0 · read only
 get <handle> [--section <int|keyword>] [--offset <int>] [--max-chars <int>]
-index [--scope <scope>] [--limit <int>]
-search <query> [--scope <scope>] [--limit <int>]
-ssot-get <scope>
-skill-search <query> [--source <all|global|vault>] [--limit <int>]
-skill-get <skill_id> [--section <int|keyword>] [--offset <int>] [--max-chars <int>] [--ref <path>]`
+index [--scope <scope>] [--limit <int>] [--offset <int>]
+search <query> [--scope <scope>] [--limit <int>] [--offset <int>]
+ssot-get <scope> [--list-offset <int>] [--list-limit <int>]
+skill-search <query> [--source <all|global|vault>] [--category <cat>] [--limit <int>] [--offset <int>]
+skill-get <skill_id> [--source <auto|vault|global>] [--section <int|keyword>] [--offset <int>] [--max-chars <int>] [--ref <path>]`
 
 const commands = new Map([
   ['get', ['ctx_get', 'handle', ['section', 'offset', 'max-chars']]],
-  ['index', ['ctx_index', null, ['scope', 'limit']]],
-  ['search', ['ctx_search', 'query', ['scope', 'limit']]],
-  ['ssot-get', ['ctx_ssot_get', 'scope', []]],
-  ['skill-search', ['skill_search', 'query', ['source', 'limit']]],
-  ['skill-get', ['skill_get', 'skill_id', ['section', 'offset', 'max-chars', 'ref']]]
+  ['index', ['ctx_index', null, ['scope', 'limit', 'offset']]],
+  ['search', ['ctx_search', 'query', ['scope', 'limit', 'offset']]],
+  ['ssot-get', ['ctx_ssot_get', 'scope', ['list-offset', 'list-limit']]],
+  ['skill-search', ['skill_search', 'query', ['source', 'category', 'limit', 'offset']]],
+  ['skill-get', ['skill_get', 'skill_id', ['source', 'section', 'offset', 'max-chars', 'ref']]]
 ])
 
-function fail(code, message) {
-  throw Object.assign(new Error(message), { code })
+const ZERO_ALLOWED_INT_FLAGS = new Set(['offset', 'list-offset'])
+const POSITIVE_INT_FLAGS = new Set(['limit', 'list-limit', 'max-chars'])
+
+function fail(code, message, details = undefined) {
+  const err = Object.assign(new Error(message), { code })
+  if (details) err.details = details
+  throw err
 }
 
 function parse([command, ...rest]) {
   const spec = commands.get(command)
-  if (!spec) fail('UNKNOWN_COMMAND', 'Unknown command. See --help.')
+  if (!spec) {
+    fail('UNKNOWN_COMMAND', `Unknown command. Read-only commands: ${Array.from(commands.keys()).join(', ')}. See --help.`)
+  }
   const [tool, positional, flags] = spec
+  const allowedList = flags.map((f) => `--${f}`).join(', ')
   const args = {}
-  function takeValue() {
+  function takeValue(label) {
     const value = rest.shift()
-    if (!value?.trim() || value.startsWith('-')) fail('INVALID_PARAMS', 'Missing or invalid argument.')
+    if (!value?.trim() || value.startsWith('-')) {
+      fail('INVALID_PARAMS', `Missing or invalid value for ${label}. See --help.`, { field: label })
+    }
     return value
   }
-  if (positional) args[positional] = takeValue()
+  if (positional) args[positional] = takeValue(`<${positional}>`)
   while (rest.length) {
     const flag = rest.shift()
-    const key = flag.slice(2)
-    const field = key === 'ref' ? 'reference_path' : key.replace('-', '_')
-    if (!flag.startsWith('--') || !flags.includes(key) || Object.hasOwn(args, field)) {
-      fail('INVALID_PARAMS', 'Unexpected or repeated option. See --help.')
+    if (!flag.startsWith('--')) {
+      if (command === 'index' && flag.startsWith('ctx://')) {
+        fail(
+          'INVALID_PARAMS',
+          'Command "index" does not accept a ctx:// handle. Use "get <handle>" to read an entry, or "index --scope <scope>" to filter by scope.',
+          { field: 'scope', hint: 'Use get <handle> or index --scope <scope>.' }
+        )
+      }
+      fail(
+        'INVALID_PARAMS',
+        `Unexpected argument for "${command}". Allowed options: ${allowedList || '(none)'}. See --help.`
+      )
     }
-    const value = takeValue()
-    if (['limit', 'offset', 'max-chars'].includes(key) || (key === 'section' && /^\d+$/.test(value))) {
-      if (!/^\d+$/.test(value) || !Number.isSafeInteger(+value) || (+value === 0 && key !== 'offset')) {
-        fail('INVALID_PARAMS', 'Invalid integer option.')
+    const key = flag.slice(2)
+    const field = key === 'ref' ? 'reference_path' : key.replaceAll('-', '_')
+    if (!flags.includes(key)) {
+      fail(
+        'INVALID_PARAMS',
+        `Unknown option "--${key}" for "${command}". Allowed options: ${allowedList || '(none)'}. See --help.`,
+        { field: key }
+      )
+    }
+    if (Object.hasOwn(args, field)) {
+      fail('INVALID_PARAMS', `Repeated option "--${key}". Each option may only be provided once.`, { field: key })
+    }
+    const value = takeValue(`--${key}`)
+    if (ZERO_ALLOWED_INT_FLAGS.has(key) || POSITIVE_INT_FLAGS.has(key) || (key === 'section' && /^\d+$/.test(value))) {
+      const min = ZERO_ALLOWED_INT_FLAGS.has(key) ? 0 : 1
+      if (!/^\d+$/.test(value) || !Number.isSafeInteger(+value) || +value < min) {
+        fail('INVALID_PARAMS', `Option "--${key}" must be an integer >= ${min}.`, { field: field })
       }
       args[field] = +value
     } else args[field] = value
   }
   return { tool, args }
+}
+
+function buildCliErrorPayload(error) {
+  const code = error.code || 'READ_ERROR'
+  const message = /^(E[A-Z]+|ERR_SQLITE.*|READ_ERROR)$/.test(code)
+    ? 'Unable to read data. Check file permissions and WAL sidecars.'
+    : error.message
+  const payload = { code, message }
+  const d = error.details
+  if (d && typeof d === 'object' && !Array.isArray(d)) {
+    if (typeof d.field === 'string') payload.field = d.field
+    if (typeof d.hint === 'string') payload.hint = d.hint
+    if (Number.isSafeInteger(d.scope_total_entries)) payload.scope_total_entries = d.scope_total_entries
+    if (Array.isArray(d.available_handles) && d.available_handles.length > 0) {
+      payload.available_handles = d.available_handles.slice(0, 5)
+    }
+    if (Array.isArray(d.available_scopes) && d.available_scopes.length > 0) {
+      payload.available_scopes = d.available_scopes.slice(0, 5)
+    }
+    if (Number.isSafeInteger(d.total_sections)) payload.total_sections = d.total_sections
+    if (typeof d.valid_section_range === 'string') payload.valid_section_range = d.valid_section_range
+    if (Array.isArray(d.available_sections) && d.available_sections.length > 0) {
+      payload.available_sections = d.available_sections.slice(0, 20)
+    }
+  }
+  return { error: payload }
 }
 
 async function run(argv) {
@@ -77,10 +134,6 @@ async function run(argv) {
 run(process.argv.slice(2)).then(result => {
   console.log(typeof result === 'string' ? result : JSON.stringify(result))
 }).catch(error => {
-  const code = error.code || 'READ_ERROR'
-  const message = /^(E[A-Z]+|ERR_SQLITE.*|READ_ERROR)$/.test(code)
-    ? 'Unable to read data. Check file permissions and WAL sidecars.'
-    : error.message
-  console.error(JSON.stringify({ error: { code, message } }))
+  console.error(JSON.stringify(buildCliErrorPayload(error)))
   process.exitCode = 1
 })

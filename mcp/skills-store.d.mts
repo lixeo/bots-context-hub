@@ -111,6 +111,9 @@ export interface BotSkillInventoryItem {
   botName: string
   botId: string | null
   profile: string | null
+  expectedSkills: string[]
+  missingSources: string[]
+  profileStatus: 'complete' | 'partial_missing_sources' | 'unassigned'
   pendingAction: 'projection' | 'clear_projection' | null
   canExitPending: boolean
   retainedSkills: string[]
@@ -317,6 +320,11 @@ export interface SkillSearchResult {
   source: 'all' | 'vault' | 'global'
   category: SkillCategory | null
   count: number
+  total: number
+  offset: number
+  has_more: boolean
+  next_offset: number | null
+  truncated: boolean
   truncated_by_budget: boolean
   hits: SkillSearchHit[]
 }
@@ -420,7 +428,7 @@ export function applyBotProjection(
 export function previewClearBotProjection(botDirName: string, options?: SkillStoreOptions): ClearProjectionPreviewResult
 export function clearBotProjection(botDirName: string, options?: SkillStoreOptions): ClearProjectionApplyResult
 export function searchSkills(
-  params: { query: string; source?: 'all' | 'vault' | 'global'; category?: SkillCategory; limit?: number },
+  params: { query: string; source?: 'all' | 'vault' | 'global'; category?: SkillCategory; limit?: number; offset?: number },
   options?: SkillStoreOptions
 ): SkillSearchResult
 export function getSkillContent(

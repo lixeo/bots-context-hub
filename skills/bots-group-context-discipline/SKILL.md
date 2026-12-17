@@ -44,11 +44,14 @@ description: Bots Group 低 Token 高保真协作模板：400 字群内微格式
 
 常驻技能未包含或任务点名低频流程时，先调用 `skill_search(query="review", source="vault")`，按返回 ID 调用 `skill_get(skill_id="review", source="vault", section=1)`。仅在需要时用 `reference_path="references/guide.md"` 补读附件。
 
-没有私有 MCP 时，复用 Tab 3 的 Node 24 和插件绝对路径。以下为 POSIX 示例，PowerShell 保留模板开头的 `&`。替换示例句柄和技能 ID，截断时按返回的 `next_offset` 续读。
+没有私有 MCP 时，严禁直接 `import ContextHubStore` 或直开 `hub.sqlite`，必须复用 Tab 3 的 Node 24 和插件绝对路径调用只读 `mcp/cli.mjs`。以下为 POSIX 示例，PowerShell 保留模板开头的 `&`。替换示例句柄和技能 ID，截断时按返回的 `next_offset` 续读。
 
 ```sh
+'/abs/node' '/plugin/mcp/cli.mjs' index --scope release --limit 20 --offset 0
+'/abs/node' '/plugin/mcp/cli.mjs' search '水印 验收' --scope release --offset 0
 '/abs/node' '/plugin/mcp/cli.mjs' get 'ctx://release/report' --section 2 --max-chars 2000
-'/abs/node' '/plugin/mcp/cli.mjs' skill-search review --source vault
-'/abs/node' '/plugin/mcp/cli.mjs' skill-get review --section 1
+'/abs/node' '/plugin/mcp/cli.mjs' ssot-get release --list-offset 0 --list-limit 20
+'/abs/node' '/plugin/mcp/cli.mjs' skill-search review --source vault --category pstack-workflow --offset 0
+'/abs/node' '/plugin/mcp/cli.mjs' skill-get review --source vault --section 1
 '/abs/node' '/plugin/mcp/cli.mjs' skill-get review --ref references/guide.md
 ```

@@ -34,12 +34,15 @@ function fixture(t) {
 
 test('CLI rejects writes and malformed arguments without creating a database, and diagnoses old Node', t => {
   const { run, dbPath } = fixture(t)
-  assert.match(run(['-h']), /0\.3\.0/)
-  for (const args of [['put'], ['ctx_put'], ['ssot-patch'], ['constructor'], ['index', '--offset', '1'],
+  assert.match(run(['-h']), /0\.4\.0/)
+  for (const args of [['put'], ['ctx_put'], ['ssot-patch'], ['constructor'], ['index', '--bogus', '1'],
     ['index', '--limit', '1.5'], ['index', '--limit', '1', '--limit', '2'], ['get'], ['get', 'x', '--section', '0'],
     ['skill-search', 'x', '--source', 'bogus'], ['skill-get', 'x', '--ref', '../foo']]) {
     assert.match(run(args, false).code, /UNKNOWN_COMMAND|INVALID|UNSAFE/)
   }
+  const indexHandleErr = run(['index', 'ctx://test/one'], false)
+  assert.equal(indexHandleErr.code, 'INVALID_PARAMS')
+  assert.match(indexHandleErr.message, /get <handle>.*--scope/)
   assert.equal(run(['index'], false).code, 'DB_MISSING')
   assert.match(run(['index'], false, "Object.defineProperty(process.versions, 'node', {value:'18.1.0'})").message, /Node 24.*node24-absolute-path/)
   assert.equal(fs.existsSync(dbPath), false)
@@ -389,4 +392,91 @@ test('clean non-login CLI reads isolated Vault references without any database',
   assert.equal(run(['skill-search', 'rare', '--source', 'vault'], true, forbidOpen).hits[0].skill_id, 'rare')
   assert.match(run(['skill-get', 'rare', '--ref', 'references/one.md'], true, forbidOpen).text, /World/)
   assert.deepEqual(fs.readdirSync(dbPath), [])
+})
+
+test('v0.4.0 CLI aligns all 6 read-only tool options and returns actionable NOT_FOUND / SECTION_NOT_FOUND diagnostics', t => {
+  const { run, dbPath, env } = fixture(t)
+  const store = openStore({ dbPath })
+  try {
+    store.putEntry({ scope: 'rel', key: 'doc-a', title: '水印方案', summary: 's1', content: '# 一\n水印与验收' })
+    store.putEntry({ scope: 'rel', key: 'doc-b', title: '水印验收', summary: 's2', content: '# 一\n水印\n## 二\n验收' })
+    store.patchSsot({ scope: 'rel', expected_version: 0, goal: 'g', add_decisions: ['d1', 'd2', 'd3'] })
+  } finally {
+    store.close()
+  }
+
+  const idxPage = run(['index', '--scope', 'rel', '--limit', '1', '--offset', '1'])
+  assert.equal(idxPage.offset, 1)
+  assert.equal(idxPage.count, 1)
+
+  const searchPage = run(['search', '水印 验收', '--scope', 'rel', '--limit', '1', '--offset', '1'])
+  assert.equal(searchPage.offset, 1)
+  assert.equal(searchPage.count, 1)
+  assert.equal(searchPage.total_count, 2)
+
+  const ssotPage = run(['ssot-get', 'rel', '--list-offset', '1', '--list-limit', '1'])
+  assert.deepEqual(ssotPage.decisions, ['d2'])
+  assert.equal(ssotPage.lists.decisions.next_offset, 2)
+  assert.equal(ssotPage.truncated_by_budget, true)
+
+  const nf = run(['get', 'ctx://rel/doc-missing'], false)
+  assert.equal(nf.code, 'NOT_FOUND')
+  assert.ok(Array.isArray(nf.available_handles) && nf.available_handles.length === 2)
+
+  const sf = run(['get', 'ctx://rel/doc-b', '--section', '9'], false)
+  assert.equal(sf.code, 'SECTION_NOT_FOUND')
+  assert.equal(sf.valid_section_range, '1..2')
+  assert.equal(sf.available_sections.length, 2)
+
+  const globalSkillsDir = env.BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR
+  const vaultDir = env.BOTS_CONTEXT_HUB_SKILL_VAULT
+  for (const id of ['custom-a', 'custom-b']) {
+    const dir = path.join(globalSkillsDir, id)
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${id}\ndescription: Custom test\n---\n# ${id}\nHello`)
+  }
+  archiveSkills(['custom-a'], { globalSkillsDir, vaultDir, aliasDirs: [] })
+
+  const skSearch = run(['skill-search', 'custom', '--category', 'custom', '--limit', '1', '--offset', '1'])
+  assert.equal(skSearch.total, 2)
+  assert.equal(skSearch.offset, 1)
+  assert.equal(skSearch.count, 1)
+  assert.equal(skSearch.has_more, false)
+
+  const skGetVault = run(['skill-get', 'custom-a', '--source', 'vault'])
+  assert.equal(skGetVault.source, 'vault')
+  const skGetGlobal = run(['skill-get', 'custom-b', '--source', 'global'])
+  assert.equal(skGetGlobal.source, 'global')
+})
+
+test('Item 4: snapshot temp-dir ENOENT/EACCES maps to SNAPSHOT_IO_ERROR instead of DB_UNSTABLE or SNAPSHOT_UNSUPPORTED', t => {
+  const { dbPath } = fixture(t)
+  const root = path.dirname(dbPath)
+  const writer = openStore({ dbPath })
+  writer.putEntry(doc)
+  writer.close()
+
+  // Missing temp dir -> SNAPSHOT_IO_ERROR (never retried as DB_UNSTABLE)
+  const missingTmp = path.join(root, 'does-not-exist-tmp')
+  const tmpMock = t.mock.method(os, 'tmpdir', () => missingTmp)
+  try {
+    assert.throws(() => openReadonlyDatabase(dbPath), { code: 'SNAPSHOT_IO_ERROR' })
+  } finally {
+    tmpMock.mock.restore()
+  }
+
+  // Read-only temp dir on rollback-mode DB -> SNAPSHOT_IO_ERROR (never SNAPSHOT_UNSUPPORTED)
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    const roTmp = path.join(root, 'readonly-tmp')
+    fs.mkdirSync(roTmp, { mode: 0o500 })
+    const roMock = t.mock.method(os, 'tmpdir', () => roTmp)
+    try {
+      const db = new DatabaseSync(dbPath)
+      try { db.exec('PRAGMA journal_mode=DELETE') } finally { db.close() }
+      assert.throws(() => openReadonlyDatabase(dbPath), { code: 'SNAPSHOT_IO_ERROR' })
+    } finally {
+      roMock.mock.restore()
+      fs.chmodSync(roTmp, 0o700)
+    }
+  }
 })

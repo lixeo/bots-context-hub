@@ -78,7 +78,7 @@ function isPlainObject(value) {
 
 function assertPlainObject(value, label = 'arguments') {
   if (!isPlainObject(value)) {
-    throw createStoreError('INVALID_PARAMS', `${label} must be a JSON object`)
+    throw createStoreError('INVALID_PARAMS', `${label} must be a JSON object`, { safeMessage: `${label} must be a JSON object.` })
   }
 }
 
@@ -86,7 +86,8 @@ function assertAllowedKeys(obj, allowedKeys, contextName) {
   const allowed = new Set(allowedKeys)
   for (const key of Object.keys(obj)) {
     if (!allowed.has(key)) {
-      throw createStoreError('INVALID_PARAMS', `Unknown property "${key}" in ${contextName}`)
+      const msg = `Unknown property in ${contextName}. Allowed fields: ${allowedKeys.join(', ')}.`
+      throw createStoreError('INVALID_PARAMS', msg, { safeMessage: msg, allowed: allowedKeys })
     }
   }
 }
@@ -115,14 +116,17 @@ export function codePointLength(str) {
  */
 function assertNonEmptyString(value, fieldName, maxCodePoints) {
   if (typeof value !== 'string') {
-    throw createStoreError('INVALID_PARAMS', `Field "${fieldName}" must be a string`)
+    const msg = `Field "${fieldName}" must be a string.`
+    throw createStoreError('INVALID_PARAMS', msg, { field: fieldName, safeMessage: msg })
   }
   if (maxCodePoints !== undefined && codePointLength(value) > maxCodePoints) {
-    throw createStoreError('INVALID_PARAMS', `Field "${fieldName}" exceeds max length of ${maxCodePoints} characters`)
+    const msg = `Field "${fieldName}" exceeds max length of ${maxCodePoints} characters.`
+    throw createStoreError('INVALID_PARAMS', msg, { field: fieldName, safeMessage: msg })
   }
   const trimmed = value.trim()
   if (trimmed.length === 0) {
-    throw createStoreError('INVALID_PARAMS', `Field "${fieldName}" must be a non-empty string`)
+    const msg = `Field "${fieldName}" must be a non-empty string.`
+    throw createStoreError('INVALID_PARAMS', msg, { field: fieldName, safeMessage: msg })
   }
   return trimmed
 }
@@ -134,10 +138,8 @@ function assertOptionalNonEmptyString(value, fieldName, maxCodePoints) {
 
 function assertSafeIntegerRange(value, fieldName, min, max) {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
-    throw createStoreError(
-      'INVALID_PARAMS',
-      `Field "${fieldName}" must be an integer between ${min} and ${max}`
-    )
+    const msg = `Field "${fieldName}" must be an integer between ${min} and ${max}.`
+    throw createStoreError('INVALID_PARAMS', msg, { field: fieldName, safeMessage: msg })
   }
   return value
 }
@@ -145,26 +147,28 @@ function assertSafeIntegerRange(value, fieldName, min, max) {
 function assertStringArray(value, fieldName, maxItemChars, maxItems) {
   if (value === undefined) return undefined
   if (!Array.isArray(value)) {
-    throw createStoreError('INVALID_PARAMS', `Field "${fieldName}" must be an array of strings`)
+    const msg = `Field "${fieldName}" must be an array of strings.`
+    throw createStoreError('INVALID_PARAMS', msg, { field: fieldName, safeMessage: msg })
   }
   if (value.length > maxItems) {
-    throw createStoreError('INVALID_PARAMS', `Field "${fieldName}" exceeds max item count of ${maxItems}`)
+    const msg = `Field "${fieldName}" exceeds max item count of ${maxItems}.`
+    throw createStoreError('INVALID_PARAMS', msg, { field: fieldName, safeMessage: msg })
   }
   const out = []
   for (let i = 0; i < value.length; i += 1) {
     const item = value[i]
     if (typeof item !== 'string') {
-      throw createStoreError('INVALID_PARAMS', `Field "${fieldName}[${i}]" must be a non-empty string`)
+      const msg = `Field "${fieldName}[${i}]" must be a non-empty string.`
+      throw createStoreError('INVALID_PARAMS', msg, { field: fieldName, safeMessage: msg })
     }
     if (codePointLength(item) > maxItemChars) {
-      throw createStoreError(
-        'INVALID_PARAMS',
-        `Field "${fieldName}[${i}]" exceeds max length of ${maxItemChars} characters`
-      )
+      const msg = `Field "${fieldName}[${i}]" exceeds max length of ${maxItemChars} characters.`
+      throw createStoreError('INVALID_PARAMS', msg, { field: fieldName, safeMessage: msg })
     }
     const trimmed = item.trim()
     if (trimmed.length === 0) {
-      throw createStoreError('INVALID_PARAMS', `Field "${fieldName}[${i}]" must be a non-empty string`)
+      const msg = `Field "${fieldName}[${i}]" must be a non-empty string.`
+      throw createStoreError('INVALID_PARAMS', msg, { field: fieldName, safeMessage: msg })
     }
     out.push(trimmed)
   }
@@ -174,7 +178,8 @@ function assertStringArray(value, fieldName, maxItemChars, maxItems) {
 function validateScope(scope) {
   const s = assertNonEmptyString(scope, 'scope', MAX_SCOPE_CHARS)
   if (s.includes('/')) {
-    throw createStoreError('INVALID_PARAMS', 'Field "scope" must not contain "/"')
+    const msg = 'Field "scope" must not contain "/".'
+    throw createStoreError('INVALID_PARAMS', msg, { field: 'scope', safeMessage: msg })
   }
   return s
 }
@@ -199,21 +204,25 @@ export function formatHandle(scope, key) {
 
 export function parseHandle(handle) {
   if (typeof handle !== 'string') {
-    throw createStoreError('INVALID_PARAMS', 'Invalid handle: expected a string like ctx://<scope>/<key>')
+    const msg = 'Field "handle" must be a string in format ctx://<scope>/<key>.'
+    throw createStoreError('INVALID_PARAMS', msg, { field: 'handle', safeMessage: msg })
   }
   const trimmed = handle.trim()
   if (!trimmed.startsWith('ctx://')) {
-    throw createStoreError('INVALID_PARAMS', `Invalid handle "${handle}": must start with "ctx://"`)
+    const msg = 'Field "handle" must start with "ctx://" (expected ctx://<scope>/<key>).'
+    throw createStoreError('INVALID_PARAMS', msg, { field: 'handle', safeMessage: msg })
   }
   const rest = trimmed.slice('ctx://'.length)
   const slashIdx = rest.indexOf('/')
   if (slashIdx <= 0 || slashIdx === rest.length - 1) {
-    throw createStoreError('INVALID_PARAMS', `Invalid handle "${handle}": expected format ctx://<scope>/<key>`)
+    const msg = 'Field "handle" must match ctx://<scope>/<key> with non-empty scope and key.'
+    throw createStoreError('INVALID_PARAMS', msg, { field: 'handle', safeMessage: msg })
   }
   const scope = rest.slice(0, slashIdx).trim()
   const key = rest.slice(slashIdx + 1).trim()
   if (!scope || !key) {
-    throw createStoreError('INVALID_PARAMS', `Invalid handle "${handle}": scope and key must be non-empty`)
+    const msg = 'Field "handle" must have non-empty scope and key (ctx://<scope>/<key>).'
+    throw createStoreError('INVALID_PARAMS', msg, { field: 'handle', safeMessage: msg })
   }
   return { scope, key }
 }
@@ -463,11 +472,6 @@ function escapeRegExp(raw) {
   return String(raw).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function queryNeedsLiteralSearch(query) {
-  // Full Han script (including CJK Extension B like 𠀀), Kana, Hangul, or non-letter/non-number symbols.
-  return /\p{Script=Han}|[\u3040-\u30ff\uac00-\ud7af]|[^\p{L}\p{N}\s]/u.test(query)
-}
-
 function stripCombiningMarks(str) {
   // Fold Greek final sigma (ς, U+03C2) to medial sigma (σ, U+03C3) so whole-string and per-code-point
   // normalization match identically (e.g. "ΑΣ" matches "άσ").
@@ -672,64 +676,180 @@ function capSectionsForResponse(sections, maxBytes = MAX_SECTIONS_RESPONSE_BYTES
   }
 }
 
-function capSsotForResponse(record, listOffset = 0, listLimit = MAX_SSOT_LIST_ITEMS, maxBytes = 18 * 1024) {
-  const fullDecisions = record.decisions
-  const fullConstraints = record.constraints
-  const fullQuestions = record.open_questions
+function ssotItemBytes(item) {
+  return Buffer.byteLength(JSON.stringify(item), 'utf8') + 1
+}
 
-  const decisions = []
-  const constraints = []
-  const openQuestions = []
+function capSsotForResponse(
+  record,
+  listOffset = 0,
+  listLimit = MAX_SSOT_LIST_ITEMS,
+  maxBytes = 18 * 1024,
+  explicitOffset = false
+) {
+  const sources = {
+    decisions: Array.isArray(record.decisions) ? record.decisions : [],
+    constraints: Array.isArray(record.constraints) ? record.constraints : [],
+    open_questions: Array.isArray(record.open_questions) ? record.open_questions : []
+  }
 
-  const baseObj = {
+  const baseSkeleton = {
     scope: record.scope,
     exists: record.exists,
     version: record.version,
     goal: record.goal,
-    decision_count: fullDecisions.length,
-    constraint_count: fullConstraints.length,
-    open_question_count: fullQuestions.length,
+    decision_count: sources.decisions.length,
+    constraint_count: sources.constraints.length,
+    open_question_count: sources.open_questions.length,
     list_offset: listOffset,
     truncated_by_budget: false,
     updated_at: record.updated_at
   }
 
-  let usedBytes = Buffer.byteLength(JSON.stringify(baseObj), 'utf8') + 128
-  let truncated = false
+  // Reserve space for JSON field names and per-list pagination metadata.
+  const baseBytes = Buffer.byteLength(JSON.stringify(baseSkeleton), 'utf8') + 512
+  let remainingBudget = Math.max(0, maxBytes - baseBytes)
 
-  const takeSlice = (source, target) => {
-    const start = Math.min(source.length, listOffset)
-    const end = Math.min(source.length, start + listLimit)
-    if (end < source.length) truncated = true
-    for (let i = start; i < end; i += 1) {
-      const item = source[i]
-      const cost = Buffer.byteLength(JSON.stringify(item), 'utf8') + 1
-      if (usedBytes + cost > maxBytes) {
-        truncated = true
-        break
+  const taken = {
+    decisions: [],
+    constraints: [],
+    open_questions: []
+  }
+
+  if (!explicitOffset) {
+    // Default view: keep newest items (tail window) in chronological order, fairly reserving budget
+    // so open_questions and constraints are never starved by a long decisions list.
+    const cursors = {
+      open_questions: { idx: sources.open_questions.length - 1, minIdx: Math.max(0, sources.open_questions.length - listLimit) },
+      constraints: { idx: sources.constraints.length - 1, minIdx: Math.max(0, sources.constraints.length - listLimit) },
+      decisions: { idx: sources.decisions.length - 1, minIdx: Math.max(0, sources.decisions.length - listLimit) }
+    }
+    const takeFromTail = (key, budgetCap) => {
+      const src = sources[key]
+      const cur = cursors[key]
+      let used = 0
+      while (cur.idx >= cur.minIdx) {
+        const cost = ssotItemBytes(src[cur.idx])
+        if (cost > remainingBudget) break
+        if (used > 0 && used + cost > budgetCap) break
+        if (used === 0 && cost > budgetCap && cost > remainingBudget) break
+        taken[key].push(src[cur.idx])
+        used += cost
+        remainingBudget -= cost
+        cur.idx -= 1
       }
-      target.push(item)
-      usedBytes += cost
+    }
+
+    const hasConstraints = cursors.constraints.idx >= cursors.constraints.minIdx
+    const hasDecisions = cursors.decisions.idx >= cursors.decisions.minIdx
+    const oqQuota = (hasConstraints || hasDecisions) ? Math.floor(remainingBudget * 0.25) : remainingBudget
+    takeFromTail('open_questions', oqQuota)
+
+    const conQuota = hasDecisions ? Math.floor(remainingBudget * 0.30) : remainingBudget
+    takeFromTail('constraints', conQuota)
+
+    takeFromTail('decisions', remainingBudget)
+    // Redistribute any unused budget back to constraints and open_questions.
+    takeFromTail('constraints', remainingBudget)
+    takeFromTail('open_questions', remainingBudget)
+
+    taken.decisions.reverse()
+    taken.constraints.reverse()
+    taken.open_questions.reverse()
+  } else {
+    // Explicit cursor pagination: slice forward from listOffset up to listLimit with fair share.
+    const cursors = {
+      open_questions: {
+        idx: Math.min(sources.open_questions.length, listOffset),
+        endIdx: Math.min(sources.open_questions.length, Math.min(sources.open_questions.length, listOffset) + listLimit)
+      },
+      constraints: {
+        idx: Math.min(sources.constraints.length, listOffset),
+        endIdx: Math.min(sources.constraints.length, Math.min(sources.constraints.length, listOffset) + listLimit)
+      },
+      decisions: {
+        idx: Math.min(sources.decisions.length, listOffset),
+        endIdx: Math.min(sources.decisions.length, Math.min(sources.decisions.length, listOffset) + listLimit)
+      }
+    }
+    const takeForward = (key, budgetCap) => {
+      const src = sources[key]
+      const cur = cursors[key]
+      let used = 0
+      while (cur.idx < cur.endIdx) {
+        const cost = ssotItemBytes(src[cur.idx])
+        if (cost > remainingBudget) break
+        if (used > 0 && used + cost > budgetCap) break
+        if (used === 0 && cost > budgetCap && cost > remainingBudget) break
+        taken[key].push(src[cur.idx])
+        used += cost
+        remainingBudget -= cost
+        cur.idx += 1
+      }
+    }
+
+    const hasConstraints = cursors.constraints.idx < cursors.constraints.endIdx
+    const hasDecisions = cursors.decisions.idx < cursors.decisions.endIdx
+    const oqQuota = (hasConstraints || hasDecisions) ? Math.floor(remainingBudget * 0.25) : remainingBudget
+    takeForward('open_questions', oqQuota)
+
+    const conQuota = hasDecisions ? Math.floor(remainingBudget * 0.30) : remainingBudget
+    takeForward('constraints', conQuota)
+
+    takeForward('decisions', remainingBudget)
+    takeForward('constraints', remainingBudget)
+    takeForward('open_questions', remainingBudget)
+  }
+
+  const buildListMeta = (key) => {
+    const total = sources[key].length
+    const returned = taken[key].length
+    if (!explicitOffset) {
+      const offset = total - returned
+      return {
+        total,
+        returned,
+        offset,
+        next_offset: null,
+        truncated: returned < total,
+        omitted_before: offset,
+        omitted_after: 0
+      }
+    }
+    const clampedStart = Math.min(total, listOffset)
+    const omittedAfter = Math.max(0, total - (clampedStart + returned))
+    return {
+      total,
+      returned,
+      offset: listOffset,
+      next_offset: omittedAfter > 0 ? listOffset + returned : null,
+      truncated: returned < total,
+      omitted_before: clampedStart,
+      omitted_after: omittedAfter
     }
   }
 
-  takeSlice(fullDecisions, decisions)
-  takeSlice(fullConstraints, constraints)
-  takeSlice(fullQuestions, openQuestions)
+  const lists = {
+    decisions: buildListMeta('decisions'),
+    constraints: buildListMeta('constraints'),
+    open_questions: buildListMeta('open_questions')
+  }
+  const truncated = lists.decisions.truncated || lists.constraints.truncated || lists.open_questions.truncated
 
   return {
     scope: record.scope,
     exists: record.exists,
     version: record.version,
     goal: record.goal,
-    decisions,
-    constraints,
-    open_questions: openQuestions,
-    decision_count: fullDecisions.length,
-    constraint_count: fullConstraints.length,
-    open_question_count: fullQuestions.length,
+    decisions: taken.decisions,
+    constraints: taken.constraints,
+    open_questions: taken.open_questions,
+    decision_count: sources.decisions.length,
+    constraint_count: sources.constraints.length,
+    open_question_count: sources.open_questions.length,
     list_offset: listOffset,
     truncated_by_budget: truncated,
+    lists,
     updated_at: record.updated_at
   }
 }
@@ -784,10 +904,20 @@ function idleJournalStat(file) {
 // lockf uses the platform's native struct flock for F_SETLK. A separate
 // process both observes this process's SQLite locks and leaves them intact.
 const lockedCopy = String.raw`
-import errno, fcntl, os, stat, sys
+import errno, os, stat, sys
+try:
+    import fcntl
+except ImportError:
+    sys.exit('UNSUPPORTED')
 source, dest, limit = sys.argv[1:]
 flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-with os.fdopen(os.open(source, flags), 'rb') as db:
+try:
+    src_fd = os.open(source, flags)
+except FileNotFoundError:
+    sys.exit('CHANGED')
+except OSError as err:
+    sys.exit('IO_ERROR:' + str(err.errno or 0))
+with os.fdopen(src_fd, 'rb') as db:
     fd = db.fileno()
     pending = 0x40000000
     shared = fcntl.LOCK_SH | fcntl.LOCK_NB
@@ -796,7 +926,11 @@ with os.fdopen(os.open(source, flags), 'rb') as db:
         fcntl.lockf(fd, shared, 510, pending + 2)
         fcntl.lockf(fd, fcntl.LOCK_UN, 1, pending)
     except OSError as err:
-        sys.exit('BUSY' if err.errno in (errno.EAGAIN, errno.EACCES) else 'UNSUPPORTED')
+        if err.errno in (errno.EAGAIN, errno.EACCES):
+            sys.exit('BUSY')
+        if err.errno in (errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL):
+            sys.exit('UNSUPPORTED')
+        sys.exit('IO_ERROR:' + str(err.errno or 0))
 
     mode = os.pread(fd, 2, 18)
     if mode == b'\x02\x02':
@@ -807,6 +941,8 @@ with os.fdopen(os.open(source, flags), 'rb') as db:
         journal = os.open(source + '-journal', flags)
     except FileNotFoundError:
         pass
+    except OSError as err:
+        sys.exit('IO_ERROR:' + str(err.errno or 0))
     else:
         with os.fdopen(journal, 'rb') as log:
             info = os.fstat(journal)
@@ -816,15 +952,28 @@ with os.fdopen(os.open(source, flags), 'rb') as db:
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_size > int(limit):
         sys.exit('CHANGED')
-    with os.fdopen(os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as out:
-        remaining = info.st_size
-        while remaining:
-            chunk = db.read(min(remaining, 256 * 1024))
-            if not chunk:
-                sys.exit('CHANGED')
-            out.write(chunk)
-            remaining -= len(chunk)
+    try:
+        dest_fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(dest_fd, 'wb') as out:
+            remaining = info.st_size
+            while remaining:
+                chunk = db.read(min(remaining, 256 * 1024))
+                if not chunk:
+                    sys.exit('CHANGED')
+                out.write(chunk)
+                remaining -= len(chunk)
+    except OSError as err:
+        sys.exit('IO_ERROR:' + str(err.errno or 0))
 `
+
+function sanitizeFsErrorCode(err) {
+  const code = typeof err?.code === 'string' && /^[A-Z0-9_]{2,24}$/.test(err.code) ? err.code : 'IO'
+  return code
+}
+
+function snapshotIoError(reason) {
+  return createStoreError('SNAPSHOT_IO_ERROR', `Snapshot I/O failed (${reason}). Check temp directory permissions and disk space.`)
+}
 
 function copyRollbackSnapshot(source, dest) {
   const unsupported = () => createStoreError('SNAPSHOT_UNSUPPORTED',
@@ -834,13 +983,17 @@ function copyRollbackSnapshot(source, dest) {
     source, dest, String(SNAPSHOT_MAX_BYTES)], { env: {}, encoding: 'utf8', timeout: 5000, maxBuffer: 4096 })
   if (result.status === 0) return true
   if (result.error?.code === 'ETIMEDOUT') throw createStoreError('SNAPSHOT_BUSY', 'Snapshot timed out. Retry later.')
-  switch (result.stderr?.trim()) {
-    case 'BUSY': throw createStoreError('SNAPSHOT_BUSY', 'SQLite database is busy. Retry later.')
-    case 'IS_WAL':
-    case 'CHANGED': return false
-    case 'ACTIVE': throw journalBusy()
-    default: throw unsupported()
-  }
+  if (result.error?.code === 'ENOENT') throw unsupported()
+  if (result.error) throw snapshotIoError(sanitizeFsErrorCode(result.error))
+  const stderr = (result.stderr || '').trim()
+  if (stderr === 'BUSY') throw createStoreError('SNAPSHOT_BUSY', 'SQLite database is busy. Retry later.')
+  if (stderr === 'IS_WAL' || stderr === 'CHANGED') return false
+  if (stderr === 'ACTIVE') throw journalBusy()
+  if (stderr === 'UNSUPPORTED' || /ModuleNotFoundError|ImportError/i.test(stderr)) throw unsupported()
+  const ioMatch = /^IO_ERROR(?::(\d+))?$/.exec(stderr)
+  if (ioMatch) throw snapshotIoError(ioMatch[1] ? `errno ${ioMatch[1]}` : 'copy I/O')
+  const knownCode = /\b(EACCES|EPERM|ENOSPC|EROFS|ENOENT|ENOTDIR|EIO)\b/.exec(stderr)?.[1]
+  throw snapshotIoError(knownCode ?? `helper exit ${result.status ?? 'error'}`)
 }
 
 // Closing any descriptor for the same inode drops this process's POSIX
@@ -858,10 +1011,18 @@ function readSourcePrefix(file, bytes, output = 'pipe') {
   return result.stdout
 }
 
+function openSnapshotDest(dest) {
+  try {
+    return fs.openSync(dest, 'wx', 0o600)
+  } catch (err) {
+    throw snapshotIoError(sanitizeFsErrorCode(err))
+  }
+}
+
 // Copy exactly the sampled length. A growing WAL must never extend the byte budget.
 function copySnapshotFile(source, dest, stat, buffer, main = false) {
   if (main && process.platform !== 'win32') {
-    const output = fs.openSync(dest, 'wx', 0o600)
+    const output = openSnapshotDest(dest)
     try {
       readSourcePrefix(source, stat.size, output)
       return fs.fstatSync(output, { bigint: true }).size === stat.size
@@ -870,13 +1031,17 @@ function copySnapshotFile(source, dest, stat, buffer, main = false) {
   const input = fs.openSync(source, SOURCE_READ_FLAGS)
   try {
     if (!sameFile(stat, fs.fstatSync(input, { bigint: true }))) return false
-    const output = fs.openSync(dest, 'wx', 0o600)
+    const output = openSnapshotDest(dest)
     try {
       let remaining = Number(stat.size)
       while (remaining > 0) {
         const n = fs.readSync(input, buffer, 0, Math.min(buffer.length, remaining), null)
         if (!n) return false
-        fs.writeFileSync(output, buffer.subarray(0, n))
+        try {
+          fs.writeFileSync(output, buffer.subarray(0, n))
+        } catch (err) {
+          throw snapshotIoError(sanitizeFsErrorCode(err))
+        }
         remaining -= n
       }
     } finally {
@@ -949,12 +1114,18 @@ function openSnapshotAttempt(source) {
     throw createStoreError('DB_SIDECAR', 'Incomplete WAL header.')
   }
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'context-hub-read-'))
+  let dir
+  try {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'context-hub-read-'))
+    fs.chmodSync(dir, 0o700)
+  } catch (err) {
+    if (dir) removeSnapshot(dir)
+    throw snapshotIoError(sanitizeFsErrorCode(err))
+  }
   const file = path.join(dir, 'hub.sqlite')
   let db
   let ready = false
   try {
-    fs.chmodSync(dir, 0o700)
     if (mode === 0x0202) {
       if (journalBefore) throw journalBusy()
       const buffer = Buffer.allocUnsafe(256 * 1024)
@@ -1272,6 +1443,68 @@ export class ContextHubStore {
     return Boolean(row?.found)
   }
 
+  #countStoredSections(row) {
+    const raw = typeof row.sections_json === 'string' ? row.sections_json.trim() : ''
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed.length
+      } catch {
+        // Fall through to safe legacy recompute.
+      }
+    }
+    if (Number(row.char_count ?? 0) === 0) return 1
+    const contentRow = this.db
+      .prepare('SELECT content FROM entries WHERE scope = ? AND key = ?')
+      .get(row.scope, row.key)
+    return parseMarkdownSections(String(contentRow?.content || '')).length
+  }
+
+  #notFoundHints(scope, key) {
+    if (this.missingReadonlyDb || !this.#hasTable('entries')) {
+      return { scope_total_entries: 0, available_handles: [], available_scopes: [] }
+    }
+    const countRow = this.db
+      .prepare('SELECT COUNT(*) AS n FROM entries WHERE scope = ?')
+      .get(scope)
+    const scopeTotal = Number(countRow?.n ?? 0)
+    if (scopeTotal === 0) {
+      const scopes = this.db
+        .prepare('SELECT DISTINCT scope FROM entries ORDER BY scope ASC LIMIT 5')
+        .all()
+        .map((r) => String(r.scope))
+      return { scope_total_entries: 0, available_handles: [], available_scopes: scopes }
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT scope, key, updated_at
+         FROM entries
+         WHERE scope = ?
+         ORDER BY updated_at DESC
+         LIMIT 50`
+      )
+      .all(scope)
+    const keyLower = key.toLowerCase()
+    const keyTokens = keyLower.split(/[-_./:\s]+/).filter(Boolean)
+    const ranked = rows
+      .map((r) => {
+        const candLower = String(r.key).toLowerCase()
+        let score = 0
+        if (candLower.startsWith(keyLower) || keyLower.startsWith(candLower)) score += 30
+        else if (candLower.includes(keyLower) || keyLower.includes(candLower)) score += 20
+        for (const tok of keyTokens) {
+          if (tok.length >= 2 && candLower.includes(tok)) score += 5
+        }
+        return { handle: formatHandle(r.scope, r.key), score, updated_at: Number(r.updated_at ?? 0) }
+      })
+      .sort((a, b) => (b.score - a.score) || (b.updated_at - a.updated_at))
+    return {
+      scope_total_entries: scopeTotal,
+      available_handles: ranked.slice(0, 5).map((r) => r.handle),
+      available_scopes: []
+    }
+  }
+
   listIndex(params = {}) {
     assertPlainObject(params, 'ctx_index arguments')
     assertAllowedKeys(params, ['scope', 'limit', 'offset'], 'ctx_index')
@@ -1301,7 +1534,7 @@ export class ContextHubStore {
     const rows = scope
       ? this.db
           .prepare(
-            `SELECT scope, key, title, summary, content, char_count, author_bot, item_ref, created_at, updated_at
+            `SELECT scope, key, title, summary, sections_json, char_count, author_bot, item_ref, created_at, updated_at
              FROM entries
              WHERE scope = ?
              ORDER BY updated_at DESC, key ASC
@@ -1310,7 +1543,7 @@ export class ContextHubStore {
           .all(scope, limit, offset)
       : this.db
           .prepare(
-            `SELECT scope, key, title, summary, content, char_count, author_bot, item_ref, created_at, updated_at
+            `SELECT scope, key, title, summary, sections_json, char_count, author_bot, item_ref, created_at, updated_at
              FROM entries
              ORDER BY updated_at DESC, scope ASC, key ASC
              LIMIT ? OFFSET ?`
@@ -1322,8 +1555,7 @@ export class ContextHubStore {
     let truncatedByBudget = false
 
     for (const row of rows) {
-      // Recompute section_count consistently with getEntry so legacy rows match.
-      const sections = parseMarkdownSections(String(row.content || ''))
+      const sectionCount = this.#countStoredSections(row)
       const handle = formatHandle(row.scope, row.key)
       const item = {
         handle,
@@ -1332,7 +1564,7 @@ export class ContextHubStore {
         title: row.title,
         summary: row.summary,
         char_count: row.char_count,
-        section_count: sections.length,
+        section_count: sectionCount,
         author_bot: row.author_bot ?? null,
         item_ref: row.item_ref ?? null,
         created_at: row.created_at,
@@ -1380,24 +1612,31 @@ export class ContextHubStore {
     if (params.section !== undefined) {
       if (typeof params.section === 'number') {
         if (!Number.isSafeInteger(params.section) || params.section < 1) {
-          throw createStoreError('INVALID_PARAMS', 'Field "section" number must be a positive integer >= 1')
+          const msg = 'Field "section" number must be a positive integer >= 1.'
+          throw createStoreError('INVALID_PARAMS', msg, { field: 'section', safeMessage: msg })
         }
         sectionQuery = { kind: 'index', value: params.section }
       } else if (typeof params.section === 'string') {
         const trimmed = params.section.trim()
         if (!trimmed) {
-          throw createStoreError('INVALID_PARAMS', 'Field "section" string must be non-empty')
+          const msg = 'Field "section" string must be non-empty.'
+          throw createStoreError('INVALID_PARAMS', msg, { field: 'section', safeMessage: msg })
         }
         sectionQuery = { kind: 'heading', value: trimmed }
       } else {
-        throw createStoreError('INVALID_PARAMS', 'Field "section" must be a positive integer or a non-empty string')
+        const msg = 'Field "section" must be a positive integer (>= 1) or a non-empty heading string.'
+        throw createStoreError('INVALID_PARAMS', msg, { field: 'section', safeMessage: msg })
       }
     }
 
     if (this.missingReadonlyDb || !this.#hasTable('entries')) {
       throw createStoreError('NOT_FOUND', `Entry not found: ${formatHandle(scope, key)}`, {
         error_code: 'NOT_FOUND',
-        handle: formatHandle(scope, key)
+        handle: formatHandle(scope, key),
+        scope,
+        scope_total_entries: 0,
+        available_handles: [],
+        available_scopes: []
       })
     }
 
@@ -1411,15 +1650,27 @@ export class ContextHubStore {
       .get(scope, key)
 
     if (!row) {
-      throw createStoreError('NOT_FOUND', `Entry not found: ${formatHandle(scope, key)}`, {
+      const hints = this.#notFoundHints(scope, key)
+      const hintText = hints.available_handles.length > 0
+        ? ` Scope "${scope}" has ${hints.scope_total_entries} entries; try: ${hints.available_handles.join(', ')}`
+        : hints.available_scopes.length > 0
+          ? ` Scope "${scope}" has no entries; available scopes: ${hints.available_scopes.join(', ')}`
+          : ''
+      throw createStoreError('NOT_FOUND', `Entry not found: ${formatHandle(scope, key)}.${hintText}`, {
         error_code: 'NOT_FOUND',
-        handle: formatHandle(scope, key)
+        handle: formatHandle(scope, key),
+        scope,
+        ...hints
       })
     }
 
     const content = String(row.content || '')
     const sections = parseMarkdownSections(content)
     const handle = formatHandle(row.scope, row.key)
+    const boundedSectionsToc = sections.slice(0, 20).map((s) => ({
+      index: s.index,
+      heading: truncateHeadingPreview(s.heading, 120)
+    }))
 
     let targetStart = 0
     let targetEnd = content.length
@@ -1431,8 +1682,15 @@ export class ContextHubStore {
         if (!found) {
           throw createStoreError(
             'SECTION_NOT_FOUND',
-            `Section ${sectionQuery.value} not found in ${handle} (available: 1..${sections.length})`,
-            { error_code: 'SECTION_NOT_FOUND', handle, section: sectionQuery.value, total_sections: sections.length }
+            `Section ${sectionQuery.value} not found in ${handle} (valid range: 1..${sections.length}).`,
+            {
+              error_code: 'SECTION_NOT_FOUND',
+              handle,
+              section: sectionQuery.value,
+              total_sections: sections.length,
+              valid_section_range: `1..${sections.length}`,
+              available_sections: boundedSectionsToc
+            }
           )
         }
         selectedSection = found
@@ -1441,8 +1699,15 @@ export class ContextHubStore {
         if (!found) {
           throw createStoreError(
             'SECTION_NOT_FOUND',
-            `Section matching "${sectionQuery.value}" not found in ${handle}`,
-            { error_code: 'SECTION_NOT_FOUND', handle, section: sectionQuery.value }
+            `Section matching "${sectionQuery.value}" not found in ${handle} (valid range: 1..${sections.length}).`,
+            {
+              error_code: 'SECTION_NOT_FOUND',
+              handle,
+              section: sectionQuery.value,
+              total_sections: sections.length,
+              valid_section_range: `1..${sections.length}`,
+              available_sections: boundedSectionsToc
+            }
           )
         }
         selectedSection = found
@@ -1485,15 +1750,19 @@ export class ContextHubStore {
 
     // Ensure returned text + metadata fits safely inside MAX_TOOL_PAYLOAD_BYTES UTF-8.
     const maxTextBytes = 16 * 1024
+    let truncatedByBytes = false
     if (Buffer.byteLength(sliced.text, 'utf8') > maxTextBytes) {
       const fitted = truncateUtf8ToBytes(sliced.text, maxTextBytes)
       sliced = { start: sliced.start, end: sliced.start + fitted.length, text: fitted }
+      truncatedByBytes = true
     }
 
     const hasMore = sliced.end < targetEnd
     const nextOffset = hasMore ? sliced.end - targetStart : null
     const truncationNotice = hasMore
-      ? `Truncated output (${sliced.text.length} of ${sectionLength} chars shown; max_chars=${maxChars}). Call ctx_get with offset=${nextOffset} to continue.`
+      ? truncatedByBytes
+        ? `Truncated output (${sliced.text.length} of ${sectionLength} chars shown; 16 KiB UTF-8 byte budget reached, max_chars=${maxChars}). Call ctx_get with offset=${nextOffset} to continue.`
+        : `Truncated output (${sliced.text.length} of ${sectionLength} chars shown; max_chars=${maxChars}). Call ctx_get with offset=${nextOffset} to continue.`
       : null
 
     const sectionView = capSectionsForResponse(sections, MAX_SECTIONS_RESPONSE_BYTES)
@@ -1517,6 +1786,8 @@ export class ContextHubStore {
       truncated: hasMore,
       next_offset: nextOffset,
       truncation_notice: truncationNotice,
+      byte_budget: maxTextBytes,
+      truncated_by_bytes: truncatedByBytes,
       sections: sectionView.sections,
       total_sections: sectionView.total_sections,
       sections_truncated: sectionView.sections_truncated,
@@ -1528,20 +1799,83 @@ export class ContextHubStore {
 
   searchEntries(params) {
     assertPlainObject(params, 'ctx_search arguments')
-    assertAllowedKeys(params, ['scope', 'query', 'limit'], 'ctx_search')
+    assertAllowedKeys(params, ['scope', 'query', 'limit', 'offset'], 'ctx_search')
 
     const query = assertNonEmptyString(params.query, 'query', MAX_QUERY_CHARS)
     const scope = params.scope === undefined ? null : validateScope(params.scope)
     const limit = params.limit === undefined ? 10 : assertSafeIntegerRange(params.limit, 'limit', 1, 50)
+    const offset =
+      params.offset === undefined
+        ? 0
+        : assertSafeIntegerRange(params.offset, 'offset', 0, Number.MAX_SAFE_INTEGER)
 
     if (this.missingReadonlyDb || !this.#hasTable('entries')) {
-      return { query, scope, count: 0, mode: 'empty', truncated_by_budget: false, hits: [] }
+      return {
+        query,
+        scope,
+        mode: 'empty',
+        count: 0,
+        total_count: 0,
+        offset,
+        has_more: false,
+        next_offset: null,
+        truncated_by_budget: false,
+        hits: []
+      }
     }
 
-    const needsLiteral = queryNeedsLiteralSearch(query)
-    let ftsRows = []
-    let literalRows = []
+    const SCAN_CAP = 500
+    const rawTokens = query.split(/\s+/).filter(Boolean)
+    const uniqueTokens = []
+    const seenTokLower = new Set()
+    for (const tok of rawTokens) {
+      const lower = tok.toLowerCase()
+      if (seenTokLower.has(lower)) continue
+      seenTokLower.add(lower)
+      uniqueTokens.push(tok)
+      if (uniqueTokens.length >= 12) break
+    }
 
+    // Extract exact ctx://scope/key handles present as full query or embedded tokens.
+    const exactHandles = []
+    const exactHandleSet = new Set()
+    const recordHandleCandidate = (raw) => {
+      const cleaned = raw.replace(/[),.;:!?\]}>"'`。，；：！？]+$/g, '')
+      if (!cleaned.startsWith('ctx://')) return
+      try {
+        const parsed = parseHandle(cleaned)
+        if (scope && parsed.scope !== scope) return
+        const idKey = `${parsed.scope}\0${parsed.key}`
+        if (!exactHandleSet.has(idKey)) {
+          exactHandleSet.add(idKey)
+          exactHandles.push(parsed)
+        }
+      } catch {
+        // Ignore malformed ctx:// fragments.
+      }
+    }
+    recordHandleCandidate(query)
+    for (const tok of uniqueTokens) {
+      if (tok.includes('ctx://')) {
+        const matches = tok.match(/ctx:\/\/[^\s"'`<>()[\]{}]+/g) ?? []
+        for (const m of matches) recordHandleCandidate(m)
+      }
+    }
+
+    const exactHandleRows = []
+    if (exactHandles.length > 0) {
+      const stmt = this.db.prepare(
+        `SELECT scope, key, title, summary, content, sections_json, char_count, updated_at
+         FROM entries
+         WHERE scope = ? AND key = ?`
+      )
+      for (const h of exactHandles) {
+        const found = stmt.get(h.scope, h.key)
+        if (found) exactHandleRows.push(found)
+      }
+    }
+
+    let ftsRows = []
     const ftsQuery = escapeFtsQuery(query)
     if (ftsQuery && this.#hasTable('entries_fts')) {
       try {
@@ -1555,7 +1889,7 @@ export class ContextHubStore {
                  ORDER BY bm25(entries_fts), e.updated_at DESC
                  LIMIT ?`
               )
-              .all(ftsQuery, scope, limit)
+              .all(ftsQuery, scope, SCAN_CAP)
           : this.db
               .prepare(
                 `SELECT e.scope, e.key, e.title, e.summary, e.content, e.sections_json, e.char_count, e.updated_at
@@ -1565,73 +1899,168 @@ export class ContextHubStore {
                  ORDER BY bm25(entries_fts), e.updated_at DESC
                  LIMIT ?`
               )
-              .all(ftsQuery, limit)
+              .all(ftsQuery, SCAN_CAP)
       } catch {
         ftsRows = []
       }
     }
 
-    if (needsLiteral || ftsRows.length === 0) {
-      const likeArg = `%${escapeLikePattern(query)}%`
-      literalRows = scope
-        ? this.db
-            .prepare(
-              `SELECT scope, key, title, summary, content, sections_json, char_count, updated_at
-               FROM entries
-               WHERE scope = ? AND (
-                 title LIKE ? ESCAPE '\\' OR
-                 summary LIKE ? ESCAPE '\\' OR
-                 content LIKE ? ESCAPE '\\' OR
-                 key LIKE ? ESCAPE '\\'
-               )
-               ORDER BY updated_at DESC
-               LIMIT ?`
-            )
-            .all(scope, likeArg, likeArg, likeArg, likeArg, limit)
-        : this.db
-            .prepare(
-              `SELECT scope, key, title, summary, content, sections_json, char_count, updated_at
-               FROM entries
-               WHERE (
-                 title LIKE ? ESCAPE '\\' OR
-                 summary LIKE ? ESCAPE '\\' OR
-                 content LIKE ? ESCAPE '\\' OR
-                 key LIKE ? ESCAPE '\\' OR
-                 scope LIKE ? ESCAPE '\\'
-               )
-               ORDER BY updated_at DESC
-               LIMIT ?`
-            )
-            .all(likeArg, likeArg, likeArg, likeArg, likeArg, limit)
+    // Bounded multi-word AND literal fallback: covers CJK multi-word, English substrings,
+    // hyphenated/plural tokens, and ctx:// handle references without any SQLite schema migration.
+    const whereClauses = []
+    const sqlParams = []
+    if (scope) {
+      whereClauses.push('scope = ?')
+      sqlParams.push(scope)
+    }
+    for (const tok of uniqueTokens) {
+      const likeArg = `%${escapeLikePattern(tok)}%`
+      let parsedTokHandle = null
+      if (tok.startsWith('ctx://')) {
+        try {
+          parsedTokHandle = parseHandle(tok.replace(/[),.;:!?\]}>"'`。，；：！？]+$/g, ''))
+        } catch {
+          parsedTokHandle = null
+        }
+      }
+      if (parsedTokHandle) {
+        whereClauses.push(
+          `( (scope = ? AND key = ?) OR title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' )`
+        )
+        sqlParams.push(parsedTokHandle.scope, parsedTokHandle.key, likeArg, likeArg, likeArg)
+      } else if (scope) {
+        whereClauses.push(
+          `( title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\' )`
+        )
+        sqlParams.push(likeArg, likeArg, likeArg, likeArg)
+      } else {
+        whereClauses.push(
+          `( title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\' OR scope LIKE ? ESCAPE '\\' )`
+        )
+        sqlParams.push(likeArg, likeArg, likeArg, likeArg, likeArg)
+      }
     }
 
-    const merged = []
-    const seen = new Set()
-    const pushUnique = (row, matchKind) => {
+    const firstTokenLike = `%${escapeLikePattern(uniqueTokens[0] ?? query)}%`
+    const literalRows = this.db
+      .prepare(
+        `SELECT scope, key, title, summary, content, sections_json, char_count, updated_at
+         FROM entries
+         WHERE ${whereClauses.join(' AND ')}
+         ORDER BY
+           CASE
+             WHEN title LIKE ? ESCAPE '\\' THEN 2
+             WHEN summary LIKE ? ESCAPE '\\' THEN 1
+             ELSE 0
+           END DESC,
+           updated_at DESC
+         LIMIT ?`
+      )
+      .all(...sqlParams, firstTokenLike, firstTokenLike, SCAN_CAP)
+
+    const mergedMap = new Map()
+    const addCandidate = (row, sourceKind, ftsIdx = -1) => {
       const idKey = `${row.scope}\0${row.key}`
-      if (seen.has(idKey)) return
-      seen.add(idKey)
-      merged.push({ row, matchKind })
+      const existing = mergedMap.get(idKey)
+      if (!existing) {
+        mergedMap.set(idKey, {
+          row,
+          fromExactHandle: sourceKind === 'exact',
+          fromLiteral: sourceKind === 'literal',
+          fromFts: sourceKind === 'fts5',
+          ftsIdx
+        })
+      } else {
+        if (sourceKind === 'exact') existing.fromExactHandle = true
+        if (sourceKind === 'literal') existing.fromLiteral = true
+        if (sourceKind === 'fts5') {
+          existing.fromFts = true
+          if (existing.ftsIdx < 0 || ftsIdx < existing.ftsIdx) existing.ftsIdx = ftsIdx
+        }
+      }
     }
 
-    for (const row of literalRows) pushUnique(row, 'literal')
-    for (const row of ftsRows) pushUnique(row, 'fts5')
+    for (const row of exactHandleRows) addCandidate(row, 'exact')
+    for (const row of literalRows) addCandidate(row, 'literal')
+    for (let i = 0; i < ftsRows.length; i += 1) addCandidate(ftsRows[i], 'fts5', i)
 
-    const finalRows = merged.slice(0, limit)
+    const queryLower = query.toLowerCase()
+    const tokenLowers = uniqueTokens.map((t) => t.toLowerCase())
+
+    const ranked = Array.from(mergedMap.values()).map((cand) => {
+      const { row } = cand
+      const handle = formatHandle(row.scope, row.key)
+      const handleLower = handle.toLowerCase()
+      const titleLower = String(row.title || '').toLowerCase()
+      const keyLower = String(row.key || '').toLowerCase()
+      const summaryLower = String(row.summary || '').toLowerCase()
+      const idKey = `${row.scope}\0${row.key}`
+
+      let score = 0
+      if (handleLower === queryLower) {
+        score += 10000
+      } else if (exactHandleSet.has(idKey)) {
+        score += 9000
+      }
+
+      if (titleLower.includes(queryLower)) {
+        score += 2000
+      } else {
+        let titleHits = 0
+        for (const t of tokenLowers) {
+          if (titleLower.includes(t)) titleHits += 1
+        }
+        if (titleHits === tokenLowers.length && tokenLowers.length > 0) score += 1500
+        else if (titleHits > 0) score += Math.round((titleHits / tokenLowers.length) * 400)
+      }
+
+      if (keyLower.includes(queryLower)) {
+        score += 1200
+      }
+
+      if (summaryLower.includes(queryLower)) {
+        score += 800
+      } else {
+        let summaryHits = 0
+        for (const t of tokenLowers) {
+          if (summaryLower.includes(t)) summaryHits += 1
+        }
+        if (summaryHits === tokenLowers.length && tokenLowers.length > 0) score += 600
+        else if (summaryHits > 0) score += Math.round((summaryHits / tokenLowers.length) * 200)
+      }
+
+      if (cand.fromLiteral) {
+        score += 250
+      }
+      if (cand.fromFts) {
+        score += 100 + Math.max(0, 100 - cand.ftsIdx)
+      }
+
+      return { ...cand, score }
+    })
+
+    ranked.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score
+      if (b.row.updated_at !== a.row.updated_at) return b.row.updated_at - a.row.updated_at
+      return a.row.scope.localeCompare(b.row.scope) || a.row.key.localeCompare(b.row.key)
+    })
+
+    const hasLiteralAny = literalRows.length > 0 || exactHandleRows.length > 0
     const mode =
-      literalRows.length > 0 && ftsRows.length > 0
+      hasLiteralAny && ftsRows.length > 0
         ? 'hybrid'
-        : literalRows.length > 0
+        : hasLiteralAny
           ? 'literal'
           : ftsRows.length > 0
             ? 'fts5'
             : 'empty'
 
+    const pageCandidates = ranked.slice(offset, offset + limit)
     const hits = []
     let bytesUsed = 256
     let truncatedByBudget = false
 
-    for (const { row } of finalRows) {
+    for (const { row } of pageCandidates) {
       const { matchedSection, snippet } = buildSnippet(row, query)
       const hit = {
         handle: formatHandle(row.scope, row.key),
@@ -1652,11 +2081,17 @@ export class ContextHubStore {
       bytesUsed += hitBytes
     }
 
+    const totalCount = ranked.length
+    const hasMore = offset + hits.length < totalCount
     return {
       query,
       scope,
       mode,
       count: hits.length,
+      total_count: totalCount,
+      offset,
+      has_more: hasMore,
+      next_offset: hasMore ? offset + hits.length : null,
       truncated_by_budget: truncatedByBudget,
       hits
     }
@@ -1666,12 +2101,14 @@ export class ContextHubStore {
     let scopeParam
     let listOffset = 0
     let listLimit = MAX_SSOT_LIST_ITEMS
+    let explicitOffset = false
 
     if (isPlainObject(scopeOrParams)) {
       assertAllowedKeys(scopeOrParams, ['scope', 'list_offset', 'list_limit'], 'ctx_ssot_get')
       scopeParam = scopeOrParams.scope
       if (scopeOrParams.list_offset !== undefined) {
         listOffset = assertSafeIntegerRange(scopeOrParams.list_offset, 'list_offset', 0, Number.MAX_SAFE_INTEGER)
+        explicitOffset = true
       }
       if (scopeOrParams.list_limit !== undefined) {
         listLimit = assertSafeIntegerRange(scopeOrParams.list_limit, 'list_limit', 1, MAX_SSOT_LIST_ITEMS)
@@ -1694,7 +2131,9 @@ export class ContextHubStore {
           updated_at: 0
         },
         listOffset,
-        listLimit
+        listLimit,
+        18 * 1024,
+        explicitOffset
       )
     }
     const row = this.db
@@ -1718,7 +2157,9 @@ export class ContextHubStore {
           updated_at: 0
         },
         listOffset,
-        listLimit
+        listLimit,
+        18 * 1024,
+        explicitOffset
       )
     }
 
@@ -1734,7 +2175,9 @@ export class ContextHubStore {
         updated_at: row.updated_at
       },
       listOffset,
-      listLimit
+      listLimit,
+      18 * 1024,
+      explicitOffset
     )
   }
 

@@ -56,12 +56,24 @@ export interface EntryDetail {
   truncated: boolean
   next_offset: number | null
   truncation_notice: string | null
+  byte_budget?: number
+  truncated_by_bytes?: boolean
   sections: MarkdownSection[]
   total_sections: number
   sections_truncated: boolean
   author_bot: string | null
   item_ref: string | null
   updated_at: number
+}
+
+export interface SsotListPageMeta {
+  total: number
+  returned: number
+  offset: number
+  next_offset: number | null
+  truncated: boolean
+  omitted_before: number
+  omitted_after: number
 }
 
 export interface SsotRecord {
@@ -77,6 +89,11 @@ export interface SsotRecord {
   open_question_count?: number
   list_offset?: number
   truncated_by_budget?: boolean
+  lists?: {
+    decisions: SsotListPageMeta
+    constraints: SsotListPageMeta
+    open_questions: SsotListPageMeta
+  }
   updated_at: number
 }
 
@@ -166,11 +183,15 @@ export class ContextHubStore {
     offset?: number
     max_chars?: number
   }): EntryDetail
-  searchEntries(params: { scope?: string; query: string; limit?: number }): {
+  searchEntries(params: { scope?: string; query: string; limit?: number; offset?: number }): {
     query: string
     scope: string | null
     mode: string
     count: number
+    total_count: number
+    offset: number
+    has_more: boolean
+    next_offset: number | null
     truncated_by_budget: boolean
     hits: SearchHit[]
   }

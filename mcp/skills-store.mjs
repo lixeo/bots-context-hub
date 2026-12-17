@@ -108,7 +108,8 @@ function governanceReason(error, fallback = 'IO_ERROR') {
 
 function assertPlainObject(value, label = 'arguments') {
   if (!isPlainObject(value)) {
-    throw createStoreError('INVALID_PARAMS', `${label} must be a JSON object`)
+    const msg = `${label} must be a JSON object.`
+    throw createStoreError('INVALID_PARAMS', msg, { safeMessage: msg })
   }
 }
 
@@ -116,17 +117,16 @@ function assertAllowedKeys(obj, allowedKeys, contextName) {
   const allowed = new Set(allowedKeys)
   for (const key of Object.keys(obj)) {
     if (!allowed.has(key)) {
-      throw createStoreError('INVALID_PARAMS', `Unknown property in ${contextName}`)
+      const msg = `Unknown property in ${contextName}. Allowed fields: ${allowedKeys.join(', ')}.`
+      throw createStoreError('INVALID_PARAMS', msg, { safeMessage: msg, allowed: allowedKeys })
     }
   }
 }
 
 function assertSafeIntegerRange(value, fieldName, min, max) {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
-    throw createStoreError(
-      'INVALID_PARAMS',
-      `Field "${fieldName}" must be an integer between ${min} and ${max}`
-    )
+    const msg = `Field "${fieldName}" must be an integer between ${min} and ${max}.`
+    throw createStoreError('INVALID_PARAMS', msg, { field: fieldName, safeMessage: msg })
   }
   return value
 }
@@ -206,10 +206,8 @@ function capSectionsForResponse(sections, maxBytes = MAX_SECTIONS_RESPONSE_BYTES
  */
 export function validateSkillId(skillId, fieldName = 'skill_id') {
   if (typeof skillId !== 'string' || !SKILL_ID_RE.test(skillId)) {
-    throw createStoreError(
-      'INVALID_PARAMS',
-      `Field "${fieldName}" must be a valid skill slug matching /^[a-z0-9][a-z0-9._-]{0,127}$/`
-    )
+    const msg = `Field "${fieldName}" must be a valid skill slug matching /^[a-z0-9][a-z0-9._-]{0,127}$/.`
+    throw createStoreError('INVALID_PARAMS', msg, { field: fieldName, safeMessage: msg })
   }
   return skillId
 }
@@ -1616,11 +1614,27 @@ export function scanSkillInventory(options = {}) {
       }
 
       const state = scanBotSkillsState(botReal)
+      const availableSourceIds = new Set([
+        ...globalSkills.map((s) => s.skillId),
+        ...vaultSkills.map((s) => s.skillId)
+      ])
+      const expectedSkills =
+        state.profile && hasOwn(profiles, state.profile) ? profiles[state.profile].slice() : []
+      const missingSources = expectedSkills.filter((skillId) => !availableSourceIds.has(skillId))
+      const profileStatus =
+        !state.profile || !hasOwn(profiles, state.profile)
+          ? 'unassigned'
+          : missingSources.length > 0
+            ? 'partial_missing_sources'
+            : 'complete'
       bots.push({
         dirName: entryName,
         botName,
         botId,
         profile: state.profile,
+        expectedSkills,
+        missingSources,
+        profileStatus,
         pendingAction: state.pendingAction,
         canExitPending: state.canExitPending,
         retainedSkills: state.retainedSkills,
@@ -3015,22 +3029,26 @@ function resolveReferenceFileSafe(skillRealDir, relInsideRefs) {
  */
 export function searchSkills(params, options = {}) {
   assertPlainObject(params, 'skill_search arguments')
-  assertAllowedKeys(params, ['query', 'source', 'category', 'limit'], 'skill_search')
+  assertAllowedKeys(params, ['query', 'source', 'category', 'limit', 'offset'], 'skill_search')
 
   if (typeof params.query !== 'string') {
-    throw createStoreError('INVALID_PARAMS', 'Field "query" must be a string')
+    const msg = 'Field "query" must be a string.'
+    throw createStoreError('INVALID_PARAMS', msg, { field: 'query', safeMessage: msg })
   }
   if (codePointLength(params.query) > MAX_QUERY_CHARS) {
-    throw createStoreError('INVALID_PARAMS', `Field "query" exceeds max length of ${MAX_QUERY_CHARS} characters`)
+    const msg = `Field "query" exceeds max length of ${MAX_QUERY_CHARS} characters.`
+    throw createStoreError('INVALID_PARAMS', msg, { field: 'query', safeMessage: msg })
   }
   const query = params.query.trim()
   if (!query) {
-    throw createStoreError('INVALID_PARAMS', 'Field "query" must be a non-empty string')
+    const msg = 'Field "query" must be a non-empty string.'
+    throw createStoreError('INVALID_PARAMS', msg, { field: 'query', safeMessage: msg })
   }
 
   const source = params.source === undefined ? 'all' : params.source
   if (source !== 'all' && source !== 'vault' && source !== 'global') {
-    throw createStoreError('INVALID_PARAMS', 'Field "source" must be one of "all", "vault", "global"')
+    const msg = 'Field "source" must be one of "all", "vault", "global".'
+    throw createStoreError('INVALID_PARAMS', msg, { field: 'source', safeMessage: msg })
   }
 
   let category = null
@@ -3040,12 +3058,17 @@ export function searchSkills(params, options = {}) {
       codePointLength(params.category) > MAX_CATEGORY_CHARS ||
       !SKILL_CATEGORIES.has(params.category)
     ) {
-      throw createStoreError('INVALID_PARAMS', 'Field "category" must be a supported skill category')
+      const msg = `Field "category" must be one of: ${Array.from(SKILL_CATEGORIES).join(', ')}.`
+      throw createStoreError('INVALID_PARAMS', msg, { field: 'category', safeMessage: msg })
     }
     category = params.category
   }
 
   const limit = params.limit === undefined ? 5 : assertSafeIntegerRange(params.limit, 'limit', 1, 10)
+  const offset =
+    params.offset === undefined
+      ? 0
+      : assertSafeIntegerRange(params.offset, 'offset', 0, Number.MAX_SAFE_INTEGER)
 
   const paths = resolveSkillPaths(options)
   if (source !== 'global') regularDirectory(paths.vaultDir)
@@ -3075,6 +3098,7 @@ export function searchSkills(params, options = {}) {
   }
 
   const tokens = query.split(/\s+/).filter(Boolean)
+  const isWildcard = query === '*'
   const scored = []
 
   for (const rec of candidates) {
@@ -3083,7 +3107,10 @@ export function searchSkills(params, options = {}) {
     let score = 0
     let matchReason = ''
 
-    if (rec.skillId.toLowerCase() === query.toLowerCase() || rec.name.toLowerCase() === query.toLowerCase()) {
+    if (isWildcard) {
+      score = 10
+      matchReason = 'wildcard_all'
+    } else if (rec.skillId.toLowerCase() === query.toLowerCase() || rec.name.toLowerCase() === query.toLowerCase()) {
       score = 100
       matchReason = 'exact_name'
     } else if (
@@ -3119,11 +3146,12 @@ export function searchSkills(params, options = {}) {
     return a.rec.skillId.localeCompare(b.rec.skillId)
   })
 
+  const total = scored.length
   const hits = []
   let bytesUsed = 256
   let truncatedByBudget = false
 
-  for (const { rec, matchReason } of scored.slice(0, limit)) {
+  for (const { rec, matchReason } of scored.slice(offset, offset + limit)) {
     const summaryName = safeTruncate(String(rec.name || rec.skillId), 128)
     const summaryDesc =
       rec.description.length > 320 ? `${safeTruncate(rec.description, 317)}...` : rec.description
@@ -3148,11 +3176,17 @@ export function searchSkills(params, options = {}) {
     bytesUsed += hitBytes
   }
 
+  const hasMore = offset + hits.length < total
   return {
     query,
     source,
     category,
     count: hits.length,
+    total,
+    offset,
+    has_more: hasMore,
+    next_offset: hasMore ? offset + hits.length : null,
+    truncated: truncatedByBudget || hasMore,
     truncated_by_budget: truncatedByBudget,
     hits
   }
@@ -3173,7 +3207,8 @@ export function getSkillContent(params, options = {}) {
   const skillId = validateSkillId(params.skill_id, 'skill_id')
   const source = params.source === undefined ? 'auto' : params.source
   if (source !== 'auto' && source !== 'vault' && source !== 'global') {
-    throw createStoreError('INVALID_PARAMS', 'Field "source" must be one of "auto", "vault", "global"')
+    const msg = 'Field "source" must be one of "auto", "vault", "global".'
+    throw createStoreError('INVALID_PARAMS', msg, { field: 'source', safeMessage: msg })
   }
 
   const relReferencePath =
@@ -3189,20 +3224,24 @@ export function getSkillContent(params, options = {}) {
   if (params.section !== undefined) {
     if (typeof params.section === 'number') {
       if (!Number.isSafeInteger(params.section) || params.section < 1) {
-        throw createStoreError('INVALID_PARAMS', 'Field "section" number must be a positive integer >= 1')
+        const msg = 'Field "section" number must be a positive integer >= 1.'
+        throw createStoreError('INVALID_PARAMS', msg, { field: 'section', safeMessage: msg })
       }
       sectionQuery = { kind: 'index', value: params.section }
     } else if (typeof params.section === 'string') {
       if (codePointLength(params.section) > MAX_QUERY_CHARS) {
-        throw createStoreError('INVALID_PARAMS', `Field "section" exceeds max length of ${MAX_QUERY_CHARS} characters`)
+        const msg = `Field "section" exceeds max length of ${MAX_QUERY_CHARS} characters.`
+        throw createStoreError('INVALID_PARAMS', msg, { field: 'section', safeMessage: msg })
       }
       const trimmed = params.section.trim()
       if (!trimmed) {
-        throw createStoreError('INVALID_PARAMS', 'Field "section" string must be non-empty')
+        const msg = 'Field "section" string must be non-empty.'
+        throw createStoreError('INVALID_PARAMS', msg, { field: 'section', safeMessage: msg })
       }
       sectionQuery = { kind: 'heading', value: trimmed }
     } else {
-      throw createStoreError('INVALID_PARAMS', 'Field "section" must be a positive integer or a non-empty string')
+      const msg = 'Field "section" must be a positive integer (>= 1) or a non-empty string.'
+      throw createStoreError('INVALID_PARAMS', msg, { field: 'section', safeMessage: msg })
     }
   }
 

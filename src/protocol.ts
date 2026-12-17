@@ -78,6 +78,8 @@ export interface HubEntryDetail {
   truncated: boolean
   next_offset: number | null
   truncation_notice: string | null
+  byte_budget?: number
+  truncated_by_bytes?: boolean
   sections: HubSection[]
   total_sections: number
   sections_truncated: boolean
@@ -103,9 +105,14 @@ export interface ProviderUsageSummary {
   windowLastDate: string | null
   windowDates: string[]
   freshnessAgeMs: number | null
+  scanAgeMinutes?: number | null
   freshnessSource: 'lastScanCompletedAt' | 'fileMtimeMs' | null
-  freshnessStatus: 'fresh' | 'stale_24h' | 'stale_48h' | 'scan_error' | 'scan_disabled'
+  freshnessStatus: 'fresh' | 'source_newer_than_snapshot' | 'stale_24h' | 'stale_48h' | 'scan_error' | 'scan_disabled'
     | 'missing' | 'read_error' | 'invalid_format' | 'future_timestamp' | 'no_recent_activity'
+  sourceLatestMtimeMs?: number | null
+  sourceNewerThanSnapshot?: boolean
+  sourceLagMinutes?: number | null
+  sourceProbeTruncated?: boolean
   daysWindow: number
   activeDays: number
   inputTokens: number
@@ -131,10 +138,20 @@ export interface L3Metrics {
   ssots: Array<{ scope: string; version: number; updated_at: number; goalMissing: boolean }>
 }
 
+export interface ProviderCoverageSummary {
+  available: boolean
+  totalActiveBots: number
+  coveredBots: number
+  uncoveredBots: number
+  coveredByProvider: Array<{ provider: string; count: number }>
+  uncoveredByProvider: Array<{ provider: string; count: number }>
+}
+
 export interface UsageMetrics {
   l3: L3Metrics
   claude: ProviderUsageSummary
   codex: ProviderUsageSummary
+  providerCoverage?: ProviderCoverageSummary
   globalSkillsCount: number
   globalSkillsThreshold: number
   globalSkillsWarning: boolean
@@ -143,12 +160,13 @@ export interface UsageMetrics {
 }
 
 export interface McpAudit {
-  mcpStatus: 'attached_current' | 'attached_other_source' | 'misconfigured' | 'missing' | 'unknown'
+  mcpStatus: 'attached_current' | 'attached_stale_version' | 'attached_other_source' | 'misconfigured' | 'missing' | 'unknown'
   serviceName: 'bots-context-hub' | null
   transport: 'stdio' | 'remote' | null
   matchesCurrent: boolean | null
-  issue: 'unknown_with_disk_config' | 'unavailable' | 'timeout' | 'invalid_response'
-    | 'invalid_config' | 'other_source' | null
+  staleHubInstall?: boolean
+  issue: 'unknown_with_disk_config' | 'unavailable' | 'runtime_unavailable' | 'timeout' | 'invalid_response'
+    | 'invalid_config' | 'other_source' | 'stale_version' | null
 }
 
 export interface BotComplianceItem extends McpAudit {
@@ -162,6 +180,7 @@ export interface BotComplianceItem extends McpAudit {
   hasSkillFile: boolean | null
   compliant: boolean | null
   canGenerateRegisterCommand: boolean
+  canGenerateReattachCommand?: boolean
 }
 
 export interface ComplianceAudit {
@@ -170,6 +189,9 @@ export interface ComplianceAudit {
   totalBots: number
   activeBots: number
   compliantBots: number
+  mcpAttachedCurrent?: number
+  mcpStaleVersion?: number
+  l1Matched?: number
   bots: BotComplianceItem[]
   canGenerateRegisterCommand: boolean
   canGenerateWorkerCliCommand: boolean
@@ -182,7 +204,10 @@ export interface ComplianceAudit {
   refreshedAt: number
 }
 
-export type LocalCommandRequest = { kind: 'worker' } | { kind: 'register'; botIds: string[] }
+export type LocalCommandRequest =
+  | { kind: 'worker' }
+  | { kind: 'register'; botIds: string[] }
+  | { kind: 'reattach'; botIds: string[] }
 
 export type SkillCategory =
   | 'pstack-principle'
@@ -211,6 +236,8 @@ export interface GlobalSkillSummary {
   upstreamVersion: string | null
   upstreamCommit: string | null
   updatedAt: number
+  referencedByBots?: string[]
+  referencedByProfiles?: string[]
 }
 
 export interface VaultSkillSummary {
@@ -232,6 +259,8 @@ export interface VaultSkillSummary {
   upstreamVersion: string | null
   upstreamCommit: string | null
   updatedAt: number
+  referencedByBots?: string[]
+  referencedByProfiles?: string[]
 }
 
 export interface ManagedBotSkillInfo {
@@ -251,6 +280,9 @@ export interface SkillGovernanceBotItem {
   displayName: string
   activeInOrca: boolean
   profile: string | null
+  expectedSkills?: string[]
+  missingSources?: string[]
+  profileStatus?: 'complete' | 'partial_missing_sources' | 'unassigned'
   pendingAction: 'projection' | 'clear_projection' | null
   canExitPending: boolean
   retainedSkills: string[]
