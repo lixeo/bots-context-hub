@@ -206,7 +206,7 @@ function capSectionsForResponse(sections, maxBytes = MAX_SECTIONS_RESPONSE_BYTES
  */
 export function validateSkillId(skillId, fieldName = 'skill_id') {
   if (typeof skillId !== 'string' || !SKILL_ID_RE.test(skillId)) {
-    const msg = `Field "${fieldName}" must be a valid skill slug matching /^[a-z0-9][a-z0-9._-]{0,127}$/.`
+    const msg = `Field "${fieldName}" must be a lowercase slug (1-128 chars: a-z, 0-9, ".", "_", "-", starting with a-z or 0-9).`
     throw createStoreError('INVALID_PARAMS', msg, { field: fieldName, safeMessage: msg })
   }
   return skillId
@@ -1582,6 +1582,10 @@ export function scanSkillInventory(options = {}) {
     vaultEstimatedTokens += s.estimatedMetadataTokens
   }
 
+  const availableSourceIds = new Set([
+    ...globalSkills.map((s) => s.skillId),
+    ...vaultSkills.map((s) => s.skillId)
+  ])
   const bots = []
   const botsRoot = regularDirectory(paths.botsDir)
   if (botsRoot) {
@@ -1614,10 +1618,6 @@ export function scanSkillInventory(options = {}) {
       }
 
       const state = scanBotSkillsState(botReal)
-      const availableSourceIds = new Set([
-        ...globalSkills.map((s) => s.skillId),
-        ...vaultSkills.map((s) => s.skillId)
-      ])
       const expectedSkills =
         state.profile && hasOwn(profiles, state.profile) ? profiles[state.profile].slice() : []
       const missingSources = expectedSkills.filter((skillId) => !availableSourceIds.has(skillId))

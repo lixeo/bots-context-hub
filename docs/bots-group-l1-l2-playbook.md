@@ -36,7 +36,7 @@
 将本目录内的 [bots-group-context-discipline/SKILL.md](../skills/bots-group-context-discipline/SKILL.md) 复制到：
 
 - 全局技能目录：`~/.agents/skills/bots-group-context-discipline/SKILL.md`，或
-- 单个 Bot 私有技能目录：`~/.orca/bots/<bot-name>/skills/bots-group-context-discipline/SKILL.md`（面板 Tab 3 会校验每个活跃 Bot 是否存在可读的 `SKILL.md`）。
+- 单个 Bot 私有技能目录：`~/.orca/bots/<bot-name>/skills/bots-group-context-discipline/SKILL.md`（面板 Tab 3 以受管技能包指纹匹配 `l1Status === 'matched'` 作为 L1 合规核验口径）。
 
 ---
 

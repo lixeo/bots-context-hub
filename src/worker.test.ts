@@ -1938,3 +1938,78 @@ test('v0.4.0 Tab 4: SkillGovernanceInventory reports per-bot expectedSkills/miss
   assert.deepEqual(unrefGlobal.referencedByBots, [])
   assert.deepEqual(unrefGlobal.referencedByProfiles, [])
 })
+
+test('Review B4 & NB2: isStaleHubServerPath rejects third-party forks/traversal, accepts real old plugin hash, and source probe prioritizes active project by mtime', async () => {
+  const root = createTempRoot()
+  const currentServer = path.join(root, 'opt', 'orca', 'plugins', 'local.bots-context-hub', 'a1b2c3d4e5f60718293a4b5c6d7e8f90', 'mcp', 'server.mjs')
+  const old64Hash = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+  const realOldInstall = path.join(root, 'alt-home', '.config', 'orca', 'plugins', 'local.bots-context-hub', old64Hash, 'mcp', 'server.mjs')
+  const thirdPartyFork = '/tmp/third-party/bots-context-hub/fork/mcp/server.mjs'
+  const traversalSpoof = path.join(root, 'opt', 'orca', 'plugins', 'local.bots-context-hub', old64Hash, '..', '..', 'evil', 'mcp', 'server.mjs')
+
+  fs.mkdirSync(path.dirname(currentServer), { recursive: true })
+  fs.writeFileSync(currentServer, '')
+  fs.writeFileSync(path.join(path.dirname(currentServer), 'cli.mjs'), '')
+
+  const response = (detail: string) =>
+    JSON.stringify({ ok: true, result: { own: [{ name: 'bots-context-hub', remote: false, detail }], inherited: [], problems: {} } })
+
+  // Third-party fork and path traversal must stay attached_other_source (never attached_stale_version)
+  const forkAudit = main.classifyTools(response(`${process.execPath} ${thirdPartyFork}`), currentServer)
+  assert.equal(forkAudit.mcpStatus, 'attached_other_source')
+  assert.equal(forkAudit.staleHubInstall, false)
+
+  const spoofAudit = main.classifyTools(response(`${process.execPath} ${traversalSpoof}`), currentServer)
+  assert.equal(spoofAudit.mcpStatus, 'attached_other_source')
+  assert.equal(spoofAudit.staleHubInstall, false)
+
+  // Real old 64-hex hash under plugins/local.bots-context-hub/<hash>/mcp/server.mjs -> attached_stale_version
+  const oldHashAudit = main.classifyTools(response(`${process.execPath} ${realOldInstall}`), currentServer)
+  assert.equal(oldHashAudit.mcpStatus, 'attached_stale_version')
+  assert.equal(oldHashAudit.staleHubInstall, true)
+  assert.equal(oldHashAudit.issue, 'stale_version')
+
+  // Verify buildComplianceAudit & buildLocalCommands refuse reattach for third-party fork and allow real old hash
+  process.env.BOTS_CONTEXT_HUB_NODE_PATH = process.execPath
+  process.env.BOTS_CONTEXT_HUB_BOTS_DIR = path.join(root, 'empty-bots')
+  const registry = [{ id: 'fork-bot', name: 'ForkBot' }, { id: 'old-hash-bot', name: 'OldHashBot' }]
+  const lookup = {
+    ...main.queryActiveOrcaBots({ env: { BOTS_CONTEXT_HUB_ACTIVE_BOTS: JSON.stringify(registry) } }),
+    cliPath: path.join(root, 'orca-ide')
+  }
+  const runTools = async (_cli: string, args: string[]) =>
+    response(`${process.execPath} ${args[5] === 'fork-bot' ? thirdPartyFork : realOldInstall}`)
+  const audit = await main.buildComplianceAudit(true, lookup, { serverPath: currentServer, runTools })
+  assert.equal(audit.bots.find((b) => b.botId === 'fork-bot')?.mcpStatus, 'attached_other_source')
+  assert.equal(audit.bots.find((b) => b.botId === 'fork-bot')?.canGenerateReattachCommand, false)
+  assert.equal(audit.bots.find((b) => b.botId === 'old-hash-bot')?.mcpStatus, 'attached_stale_version')
+  assert.equal(audit.bots.find((b) => b.botId === 'old-hash-bot')?.canGenerateReattachCommand, true)
+  await assert.rejects(
+    () => main.buildLocalCommands({ kind: 'reattach', botIds: ['fork-bot'] }, { serverPath: currentServer, runTools }, lookup),
+    /本机命令不可用/
+  )
+  const reattach = await main.buildLocalCommands({ kind: 'reattach', botIds: ['old-hash-bot'] }, { serverPath: currentServer, runTools }, lookup)
+  assert.ok(reattach.command.includes('bot tools rm bots-context-hub') && reattach.command.includes(currentServer))
+
+  // NB2: probeLatestSourceActivityMtime sorts subdirectories by mtimeMs desc so active project beats old project with many files
+  const projectsRoot = path.join(root, 'claude-projects')
+  const oldProj = path.join(projectsRoot, 'zzz-old-project')
+  const activeProj = path.join(projectsRoot, 'aaa-active-project')
+  fs.mkdirSync(oldProj, { recursive: true })
+  fs.mkdirSync(activeProj, { recursive: true })
+  const oldMs = Date.UTC(2026, 0, 1, 0, 0, 0)
+  const activeMs = Date.UTC(2026, 3, 14, 18, 0, 0)
+  for (let i = 0; i < 60; i += 1) {
+    const f = path.join(oldProj, `session-${String(i).padStart(3, '0')}.jsonl`)
+    fs.writeFileSync(f, '{}')
+    fs.utimesSync(f, new Date(oldMs), new Date(oldMs))
+  }
+  fs.utimesSync(oldProj, new Date(oldMs), new Date(oldMs))
+  const activeFile = path.join(activeProj, 'latest.jsonl')
+  fs.writeFileSync(activeFile, '{}')
+  fs.utimesSync(activeFile, new Date(activeMs), new Date(activeMs))
+  fs.utimesSync(activeProj, new Date(activeMs), new Date(activeMs))
+
+  const probe = main.probeLatestSourceActivityMtime(projectsRoot, { maxEntries: 25 })
+  assert.equal(probe.latestMtimeMs, activeMs)
+})

@@ -719,16 +719,40 @@ export function probeLatestSourceActivityMtime(
     } catch {
       return
     }
-    // Visit lexicographically newest subdirectories first (e.g. YYYY/MM/DD session folders).
-    entries.sort((a, b) => b.name.localeCompare(a.name))
-    for (const entry of entries) {
+    // Sort directories by mtime descending (then name descending) so recently active projects
+    // and newest YYYY/MM/DD session folders are visited before hitting the entry budget.
+    const rankedEntries = entries
+      .filter((entry) => !entry.name.startsWith('.') && !entry.isSymbolicLink())
+      .map((entry) => {
+        const fullPath = path.join(dir, entry.name)
+        let dirMtime = -1
+        if (entry.isDirectory()) {
+          try {
+            const st = fs.lstatSync(fullPath)
+            if (!st.isSymbolicLink() && st.isDirectory() && Number.isFinite(st.mtimeMs)) {
+              dirMtime = st.mtimeMs
+            }
+          } catch {
+            dirMtime = -1
+          }
+        }
+        return { entry, fullPath, dirMtime }
+      })
+      .sort((a, b) => {
+        if (a.entry.isDirectory() !== b.entry.isDirectory()) {
+          return a.entry.isDirectory() ? -1 : 1
+        }
+        if (a.entry.isDirectory() && b.dirMtime !== a.dirMtime) {
+          return b.dirMtime - a.dirMtime
+        }
+        return b.entry.name.localeCompare(a.entry.name)
+      })
+    for (const { entry, fullPath } of rankedEntries) {
       if (Date.now() > deadline || visited >= maxEntries) {
         truncated = true
         return
       }
-      if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue
       visited += 1
-      const fullPath = path.join(dir, entry.name)
       if (entry.isDirectory()) {
         walk(fullPath, depth + 1)
       } else if (entry.isFile()) {
@@ -1625,18 +1649,36 @@ function verifiedNodePaths(runtime = resolveMcpNodeRuntime()): string[] {
   return canonical && canonical !== executable ? [executable, canonical] : [executable]
 }
 
+function normalizeServerPathForMatch(rawPath: string): string {
+  const slashNorm = rawPath.replace(/\\/g, '/')
+  const driveMatch = /^([a-zA-Z]:)(\/.*)$/.exec(slashNorm)
+  if (driveMatch) {
+    return `${driveMatch[1].toLowerCase()}${path.posix.normalize(driveMatch[2])}`
+  }
+  return path.posix.normalize(slashNorm)
+}
+
 function isStaleHubServerPath(scriptPath: string, currentServerPath: string): boolean {
   if (path.relative(currentServerPath, scriptPath) === '') return false
-  const normScript = scriptPath.replace(/\\/g, '/')
-  if (/(?:^|\/)(?:local\.)?bots-context-hub\/[^/]+\/mcp\/server\.mjs$/i.test(normScript)) {
-    return true
+  const normScript = normalizeServerPathForMatch(scriptPath)
+  const normCurrent = normalizeServerPathForMatch(currentServerPath)
+  if (normScript.toLowerCase() === normCurrent.toLowerCase()) return false
+
+  // (a) Same Orca local.bots-context-hub install root with a different version/contentHash directory.
+  const currentRootMatch = /^(.+\/local\.bots-context-hub)\/[^/]+\/mcp\/server\.mjs$/i.exec(normCurrent)
+  if (currentRootMatch) {
+    const sharedRootPrefix = `${currentRootMatch[1].toLowerCase()}/`
+    const normScriptLower = normScript.toLowerCase()
+    if (normScriptLower.startsWith(sharedRootPrefix)) {
+      const remainder = normScript.slice(sharedRootPrefix.length)
+      if (/^[^/]+\/mcp\/server\.mjs$/i.test(remainder)) {
+        return true
+      }
+    }
   }
-  const normCurrent = currentServerPath.replace(/\\/g, '/')
-  const rootMatch = /^(.+\/(?:local\.)?bots-context-hub)\/[^/]+\/mcp\/server\.mjs$/i.exec(normCurrent)
-  if (rootMatch && normScript.toLowerCase().startsWith(`${rootMatch[1].toLowerCase()}/`) && /\/mcp\/server\.mjs$/i.test(normScript)) {
-    return true
-  }
-  return false
+
+  // (b) Standard Orca plugin install layout: .../plugins/local.bots-context-hub/<16-64 hex hash>/mcp/server.mjs
+  return /(?:^|\/)plugins\/local\.bots-context-hub\/[a-f0-9]{16,64}\/mcp\/server\.mjs$/i.test(normScript)
 }
 
 // Orca returns a display string in own[].detail. Never execute it or pass it to the panel.

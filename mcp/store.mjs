@@ -732,7 +732,6 @@ function capSsotForResponse(
         const cost = ssotItemBytes(src[cur.idx])
         if (cost > remainingBudget) break
         if (used > 0 && used + cost > budgetCap) break
-        if (used === 0 && cost > budgetCap && cost > remainingBudget) break
         taken[key].push(src[cur.idx])
         used += cost
         remainingBudget -= cost
@@ -780,7 +779,6 @@ function capSsotForResponse(
         const cost = ssotItemBytes(src[cur.idx])
         if (cost > remainingBudget) break
         if (used > 0 && used + cost > budgetCap) break
-        if (used === 0 && cost > budgetCap && cost > remainingBudget) break
         taken[key].push(src[cur.idx])
         used += cost
         remainingBudget -= cost
@@ -822,7 +820,7 @@ function capSsotForResponse(
       total,
       returned,
       offset: listOffset,
-      next_offset: omittedAfter > 0 ? listOffset + returned : null,
+      next_offset: omittedAfter > 0 && returned > 0 ? listOffset + returned : null,
       truncated: returned < total,
       omitted_before: clampedStart,
       omitted_after: omittedAfter
@@ -1286,11 +1284,13 @@ export class ContextHubStore {
     const title = assertNonEmptyString(params.title, 'title', MAX_TITLE_CHARS)
     const summary = assertNonEmptyString(params.summary, 'summary', MAX_SUMMARY_CHARS)
     if (typeof params.content !== 'string') {
-      throw createStoreError('INVALID_PARAMS', 'Field "content" must be a string')
+      const msg = 'Field "content" must be a string.'
+      throw createStoreError('INVALID_PARAMS', msg, { field: 'content', safeMessage: msg })
     }
     const content = params.content
     if (codePointLength(content) > MAX_CONTENT_CHARS) {
-      throw createStoreError('INVALID_PARAMS', `Field "content" exceeds max length of ${MAX_CONTENT_CHARS} characters`)
+      const msg = `Field "content" exceeds max length of ${MAX_CONTENT_CHARS} characters.`
+      throw createStoreError('INVALID_PARAMS', msg, { field: 'content', safeMessage: msg })
     }
     const explicitAuthor = assertOptionalNonEmptyString(params.author_bot, 'author_bot', MAX_AUTHOR_CHARS)
     const itemRef = assertOptionalNonEmptyString(params.item_ref, 'item_ref', MAX_ITEM_REF_CHARS)
@@ -1617,6 +1617,10 @@ export class ContextHubStore {
         }
         sectionQuery = { kind: 'index', value: params.section }
       } else if (typeof params.section === 'string') {
+        if (codePointLength(params.section) > MAX_QUERY_CHARS) {
+          const msg = `Field "section" exceeds max length of ${MAX_QUERY_CHARS} characters.`
+          throw createStoreError('INVALID_PARAMS', msg, { field: 'section', safeMessage: msg })
+        }
         const trimmed = params.section.trim()
         if (!trimmed) {
           const msg = 'Field "section" string must be non-empty.'
@@ -1865,7 +1869,7 @@ export class ContextHubStore {
     const exactHandleRows = []
     if (exactHandles.length > 0) {
       const stmt = this.db.prepare(
-        `SELECT scope, key, title, summary, content, sections_json, char_count, updated_at
+        `SELECT scope, key, title, summary, content, char_count, updated_at
          FROM entries
          WHERE scope = ? AND key = ?`
       )
@@ -1882,7 +1886,7 @@ export class ContextHubStore {
         ftsRows = scope
           ? this.db
               .prepare(
-                `SELECT e.scope, e.key, e.title, e.summary, e.content, e.sections_json, e.char_count, e.updated_at
+                `SELECT e.scope, e.key, e.title, e.summary, e.content, e.char_count, e.updated_at
                  FROM entries_fts f
                  JOIN entries e ON e.id = f.entry_id
                  WHERE entries_fts MATCH ? AND e.scope = ?
@@ -1892,7 +1896,7 @@ export class ContextHubStore {
               .all(ftsQuery, scope, SCAN_CAP)
           : this.db
               .prepare(
-                `SELECT e.scope, e.key, e.title, e.summary, e.content, e.sections_json, e.char_count, e.updated_at
+                `SELECT e.scope, e.key, e.title, e.summary, e.content, e.char_count, e.updated_at
                  FROM entries_fts f
                  JOIN entries e ON e.id = f.entry_id
                  WHERE entries_fts MATCH ?
@@ -1944,7 +1948,7 @@ export class ContextHubStore {
     const firstTokenLike = `%${escapeLikePattern(uniqueTokens[0] ?? query)}%`
     const literalRows = this.db
       .prepare(
-        `SELECT scope, key, title, summary, content, sections_json, char_count, updated_at
+        `SELECT scope, key, title, summary, content, char_count, updated_at
          FROM entries
          WHERE ${whereClauses.join(' AND ')}
          ORDER BY
@@ -2242,10 +2246,8 @@ export class ContextHubStore {
 
     const scope = validateScope(params.scope)
     if (params.expected_version === undefined || params.expected_version === null) {
-      throw createStoreError(
-        'INVALID_PARAMS',
-        'Field "expected_version" is required and must be a non-negative integer (use 0 when creating a new SSOT)'
-      )
+      const msg = 'Field "expected_version" is required and must be a non-negative integer (use 0 when creating a new SSOT).'
+      throw createStoreError('INVALID_PARAMS', msg, { field: 'expected_version', safeMessage: msg })
     }
     const expectedVersion = assertSafeIntegerRange(
       params.expected_version,
@@ -2257,13 +2259,12 @@ export class ContextHubStore {
     let nextGoalParam
     if (params.goal !== undefined) {
       if (typeof params.goal !== 'string') {
-        throw createStoreError('INVALID_PARAMS', 'Field "goal" must be a string')
+        const msg = 'Field "goal" must be a string.'
+        throw createStoreError('INVALID_PARAMS', msg, { field: 'goal', safeMessage: msg })
       }
       if (codePointLength(params.goal) > MAX_SSOT_GOAL_CHARS) {
-        throw createStoreError(
-          'INVALID_PARAMS',
-          `Field "goal" exceeds max length of ${MAX_SSOT_GOAL_CHARS} characters`
-        )
+        const msg = `Field "goal" exceeds max length of ${MAX_SSOT_GOAL_CHARS} characters.`
+        throw createStoreError('INVALID_PARAMS', msg, { field: 'goal', safeMessage: msg })
       }
       nextGoalParam = params.goal
     }
@@ -2291,10 +2292,8 @@ export class ContextHubStore {
       // Allow legacy oversized SSOT lists (>100 items) to stay same size or shrink monotonically so they can be cleaned up.
       const limit = current.length > MAX_SSOT_LIST_ITEMS ? current.length : MAX_SSOT_LIST_ITEMS
       if (next.length > limit) {
-        throw createStoreError(
-          'INVALID_PARAMS',
-          `SSOT "${fieldName}" exceeds max item count of ${MAX_SSOT_LIST_ITEMS}`
-        )
+        const msg = `SSOT "${fieldName}" exceeds max item count of ${MAX_SSOT_LIST_ITEMS}.`
+        throw createStoreError('INVALID_PARAMS', msg, { field: fieldName, safeMessage: msg })
       }
       return next
     }

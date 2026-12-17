@@ -2330,4 +2330,114 @@ describe('v0.4.0 regressions (SSOT tail-first, CJK/substring/handle search, list
     const allIds = new Set([...p1.hits, ...p2.hits, ...p3.hits].map((h) => h.skill_id))
     assert.equal(allIds.size, 21)
   })
+
+  test('Review B1/B2/B3: no SSOT pagination loop on zero returned, explicit list_offset wire-trim pops tail, and skill_get/store INVALID_PARAMS preserve field names', () => {
+    const store = openStore({ dbPath: makeTempDb('review-b123.sqlite') })
+    const session = createSessionState()
+    handleJsonRpcMessage(store, {
+      jsonrpc: '2.0', id: 1, method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } }
+    }, session)
+    handleJsonRpcMessage(store, { jsonrpc: '2.0', method: 'notifications/initialized' }, session)
+
+    try {
+      // B1: oversized goal saturating 18 KiB budget so explicit list_offset=0 returns 0 decisions while omitted_after > 0
+      store.patchSsot({
+        scope: 'tight-ssot',
+        expected_version: 0,
+        goal: 'g',
+        add_decisions: ['dec-a', 'dec-b']
+      })
+      store.db.prepare('UPDATE ssot SET goal = ? WHERE scope = ?').run('G'.repeat(18500), 'tight-ssot')
+      const tightRes = store.getSsot({ scope: 'tight-ssot', list_offset: 0, list_limit: 10 })
+      assert.deepEqual(tightRes.decisions, [])
+      assert.equal(tightRes.lists.decisions.returned, 0)
+      assert.equal(tightRes.lists.decisions.omitted_after, 2)
+      assert.equal(tightRes.lists.decisions.next_offset, null)
+      assert.equal(tightRes.lists.decisions.truncated, true)
+      assert.equal(tightRes.truncated_by_budget, true)
+
+      // B2: explicit list_offset=0 fits inside 18 KiB store budget, then triggers wire-frame trim
+      const twenty = Array.from({ length: 20 }, (_, i) => `dec-${String(i + 1).padStart(2, '0')}: ${'x'.repeat(80)}`)
+      store.patchSsot({
+        scope: 'wire-trim',
+        expected_version: 0,
+        goal: 'Wire trim pagination test',
+        add_decisions: twenty
+      })
+      const explicitTrim = handleJsonRpcMessage(store, {
+        jsonrpc: '2.0', id: 2, method: 'tools/call',
+        params: { name: 'ctx_ssot_get', arguments: { scope: 'wire-trim', list_offset: 0, list_limit: 20 } }
+      }, session, { maxResponseFrameBytes: 3000 })
+      const expBody = explicitTrim.result.structuredContent
+      assert.equal(expBody.list_offset, 0)
+      assert.equal(expBody.lists.decisions.offset, 0)
+      assert.equal(expBody.lists.decisions.omitted_before, 0)
+      assert.ok(expBody.lists.decisions.omitted_after > 0)
+      assert.ok(expBody.decisions.length > 0 && expBody.decisions.length < 20)
+      assert.equal(expBody.decisions[0], twenty[0])
+      assert.equal(expBody.lists.decisions.next_offset, expBody.decisions.length)
+      assert.equal(expBody.truncated_by_budget, true)
+
+      // B1 in server.mjs wire-frame trim: when wire budget trims decisions all the way to 0, next_offset must be null
+      const zeroTrim = handleJsonRpcMessage(store, {
+        jsonrpc: '2.0', id: 3, method: 'tools/call',
+        params: { name: 'ctx_ssot_get', arguments: { scope: 'wire-trim', list_offset: 0, list_limit: 20 } }
+      }, session, { maxResponseFrameBytes: 1200 })
+      if (zeroTrim.result?.structuredContent) {
+        const zMeta = zeroTrim.result.structuredContent.lists.decisions
+        assert.equal(zMeta.returned, 0)
+        assert.equal(zMeta.next_offset, null)
+        assert.equal(zMeta.truncated, true)
+      }
+
+      // Contrast: default view (no list_offset) under wire-frame trim keeps the newest tail item
+      const tailTrim = handleJsonRpcMessage(store, {
+        jsonrpc: '2.0', id: 4, method: 'tools/call',
+        params: { name: 'ctx_ssot_get', arguments: { scope: 'wire-trim' } }
+      }, session, { maxResponseFrameBytes: 3000 })
+      const tailBody = tailTrim.result.structuredContent
+      assert.ok(tailBody.decisions.length > 0 && tailBody.decisions.length < 20)
+      assert.equal(tailBody.decisions.at(-1), twenty[19])
+      assert.equal(tailBody.lists.decisions.omitted_after, 0)
+      assert.equal(tailBody.lists.decisions.next_offset, null)
+
+      // B3: MCP skill_get invalid skill_id preserves field name without being redacted by path guard
+      const badSkill = handleJsonRpcMessage(store, {
+        jsonrpc: '2.0', id: 5, method: 'tools/call',
+        params: { name: 'skill_get', arguments: { skill_id: 'BAD_UPPER!' } }
+      }, session)
+      assert.equal(badSkill.error.code, -32602)
+      assert.match(badSkill.error.message, /skill_id/)
+      assert.ok(!badSkill.error.message.includes('BAD_UPPER!'))
+
+      // B3: store.mjs putEntry/patchSsot/getEntry INVALID_PARAMS preserve field names via safeMessage
+      const badContent = handleJsonRpcMessage(store, {
+        jsonrpc: '2.0', id: 6, method: 'tools/call',
+        params: { name: 'ctx_put', arguments: { scope: 's', key: 'k', title: 't', summary: 's', content: 123 } }
+      }, session)
+      assert.match(badContent.error.message, /content/)
+
+      const missingVer = handleJsonRpcMessage(store, {
+        jsonrpc: '2.0', id: 7, method: 'tools/call',
+        params: { name: 'ctx_ssot_patch', arguments: { scope: 's' } }
+      }, session)
+      assert.match(missingVer.error.message, /expected_version/)
+
+      const badGoal = handleJsonRpcMessage(store, {
+        jsonrpc: '2.0', id: 8, method: 'tools/call',
+        params: { name: 'ctx_ssot_patch', arguments: { scope: 's', expected_version: 0, goal: 999 } }
+      }, session)
+      assert.match(badGoal.error.message, /goal/)
+
+      const longSection = handleJsonRpcMessage(store, {
+        jsonrpc: '2.0', id: 9, method: 'tools/call',
+        params: { name: 'ctx_get', arguments: { handle: 'ctx://s/k', section: 'a'.repeat(501) } }
+      }, session)
+      assert.equal(longSection.error.code, -32602)
+      assert.match(longSection.error.message, /section.*500/)
+    } finally {
+      store.close()
+    }
+  })
 })

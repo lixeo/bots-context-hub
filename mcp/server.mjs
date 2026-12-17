@@ -455,7 +455,7 @@ function buildToolSuccessEnvelope(id, resultObj, useStructured) {
  * Dynamically fit a read-tool result inside the exact encoded stdout wire frame budget,
  * accounting for JSON escape expansion (e.g. \t, "), dual content+structuredContent, request ID, and framing header.
  */
-function fitToolResultToWireBudget(toolName, id, resultObj, useStructured, framing, maxBytes) {
+function fitToolResultToWireBudget(toolName, id, resultObj, useStructured, framing, maxBytes, fitOptions = {}) {
   let envelope = buildToolSuccessEnvelope(id, resultObj, useStructured)
   if (encodeWireFrame(envelope, framing).length <= maxBytes) {
     return envelope
@@ -638,11 +638,11 @@ function fitToolResultToWireBudget(toolName, id, resultObj, useStructured, frami
         : undefined,
       truncated_by_budget: true
     }
+    const isDefaultTailView = !fitOptions.explicitListOffset
     const trimKey = (key) => {
       const meta = working.lists?.[key]
-      const tailView = Boolean(meta && meta.omitted_after === 0 && meta.next_offset === null)
       while (working[key].length > 0 && !fits(working)) {
-        if (tailView) {
+        if (isDefaultTailView) {
           working[key].shift()
           if (meta) {
             meta.returned = working[key].length
@@ -655,7 +655,7 @@ function fitToolResultToWireBudget(toolName, id, resultObj, useStructured, frami
           if (meta) {
             meta.returned = working[key].length
             meta.omitted_after += 1
-            meta.next_offset = meta.offset + meta.returned
+            meta.next_offset = meta.returned > 0 && meta.omitted_after > 0 ? meta.offset + meta.returned : null
             meta.truncated = meta.returned < meta.total
           }
         }
@@ -842,7 +842,8 @@ export function handleJsonRpcMessage(store, message, session = createSessionStat
             result,
             useStructured,
             framing,
-            maxResponseFrameBytes
+            maxResponseFrameBytes,
+            { explicitListOffset: isPlainObject(toolArgs) && toolArgs.list_offset !== undefined }
           )
         } catch (toolErr) {
           const code = toolErr?.code
