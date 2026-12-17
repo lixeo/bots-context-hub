@@ -347,7 +347,7 @@ export interface SkillGovernanceBotItem {
   expectedSkills?: string[]
   missingSources?: string[]
   profileStatus?: 'complete' | 'partial_missing_sources' | 'unassigned'
-  pendingAction: 'projection' | 'clear_projection' | null
+  pendingAction: 'projection' | 'clear_projection' | 'refresh_discipline' | null
   canExitPending: boolean
   retainedSkills: string[]
   registeredManagedCount: number

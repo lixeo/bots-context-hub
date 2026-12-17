@@ -37,6 +37,10 @@ function setupFakeInstall(root, pluginKey, hash, { withMcpFiles = true } = {}) {
     for (const file of ['cli.mjs', 'server.mjs', 'store.mjs', 'read-tools.mjs', 'skills-store.mjs', 'skill-publish.mjs']) {
       fs.copyFileSync(path.join(import.meta.dirname, file), path.join(versionDir, 'mcp', file))
     }
+    for (const sub of ['store', 'server', 'skills']) {
+      const srcSub = path.join(import.meta.dirname, sub)
+      if (fs.existsSync(srcSub)) copyDir(srcSub, path.join(versionDir, 'mcp', sub))
+    }
   }
   return versionDir
 }

@@ -17,9 +17,10 @@
 
 | 门禁命令 | 实测结果 | 覆盖要点 |
 | --- | --- | --- |
-| `node --test --test-timeout=15000 mcp/server.test.mjs mcp/cli.test.mjs mcp/shim.test.mjs` | **全绿（0 fail, 0 skipped）** | `store.mjs` 全模式无 Python 回滚快照与 WAL 隔离、`skills-store.mjs` 多运行时别名根与 `mkdir` 锁、8 工具 MCP Stdio 端到端、`shim-runtime.mjs` 与 `mcp-shim`/`cli-shim` 升级跟随及 fail-closed 边界 |
+| `node scripts/check-structure.mjs --json` | **exit 0（0 violations）** | 全仓代码文件 `≤ 800` 行、相对导入/导出 0 循环依赖、`mcp/**` 与 `src/**` 严格单向分层与顶层门面边界 |
+| `node --test --test-timeout=15000 mcp/*.test.mjs` | **全绿（0 fail, 0 skipped）** | `store.mjs` 全模式无 Python 回滚快照与 WAL 隔离、`skills-store.mjs` 多运行时别名根与 `mkdir` 锁、8 工具 MCP Stdio 端到端、`shim-runtime.mjs` 与 `mcp-shim`/`cli-shim` 升级跟随及 fail-closed 边界 |
 | `orca plugin validate . --json` | **exit 0，`valid: true`** | 清单 v2 校验（`version: 0.5.0`、`engines.orca: ">=1.4.248"`、`license: "MIT"`、`capabilities: []`、`statusBarItems`） |
-| `orca plugin test . --json` | **全绿（0 fail, 0 skipped）** | `mcp/*.test.mjs` + `src/worker.test.ts`（跨平台路径/Node+Electron 探针/Keep-Warm/原子迁移与回滚/纪律技能刷新）+ `src/panel.test.tsx`（4 Tab 交互、OpenCode 用量、一键迁移/回滚与故障隔离） |
+| `orca plugin test . --json` | **全绿（0 fail, 0 skipped）** | `mcp/*.test.mjs` + `src/tests/worker.*.test.ts`（跨平台路径/Node+Electron 探针/Keep-Warm/原子迁移与回滚/纪律技能刷新）+ `src/tests/panel.*.test.tsx`（4 Tab 交互、OpenCode 用量、一键迁移/回滚与故障隔离） |
 | `orca plugin check . --json` | **`ok: true`，3/3，0 issues / 0 warnings** | 侧边栏面板 `loaded` / `empty` / `error` 三态场景渲染检查 |
 | `orca plugin types .` + `tsc --noEmit` | **0 errors** | 严格 TypeScript 类型检查 |
 
