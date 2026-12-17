@@ -48,7 +48,7 @@ L1 控制群消息膨胀，L2 则保护单次对话与多轮推理的 **Prompt C
 
 1. **保持前缀稳定**：会话进行中避免频繁修改系统提示词、动态增删 MCP 工具清单或改写早期历史消息，确保服务端前缀缓存持续命中。
 2. **禁止把大块易变内容拼入系统指令**：将动态进展与历史报告放入 L3 Context Hub（`ctx://`）按需读取，而非每次都塞入 Bot 的 `SOUL.md` 或固定前置指令。
-3. **固定监控缓存指标**：通过侧边栏面板 **Tab 2 · Token 体检** 查看近 7 天本地日历窗口内的 Claude / Codex 缓存读取占比（`cacheReadTokens / totalInput`）与复用率；若缓存读占比持续偏低，优先排查是否频繁重建会话或中途改动工具集。
+3. **固定监控缓存指标**：通过侧边栏面板 **Tab 2 · Token 体检** 查看近 7 天本地日历窗口内的 Claude / Codex / OpenCode 缓存读取占比与复用率；若缓存读占比持续偏低，优先排查是否频繁重建会话或中途改动工具集。Pi 1.10.0+ 支持 MCP 但与 Antigravity 均尚未纳入本地用量聚合。
 
 ### 2.2 `host-idle-compaction`（宿主空闲压缩策略）
 
@@ -72,14 +72,14 @@ L1 控制群消息膨胀，L2 则保护单次对话与多轮推理的 **Prompt C
 
 - **Tier 0 · 全局核心（建议 ≤ 12 项；13–30 提醒；> 30 超标）**：仅保留高频跨项目通用技能，降低每轮系统提示基线。
 - **Tier 1 · Bot 角色受管实副本投影**：在侧边栏 **Tab 4 · Skill 治理** 中按角色模板（`group-common` / `lead` / `researcher` / `builder` / `reviewer` / `verifier`）向活跃 Bot 的 `~/.orca/bots/<bot-name>/skills/<skill-id>/` 写入受管真实目录副本，并由 `.orca-skill-managed.json` 登记托管清单；遇到未登记的同名手工技能严格拒绝覆盖，绝不触碰 `bot.json` 或 Orca 自管链接目录。
-- **Tier 2 · `~/.orca/skill-vault` 归档与一键无损回滚**：将低频技能（如 `principle-*` 或低频平台技能）经 Dry-Run 预览确认后归档至 Vault，自动记录原路径与 `~/.claude/skills`、`~/.gemini/config/skills` 中的已核验别名链接，随时可单条或一键全量无损回滚。
+- **Tier 2 · `~/.orca/skill-vault` 归档与一键无损回滚**：将低频技能（如 `principle-*` 或低频平台技能）经 Dry-Run 预览确认后归档至 Vault，自动记录原路径与 Orca `1.4.311` 受管多运行时目录（`~/.claude/skills`、`~/.gemini/config/skills`、`~/.codex/skills`、`~/.cursor/skills`、`~/.pi/agent/skills`、`~/.config/opencode/skills` 等）中的已核验别名链接，随时可单条或一键全量无损回滚。Windows 别名统一以 `junction` 恢复，无需 Developer Mode。
 - **MCP 懒加载兜底**：归档至 Vault 的技能无需常驻全局目录，Bot 可在需要时通过 `skill_search` 检索摘要、再用 `skill_get` 按章节或 `references/<rel>.md` 分段按需加载。
 
-### 2.5 子 Worker 派工速查（v0.4.0）
+### 2.5 子 Worker 派工速查与升级免重挂（v0.5.0）
 
-1. 父 Bot 执行 `ctx_put`，注明 `author_bot`，并维护 SSOT 的 `goal` 与 `expected_version`。派工文本包含目标、验收条件、`ctx://` 句柄、章节和 Tab 3 的 Node 24 只读命令。
+1. 父 Bot 执行 `ctx_put`，注明 `author_bot`，并维护 SSOT 的 `goal` 与 `expected_version`。派工文本包含目标、验收条件、`ctx://` 句柄、章节和 Tab 3 的只读 CLI 命令（默认指向稳定 `~/.orca/context-hub/bin/cli-shim.mjs`）。
 2. 子 Worker 或无私有 MCP 的 Bot 严禁直接 `import ContextHubStore` 或直开 `hub.sqlite`，必须沿用 Tab 3 只读 CLI 命令前缀，执行 `get 'ctx://release/report' --section 2`、`ssot-get release --list-offset 0 --list-limit 20`、`index --scope release --offset 0` 或 `search '水印 验收' --scope release --offset 0`。
 3. 点名低频流程时先用 `skill-search review --source vault --category pstack-workflow --offset 0`（或 `skill-search '*' --source vault --limit 10 --offset 0` 分页枚举），再用 `skill-get <返回的技能ID> --source vault --section 1` 分段读取。可用 MCP 时对应 `skill_search` 和 `skill_get`。参考[完整示例](../skills/bots-group-context-discipline/SKILL.md)。
 4. 子 Worker 只回传结论、阻塞与证据指针。读取失败交父 Bot 核对库和 Vault 的路径与权限，父 Bot 负责最终写回。
 
-批量接入或插件升级后在 Tab 3 刷新，可勾选缺 MCP 的活跃 Bot 生成 `add` 命令，或勾选旧版插件挂载 Bot 生成 `rm + add` 升级重挂命令。缺 L1 的目标可跳转 Tab 4 预览角色投影，预览前即可核对 Profile 缺失技能源。批量瘦身默认跳过被活跃 Bot 或 Profile 引用的全局技能。Tab 2 提示源会话新于快照或陈旧时，先从 Orca 原生用量入口触发采集，再刷新面板。
+批量接入或从旧版升级时，在 Tab 3 勾选活跃 Bot 执行「一键迁移 / 接入至稳定 Shim」（预览 Dry-Run → 确认执行 → 支持一键撤销，新会话生效），之后每次 `orca plugin update lixeo.bots-context-hub` 均自动跟随新版本，无需再次手工重挂。内置纪律技能升级后，可在 Tab 4 点击「预览刷新纪律技能」一键同步 Vault 与已投影 Bot（绝不修改 `SOUL.md`）。Tab 2 提示源会话新于快照或陈旧时，先从 Orca 原生用量入口触发采集，再刷新面板。

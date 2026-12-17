@@ -90,7 +90,7 @@ export interface HubEntryDetail {
 }
 
 export interface ProviderUsageSummary {
-  provider: 'claude' | 'codex'
+  provider: 'claude' | 'codex' | 'opencode'
   available: boolean
   filePath: string
   checkedAtMs: number
@@ -151,6 +151,7 @@ export interface UsageMetrics {
   l3: L3Metrics
   claude: ProviderUsageSummary
   codex: ProviderUsageSummary
+  opencode?: ProviderUsageSummary
   providerCoverage?: ProviderCoverageSummary
   globalSkillsCount: number
   globalSkillsThreshold: number
@@ -161,6 +162,7 @@ export interface UsageMetrics {
 
 export interface McpAudit {
   mcpStatus: 'attached_current' | 'attached_stale_version' | 'attached_other_source' | 'misconfigured' | 'missing' | 'unknown'
+  attachmentMode?: 'shim' | 'direct' | 'none'
   serviceName: 'bots-context-hub' | null
   transport: 'stdio' | 'remote' | null
   matchesCurrent: boolean | null
@@ -181,6 +183,15 @@ export interface BotComplianceItem extends McpAudit {
   compliant: boolean | null
   canGenerateRegisterCommand: boolean
   canGenerateReattachCommand?: boolean
+  canMigrateToShim?: boolean
+}
+
+export interface LatestMigrationInfo {
+  txId: string
+  createdAt: number
+  botCount: number
+  botNames: string[]
+  canRollback: boolean
 }
 
 export interface ComplianceAudit {
@@ -199,9 +210,62 @@ export interface ComplianceAudit {
   workerCliReadable: boolean
   nodeVersion: string | null
   nodeMeetsRequirement: boolean
+  runtimeKind?: 'node' | 'electron'
+  shimReady?: boolean
+  autoMigrateStaleOnActivate?: boolean
+  latestMigration?: LatestMigrationInfo | null
   nodeIssueReason?: string | null
   commandShellKind: 'posix' | 'powershell'
   refreshedAt: number
+}
+
+export interface ComplianceMigrationPreview {
+  dryRun: true
+  previewToken: string
+  expiresAt: number
+  usesShim: boolean
+  usesElectronFallback: boolean
+  restartHint: boolean
+  items: Array<{
+    botId: string
+    botName: string
+    beforeMode: 'stale' | 'direct' | 'missing' | 'shim'
+    afterMode: 'shim' | 'direct'
+    action: 'migrate' | 'attach' | 'noop'
+  }>
+}
+
+export interface ComplianceMigrationApply {
+  dryRun: false
+  txId: string
+  status: 'committed' | 'noop'
+  migratedCount: number
+  attachedCount: number
+  usesElectronFallback: boolean
+  restartHint: boolean
+  canRollback: boolean
+  bots: Array<{
+    botId: string
+    botName: string
+    action: 'migrate' | 'attach' | 'noop'
+    status: 'migrated' | 'attached' | 'unchanged'
+  }>
+}
+
+export interface ComplianceMigrationRollback {
+  txId: string
+  restoredCount: number
+  skippedModifiedCount: number
+  bots: Array<{
+    botId: string
+    botName: string
+    status: 'restored' | 'removed_new' | 'skipped_modified'
+  }>
+}
+
+export interface ComplianceAutoMigratePolicy {
+  autoMigrateStaleOnActivate: boolean
+  updatedAt: number | null
 }
 
 export type LocalCommandRequest =
@@ -292,6 +356,45 @@ export interface SkillGovernanceBotItem {
   manualSkills: string[]
 }
 
+export interface DisciplineSyncSummary {
+  skillId: string
+  bundledSha256: string
+  currentSourceSha256: string | null
+  vaultNeedsUpdate: boolean
+  outdatedBotCount: number
+  outdatedBotNames: string[]
+  needsRefresh: boolean
+}
+
+export interface DisciplineRefreshPreview {
+  dryRun: true
+  previewToken: string | null
+  expiresAt: number | null
+  skillId: string
+  oldSha256: string | null
+  newSha256: string
+  vaultNeedsUpdate: boolean
+  affectedBots: Array<{
+    botHandle: string
+    botName: string
+    displayName: string
+    profile: string | null
+    currentSha256: string | null
+  }>
+  needsRefresh: boolean
+}
+
+export interface DisciplineRefreshApply {
+  dryRun: false
+  skillId: string
+  vaultUpdated: boolean
+  manifestRevision: number
+  previousSha256: string | null
+  newSha256: string
+  updatedBots: string[]
+  failedBots: Array<{ botName: string; reason: string }>
+}
+
 export interface SkillGovernanceInventory {
   paths: {
     globalSkillsLabel: string
@@ -299,6 +402,8 @@ export interface SkillGovernanceInventory {
     vaultLabel: string
     botsLabel: string
   }
+  unsupportedRoots?: Array<{ label: string; reason: 'UNSUPPORTED_FILESYSTEM' }>
+  disciplineSync?: DisciplineSyncSummary | null
   vaultManifestRevision: number
   pendingVaultOperations: Array<{ skillId: string; action: 'archive' | 'restore'; phase: 'retry' | 'cleanup' | 'legacy'; canExit: boolean }>
   retainedVaultSkills: string[]
@@ -496,7 +601,13 @@ declare module 'orca' {
     'metrics.usage': { output: UsageMetrics }
     'compliance.audit': { input: { refresh?: boolean } | undefined; output: ComplianceAudit }
     'compliance.buildCommands': { input: LocalCommandRequest; output: { command: string } }
+    'compliance.previewMigrate': { input: { botIds: string[] }; output: ComplianceMigrationPreview }
+    'compliance.applyMigrate': { input: { previewToken: string }; output: ComplianceMigrationApply }
+    'compliance.rollbackMigrate': { input: { txId: string }; output: ComplianceMigrationRollback }
+    'compliance.setAutoMigratePolicy': { input: { autoMigrateStaleOnActivate: boolean }; output: ComplianceAutoMigratePolicy }
     'skills.inventory': { output: SkillGovernanceInventory }
+    'skills.previewRefreshDiscipline': { output: DisciplineRefreshPreview }
+    'skills.applyRefreshDiscipline': { input: { previewToken: string }; output: DisciplineRefreshApply }
     'skills.invalidatePreview': { input: { previewToken: string }; output: { invalidated: boolean } }
     'skills.previewArchive': {
       input: { skillIds: string[] }

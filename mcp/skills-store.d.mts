@@ -131,6 +131,7 @@ export interface SkillInventorySnapshot {
     vaultLabel: string
     botsLabel: string
   }
+  unsupportedRoots?: Array<{ label: string; reason: 'UNSUPPORTED_FILESYSTEM' }>
   vaultManifestRevision: number
   pendingVaultOperations: Array<{ skillId: string; action: 'archive' | 'restore'; phase: 'retry' | 'cleanup' | 'legacy'; canExit: boolean }>
   retainedVaultSkills: string[]
@@ -431,6 +432,47 @@ export function searchSkills(
   params: { query: string; source?: 'all' | 'vault' | 'global'; category?: SkillCategory; limit?: number; offset?: number },
   options?: SkillStoreOptions
 ): SkillSearchResult
+export const DISCIPLINE_SKILL_ID: string
+
+export interface BundledDisciplineSyncStatus {
+  skillId: string
+  bundledSha256: string
+  bundledPackageSha256: string
+  targetSource: 'vault' | 'global'
+  vaultPresent: boolean
+  vaultSha256: string | null
+  vaultPackageSha256: string | null
+  currentSourceSha256: string | null
+  currentSourcePackageSha256: string | null
+  vaultManifestRevision: number
+  vaultNeedsUpdate: boolean
+  outdatedBots: Array<{
+    dirName: string
+    botName: string
+    botId: string | null
+    profile: string | null
+    currentSha256: string | null
+    currentPackageSha256: string | null
+  }>
+  needsRefresh: boolean
+}
+
+export function inspectBundledDisciplineSync(
+  bundleSkillDir: string,
+  options?: SkillStoreOptions
+): BundledDisciplineSyncStatus
+
+export function refreshVaultDisciplineSkill(
+  bundleSkillDir: string,
+  options?: SkillStoreOptions & { expectedBundledPackageSha256?: string }
+): {
+  updated: boolean
+  manifestRevision: number
+  previousSha256: string | null
+  newSha256: string
+  newPackageSha256: string
+}
+
 export function getSkillContent(
   params: {
     skill_id: string

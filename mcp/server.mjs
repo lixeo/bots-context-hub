@@ -33,7 +33,7 @@ import {
 
 export const SERVER_INFO = {
   name: 'bots-context-hub',
-  version: '0.4.0'
+  version: '0.5.0'
 }
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2024-11-05']

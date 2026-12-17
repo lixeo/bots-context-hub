@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 
-const help = `bots-context-hub 0.4.0 · read only
+import fs from 'node:fs'
+import { fileURLToPath } from 'node:url'
+
+const help = `bots-context-hub 0.5.0 · read only
 get <handle> [--section <int|keyword>] [--offset <int>] [--max-chars <int>]
 index [--scope <scope>] [--limit <int>] [--offset <int>]
 search <query> [--scope <scope>] [--limit <int>] [--offset <int>]
@@ -107,7 +110,7 @@ function buildCliErrorPayload(error) {
   return { error: payload }
 }
 
-async function run(argv) {
+export async function run(argv = process.argv.slice(2)) {
   // Delay node:sqlite imports so older Node installations can show recovery instructions.
   if (Number(process.versions.node.split('.')[0]) < 24) {
     fail('NODE_VERSION', 'Node 24+ required. Use the verified absolute path from Tab 3: "<node24-absolute-path>" "' + process.argv[1] + '" --help')
@@ -131,9 +134,32 @@ async function run(argv) {
   }
 }
 
-run(process.argv.slice(2)).then(result => {
-  console.log(typeof result === 'string' ? result : JSON.stringify(result))
-}).catch(error => {
-  console.error(JSON.stringify(buildCliErrorPayload(error)))
-  process.exitCode = 1
-})
+export async function runCliAndPrint(argv = process.argv.slice(2)) {
+  try {
+    const result = await run(argv)
+    console.log(typeof result === 'string' ? result : JSON.stringify(result))
+    return 0
+  } catch (error) {
+    console.error(JSON.stringify(buildCliErrorPayload(error)))
+    process.exitCode = 1
+    return 1
+  }
+}
+
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false
+  try {
+    const selfReal = fs.realpathSync(fileURLToPath(import.meta.url))
+    const argvReal = fs.realpathSync(process.argv[1])
+    if (process.platform === 'win32') {
+      return selfReal.toLowerCase() === argvReal.toLowerCase()
+    }
+    return selfReal === argvReal
+  } catch {
+    return fileURLToPath(import.meta.url) === process.argv[1]
+  }
+}
+
+if (isExecutedDirectly()) {
+  void runCliAndPrint(process.argv.slice(2))
+}

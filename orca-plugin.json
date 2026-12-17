@@ -2,10 +2,12 @@
   "manifestVersion": 2,
   "id": "bots-context-hub",
   "name": "Bots Context Hub",
-  "version": "0.4.0",
-  "description": "L3 Context Hub MCP Server and Orca sidebar panel for shared ctx:// entries, SSOT, token/cache health, bot L1 compliance, and 3-tier Skill Governance with Vault archive/rollback and role projection.",
+  "version": "0.5.0",
+  "description": "L3 Context Hub MCP Server and Orca sidebar panel for shared ctx:// entries, SSOT, token/cache health, bot L1 compliance, stable auto-upgrade shims, and 3-tier Skill Governance with Vault archive/rollback and role projection.",
+  "repository": "https://github.com/lixeo/bots-context-hub",
+  "license": "MIT",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.248"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -18,6 +20,14 @@
         "icon": "blocks",
         "entry": "src/panel.tsx",
         "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "hub-status",
+        "icon": "blocks",
+        "text": "Context Hub",
+        "tooltip": "Bots Context Hub status & migration"
       }
     ]
   },

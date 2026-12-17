@@ -1,2 +1,7 @@
 node_modules/
 .orca/
+*.sqlite
+*.sqlite-*
+*.log
+*.tmp
+.DS_Store

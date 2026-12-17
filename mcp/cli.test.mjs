@@ -5,13 +5,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { openReadonlyDatabase, openStore } from './store.mjs'
+import { openReadonlyDatabase, openStore, resolveSnapshotTempParent } from './store.mjs'
 import { archiveSkills } from './skills-store.mjs'
 
 const cli = path.join(import.meta.dirname, 'cli.mjs')
 const doc = { scope: 'test', key: 'one', title: 'title', summary: 'summary', content: '# 章节\n中文正文' }
-const rollbackTest = ['linux', 'darwin'].includes(process.platform) && fs.existsSync('/usr/bin/python3')
-  ? test : test.skip
+const rollbackTest = test
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-cli-'))
@@ -34,7 +33,7 @@ function fixture(t) {
 
 test('CLI rejects writes and malformed arguments without creating a database, and diagnoses old Node', t => {
   const { run, dbPath } = fixture(t)
-  assert.match(run(['-h']), /0\.4\.0/)
+  assert.match(run(['-h']), /0\.5\.0/)
   for (const args of [['put'], ['ctx_put'], ['ssot-patch'], ['constructor'], ['index', '--bogus', '1'],
     ['index', '--limit', '1.5'], ['index', '--limit', '1', '--limit', '2'], ['get'], ['get', 'x', '--section', '0'],
     ['skill-search', 'x', '--source', 'bogus'], ['skill-get', 'x', '--ref', '../foo']]) {
@@ -221,9 +220,9 @@ rollbackTest('OFF mode respects exclusive locks without a disk journal and clean
   } finally { writer.close() }
 })
 
-test('non-WAL reads require a lock helper, while WAL needs neither Python nor head', t => {
+test('non-WAL reads work without Python via Node sqlite helper and fail closed when helper is unavailable', t => {
   const { dbPath, run } = fixture(t)
-  const missing = `
+  const noPythonNoHead = `
     import child from 'node:child_process'
     import sqlite from 'node:sqlite'
     import { syncBuiltinESMExports } from 'node:module'
@@ -237,14 +236,36 @@ test('non-WAL reads require a lock helper, while WAL needs neither Python nor he
       }
     }
     syncBuiltinESMExports()`
+  const missingNodeHelper = `
+    import child from 'node:child_process'
+    import sqlite from 'node:sqlite'
+    import { syncBuiltinESMExports } from 'node:module'
+    const spawn = child.spawnSync
+    child.spawnSync = (exe, args, ...rest) => exe === process.execPath && Array.isArray(args) && args[0] === '-e' && String(args[1]).includes('VACUUM INTO')
+      ? { status: 2, stderr: 'UNSUPPORTED', stdout: '' } : spawn(exe, args, ...rest)
+    sqlite.DatabaseSync = class extends sqlite.DatabaseSync {
+      constructor(file, opts) {
+        if (file === process.env.BOTS_CONTEXT_HUB_DB || !opts.readOnly) throw Error('unsafe fallback')
+        super(file, opts)
+      }
+    }
+    syncBuiltinESMExports()`
   const writer = openStore({ dbPath })
   writer.putEntry(doc)
   writer.close()
-  assert.equal(run(['index'], true, missing).entries[0].summary, doc.summary)
+  assert.equal(run(['index'], true, noPythonNoHead).entries[0].summary, doc.summary)
   const other = new DatabaseSync(dbPath)
   try { other.exec('PRAGMA journal_mode=DELETE') } finally { other.close() }
-  assert.equal(run(['index'], false, missing).code, 'SNAPSHOT_UNSUPPORTED')
+  // Without /usr/bin/python3 or /usr/bin/head, non-WAL DELETE mode succeeds via Node 24 VACUUM INTO helper.
+  assert.equal(run(['index'], true, noPythonNoHead).entries[0].summary, doc.summary)
+  // When the Node helper itself reports UNSUPPORTED, fail closed with SNAPSHOT_UNSUPPORTED.
+  assert.equal(run(['index'], false, missingNodeHelper).code, 'SNAPSHOT_UNSUPPORTED')
   assert.deepEqual(fs.readdirSync(path.dirname(dbPath)), ['hub.sqlite'])
+
+  // Windows resolves snapshot temp directory under a user-private directory rather than shared os.tmpdir().
+  const winDir = resolveSnapshotTempParent('C:\\Users\\demo\\.orca\\context-hub\\hub.sqlite', 'win32', {})
+  assert.ok(winDir.endsWith('.tmp-snapshots'))
+  assert.notEqual(winDir, os.tmpdir())
 })
 
 rollbackTest('source switched to WAL before the helper took the lock is resampled', t => {

@@ -201,12 +201,19 @@ function capSectionsForResponse(sections, maxBytes = MAX_SECTIONS_RESPONSE_BYTES
   }
 }
 
+const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i
+
 /**
  * Strict slug validation without silent trimming or raw input echoing.
  */
 export function validateSkillId(skillId, fieldName = 'skill_id') {
-  if (typeof skillId !== 'string' || !SKILL_ID_RE.test(skillId)) {
-    const msg = `Field "${fieldName}" must be a lowercase slug (1-128 chars: a-z, 0-9, ".", "_", "-", starting with a-z or 0-9).`
+  if (
+    typeof skillId !== 'string' ||
+    !SKILL_ID_RE.test(skillId) ||
+    /[. ]$/.test(skillId) ||
+    WINDOWS_RESERVED_NAME_RE.test(skillId)
+  ) {
+    const msg = `Field "${fieldName}" must be a lowercase slug (1-128 chars: a-z, 0-9, ".", "_", "-", starting with a-z or 0-9, not a reserved name or ending with ".").`
     throw createStoreError('INVALID_PARAMS', msg, { field: fieldName, safeMessage: msg })
   }
   return skillId
@@ -223,7 +230,9 @@ export function validateBotDirName(botDirName) {
     botDirName.includes('/') ||
     botDirName.includes('\\') ||
     botDirName.includes('\0') ||
-    botDirName.startsWith('.')
+    botDirName.startsWith('.') ||
+    /[. ]$/.test(botDirName) ||
+    WINDOWS_RESERVED_NAME_RE.test(botDirName)
   ) {
     throw createStoreError('INVALID_PARAMS', 'Field "botDirName" must be a valid single directory name')
   }
@@ -303,8 +312,11 @@ function readRegularFile(file, identity, { allowHardlinks = false } = {}) {
 function regularDirectory(dir) {
   const entry = diskEntry(dir)
   if (!entry) return null
-  if (!entry.stat.isDirectory() || entry.stat.ino === 0n) {
+  if (!entry.stat.isDirectory()) {
     throw createStoreError('PATH_ESCAPE', 'Expected a regular physical directory')
+  }
+  if (entry.stat.ino === 0n) {
+    throw createStoreError('UNSUPPORTED_FILESYSTEM', 'Filesystem does not provide stable directory inode identities')
   }
   return { dir: fs.realpathSync(dir), id: entry.id }
 }
@@ -375,9 +387,13 @@ function isPidAlive(pid) {
   }
 }
 
+const LOCK_OWNER_FILENAME = 'owner.json'
+const UNINITIALIZED_LOCK_GRACE_MS = 2000
+
 /**
- * Publish a complete owner record exclusively. A separate, owner-specific lock
- * serializes dead-owner reclamation so a stale reader cannot unlink a new owner.
+ * Publish a complete owner record exclusively using an atomic mkdir lock directory
+ * (portable across NTFS, ext4, APFS, FAT/exFAT, SMB, and FUSE). A separate reclaim
+ * lock serializes dead-owner cleanup so a stale reader cannot remove a new owner.
  */
 export function withExclusiveLock(lockFilePath, fn) {
   const parent = regularDirectory(path.dirname(lockFilePath))
@@ -385,68 +401,118 @@ export function withExclusiveLock(lockFilePath, fn) {
   return withLock(path.join(parent.dir, path.basename(lockFilePath)), parent, Date.now() + 3000, fn)
 }
 
-function readLockOwner(lockFilePath) {
-  const entry = diskEntry(lockFilePath)
-  if (!entry?.stat.isFile()) return null
-  try {
-    const data = JSON.parse(readRegularFile(lockFilePath, entry.id, { allowHardlinks: true }).toString('utf8'))
-    if (!Number.isSafeInteger(data?.pid) || data.pid <= 0 || typeof data.ownerToken !== 'string') return null
-    return { id: entry.id, pid: data.pid, token: data.ownerToken, parentId: data.parentId, lockName: data.lockName }
-  } catch {
-    return null
+function readLockOwner(lockPath) {
+  const entry = diskEntry(lockPath)
+  if (!entry) return null
+  if (entry.stat.isDirectory()) {
+    const ownerFile = path.join(lockPath, LOCK_OWNER_FILENAME)
+    const ownerEntry = diskEntry(ownerFile)
+    if (!ownerEntry?.stat.isFile()) {
+      const ageMs = Date.now() - Number(entry.stat.mtimeMs)
+      return {
+        kind: 'dir',
+        id: entry.id,
+        pid: null,
+        token: null,
+        parentId: null,
+        lockName: path.basename(lockPath),
+        uninitializedStale: ageMs >= UNINITIALIZED_LOCK_GRACE_MS
+      }
+    }
+    try {
+      const data = JSON.parse(readRegularFile(ownerFile, ownerEntry.id, { allowHardlinks: true }).toString('utf8'))
+      if (!Number.isSafeInteger(data?.pid) || data.pid <= 0 || typeof data.ownerToken !== 'string') return null
+      return {
+        kind: 'dir',
+        id: entry.id,
+        pid: data.pid,
+        token: data.ownerToken,
+        parentId: data.parentId,
+        lockName: data.lockName,
+        uninitializedStale: false
+      }
+    } catch {
+      return null
+    }
   }
+  if (entry.stat.isFile()) {
+    try {
+      const data = JSON.parse(readRegularFile(lockPath, entry.id, { allowHardlinks: true }).toString('utf8'))
+      if (!Number.isSafeInteger(data?.pid) || data.pid <= 0 || typeof data.ownerToken !== 'string') return null
+      return {
+        kind: 'file',
+        id: entry.id,
+        pid: data.pid,
+        token: data.ownerToken,
+        parentId: data.parentId,
+        lockName: data.lockName,
+        uninitializedStale: false
+      }
+    } catch {
+      return null
+    }
+  }
+  return null
 }
 
-function cleanLockCandidates(lockPath, parent) {
-  for (const name of fs.readdirSync(parent.dir)) {
-    const prefix = '.orca-skill-lock-'
-    if (!name.startsWith(prefix)) continue
-    const file = path.join(parent.dir, name)
-    const owner = readLockOwner(file)
-    if (owner?.token !== name.slice(prefix.length) || owner.parentId !== parent.id ||
-        owner.lockName !== path.basename(lockPath) || isPidAlive(owner.pid)) continue
-    if (diskEntry(file)?.id === owner.id) fs.unlinkSync(file)
+function removeOwnedLockEntry(lockPath, owner) {
+  if (owner.kind === 'dir') {
+    const ownerFile = path.join(lockPath, LOCK_OWNER_FILENAME)
+    try { fs.unlinkSync(ownerFile) } catch (err) { if (err?.code !== 'ENOENT') throw err }
+    try { fs.rmdirSync(lockPath) } catch (err) { if (err?.code !== 'ENOENT') throw err }
+  } else {
+    try { fs.unlinkSync(lockPath) } catch (err) { if (err?.code !== 'ENOENT') throw err }
   }
 }
 
 function withLock(lockPath, parent, deadline, fn) {
   const token = crypto.randomBytes(16).toString('hex')
-  const candidate = path.join(parent.dir, `.orca-skill-lock-${token}`)
   let acquired = false
   try {
-    assertDirectory(parent.dir, parent.id)
-    fs.writeFileSync(candidate, JSON.stringify({ pid: process.pid, ownerToken: token,
-      parentId: parent.id, lockName: path.basename(lockPath) }), { flag: 'wx', mode: 0o600, flush: true })
     while (!acquired) {
       assertDirectory(parent.dir, parent.id)
       try {
-        fs.linkSync(candidate, lockPath)
+        fs.mkdirSync(lockPath, { mode: 0o700 })
         acquired = true
       } catch (err) {
         if (err?.code !== 'EEXIST') throw createStoreError('LOCK_ERROR', 'Unable to publish exclusive lock')
         if (Date.now() >= deadline) throw createStoreError('LOCK_TIMEOUT', 'Exclusive lock busy; please retry')
         const stale = readLockOwner(lockPath)
-        if (stale && !isPidAlive(stale.pid)) {
-          const guard = path.join(parent.dir, `.orca-skill-reclaim-${sha256Text(`${lockPath}\0${stale.token}`).slice(0, 32)}`)
-          withLock(guard, parent, deadline, () => {
-            const current = readLockOwner(lockPath)
-            if (current?.id === stale.id && current.token === stale.token && !isPidAlive(current.pid)) {
-              fs.unlinkSync(lockPath)
-            }
-          })
+        const isStale = stale && (stale.uninitializedStale || (stale.pid !== null && !isPidAlive(stale.pid)))
+        if (isStale) {
+          const reclaimKey = stale.token ?? `empty-${stale.id}`
+          const guard = path.join(parent.dir, `.orca-skill-reclaim-${sha256Text(`${lockPath}\0${reclaimKey}`).slice(0, 32)}`)
+          if (guard !== lockPath) {
+            withLock(guard, parent, deadline, () => {
+              const current = readLockOwner(lockPath)
+              const stillStale = current && current.id === stale.id && current.token === stale.token &&
+                (current.uninitializedStale || (current.pid !== null && !isPidAlive(current.pid)))
+              if (stillStale) removeOwnedLockEntry(lockPath, current)
+            })
+          } else {
+            sleepSync(25)
+          }
         } else {
           sleepSync(25)
         }
       }
     }
-    fs.unlinkSync(candidate)
-    try { cleanLockCandidates(lockPath, parent) } catch { /* Preserve an unavailable or unverified candidate. */ }
+    const ownerFile = path.join(lockPath, LOCK_OWNER_FILENAME)
+    fs.writeFileSync(
+      ownerFile,
+      JSON.stringify({ pid: process.pid, ownerToken: token, parentId: parent.id, lockName: path.basename(lockPath) }),
+      { flag: 'wx', mode: 0o600, flush: true }
+    )
     return fn()
   } finally {
     try {
       assertDirectory(parent.dir, parent.id)
-      if (acquired && readLockOwner(lockPath)?.token === token) fs.unlinkSync(lockPath)
-      if (readLockOwner(candidate)?.token === token) fs.unlinkSync(candidate)
+      if (acquired) {
+        const current = readLockOwner(lockPath)
+        if (current && current.kind === 'dir' && (current.token === token || current.token === null)) {
+          removeOwnedLockEntry(lockPath, current)
+        }
+      }
     } catch {
       // The owner record remains available for dead-process recovery.
     }
@@ -476,15 +542,112 @@ function parseAliasDirsEnv(raw) {
     .map((s) => path.resolve(s))
 }
 
+const KNOWN_ALIAS_ROOT_SUFFIXES = [
+  ['/.claude/skills', '~/.claude/skills'],
+  ['/.gemini/config/skills', '~/.gemini/config/skills'],
+  ['/.gemini/antigravity-cli/skills', '~/.gemini/antigravity-cli/skills'],
+  ['/.gemini/skills', '~/.gemini/skills'],
+  ['/.codex/skills', '~/.codex/skills'],
+  ['/.cursor/skills', '~/.cursor/skills'],
+  ['/.continue/skills', '~/.continue/skills'],
+  ['/.trae-cn/skills', '~/.trae-cn/skills'],
+  ['/.grok/skills', '~/.grok/skills'],
+  ['/.augment/skills', '~/.augment/skills'],
+  ['/.zcode/skills', '~/.zcode/skills'],
+  ['/.codebuddy/skills', '~/.codebuddy/skills'],
+  ['/.kiro/skills', '~/.kiro/skills'],
+  ['/.openclaude/skills', '~/.openclaude/skills'],
+  ['/.factory/skills', '~/.factory/skills'],
+  ['/.pi/agent/skills', '~/.pi/agent/skills'],
+  ['/.omp/agent/skills', '~/.omp/agent/skills'],
+  ['/.qoder/skills', '~/.qoder/skills'],
+  ['/.prime/agent/skills', '~/.prime/agent/skills'],
+  ['/.copilot/skills', '~/.copilot/skills'],
+  ['/.dsh/skills', '~/.dsh/skills'],
+  ['/.qwen/skills', '~/.qwen/skills'],
+  ['/.hermes/skills', '~/.hermes/skills'],
+  ['/opencode/skills', '~/.config/opencode/skills'],
+  ['/muse/skills', '~/.config/muse/skills']
+]
+
 function formatAliasRootLabel(aliasDir, idx) {
   const norm = aliasDir.replace(/\\/g, '/').toLowerCase()
-  if (norm.endsWith('/.claude/skills')) return '~/.claude/skills'
-  if (norm.endsWith('/.gemini/config/skills')) return '~/.gemini/config/skills'
+  for (const [suffix, label] of KNOWN_ALIAS_ROOT_SUFFIXES) {
+    if (norm.endsWith(suffix)) return label
+  }
   return `alias[${idx}]`
 }
 
 function formatAliasEntryLabel(aliasDir, idx, entryName) {
   return `${formatAliasRootLabel(aliasDir, idx)}/${entryName}`
+}
+
+function resolveEnvDir(env, key) {
+  const raw = env?.[key]
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return trimmed ? path.resolve(trimmed) : null
+}
+
+function resolveDefaultAliasDirs(home, env, globalSkillsDir) {
+  const xdgConfig = resolveEnvDir(env, 'XDG_CONFIG_HOME') ?? path.join(home, '.config')
+  const qwenDir =
+    resolveEnvDir(env, 'QWEN_CONFIG_DIR') ??
+    (resolveEnvDir(env, 'QWEN_CLI_HOME') ? path.join(resolveEnvDir(env, 'QWEN_CLI_HOME'), '.qwen') : null) ??
+    resolveEnvDir(env, 'QWEN_HOME') ??
+    path.join(home, '.qwen')
+
+  const rawCandidates = [
+    // Orca 1.4.311 managed provider global roots (11 providers) + env overrides
+    resolveEnvDir(env, 'CLAUDE_CONFIG_DIR') ? path.join(resolveEnvDir(env, 'CLAUDE_CONFIG_DIR'), 'skills') : null,
+    path.join(home, '.claude', 'skills'),
+    path.join(home, '.gemini', 'config', 'skills'),
+    path.join(home, '.cursor', 'skills'),
+    path.join(home, '.continue', 'skills'),
+    path.join(home, '.trae-cn', 'skills'),
+    resolveEnvDir(env, 'GROK_HOME') ? path.join(resolveEnvDir(env, 'GROK_HOME'), 'skills') : null,
+    path.join(home, '.grok', 'skills'),
+    path.join(home, '.augment', 'skills'),
+    path.join(home, '.zcode', 'skills'),
+    path.join(home, '.codebuddy', 'skills'),
+    resolveEnvDir(env, 'KIRO_HOME') ? path.join(resolveEnvDir(env, 'KIRO_HOME'), 'skills') : null,
+    path.join(home, '.kiro', 'skills'),
+    resolveEnvDir(env, 'OPENCLAUDE_CONFIG_DIR') ? path.join(resolveEnvDir(env, 'OPENCLAUDE_CONFIG_DIR'), 'skills') : null,
+    path.join(home, '.openclaude', 'skills'),
+    // Additional runtime global roots from Orca skills.discover (strictly excluding ~/.agents/skills and workspace roots)
+    resolveEnvDir(env, 'CODEX_HOME') ? path.join(resolveEnvDir(env, 'CODEX_HOME'), 'skills') : null,
+    path.join(home, '.codex', 'skills'),
+    path.join(home, '.gemini', 'skills'),
+    path.join(home, '.gemini', 'antigravity-cli', 'skills'),
+    path.join(home, '.factory', 'skills'),
+    path.join(home, '.pi', 'agent', 'skills'),
+    path.join(home, '.omp', 'agent', 'skills'),
+    path.join(home, '.qoder', 'skills'),
+    path.join(home, '.prime', 'agent', 'skills'),
+    path.join(home, '.copilot', 'skills'),
+    resolveEnvDir(env, 'DSH_HOME') ? path.join(resolveEnvDir(env, 'DSH_HOME'), 'skills') : null,
+    path.join(home, '.dsh', 'skills'),
+    path.join(qwenDir, 'skills'),
+    path.join(home, '.qwen', 'skills'),
+    path.join(xdgConfig, 'opencode', 'skills'),
+    path.join(xdgConfig, 'muse', 'skills'),
+    resolveEnvDir(env, 'HERMES_HOME') ? path.join(resolveEnvDir(env, 'HERMES_HOME'), 'skills') : null,
+    path.join(home, '.hermes', 'skills')
+  ]
+
+  const canonicalGlobalNorm = normalizeForCompare(globalSkillsDir)
+  const agentsDefaultNorm = normalizeForCompare(path.join(home, '.agents', 'skills'))
+  const seen = new Set()
+  const out = []
+  for (const candidate of rawCandidates) {
+    if (!candidate) continue
+    const resolved = path.resolve(candidate)
+    const key = normalizeForCompare(resolved)
+    if (key === canonicalGlobalNorm || key === agentsDefaultNorm || seen.has(key)) continue
+    seen.add(key)
+    out.push(resolved)
+  }
+  return out
 }
 
 /**
@@ -518,10 +681,7 @@ export function resolveSkillPaths(options = {}) {
   } else if (process.env.BOTS_CONTEXT_HUB_ALIAS_DIRS !== undefined) {
     aliasDirs = parseAliasDirsEnv(process.env.BOTS_CONTEXT_HUB_ALIAS_DIRS) ?? []
   } else {
-    aliasDirs = [
-      path.join(home, '.claude', 'skills'),
-      path.join(home, '.gemini', 'config', 'skills')
-    ]
+    aliasDirs = resolveDefaultAliasDirs(home, process.env, globalSkillsDir)
   }
 
   let vaultDir
@@ -856,7 +1016,7 @@ function copyPackageContents(srcDir, destDir) {
       copyPackageContents(source, destination)
     } else if (entry?.stat.isFile()) {
       const data = readRegularFile(source, entry.id)
-      fs.writeFileSync(destination, data, { flag: 'wx', mode: Number(entry.stat.mode & 0o777n), flush: true })
+      fs.writeFileSync(destination, data, { flag: 'wx', mode: (Number(entry.stat.mode & 0o777n) | 0o200), flush: true })
     } else {
       throw createStoreError('INVALID_SKILL_PACKAGE', 'Refusing to copy a non-regular skill entry')
     }
@@ -969,6 +1129,29 @@ function movePackageToBackup(target, parent, workspace, previous) {
   verifyRecordedPackage(backup, previous.id, previous.fingerprint)
 }
 
+function makeWritableTree(targetDir) {
+  try {
+    fs.chmodSync(targetDir, 0o700)
+  } catch {
+    // Ignore on platforms/FS that do not enforce POSIX mode bits.
+  }
+  let entries = []
+  try {
+    entries = fs.readdirSync(targetDir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    const full = path.join(targetDir, entry.name)
+    if (entry.isSymbolicLink()) continue
+    if (entry.isDirectory()) {
+      makeWritableTree(full)
+    } else if (entry.isFile()) {
+      try { fs.chmodSync(full, 0o600) } catch {}
+    }
+  }
+}
+
 // Cleanup follows durable directory identities, even after a partial removal.
 // Unverified siblings and any replaced private child are deliberately retained.
 function cleanWorkspace(parent, reservation, children) {
@@ -981,7 +1164,10 @@ function cleanWorkspace(parent, reservation, children) {
     retained ||= Boolean(child.retained?.length)
     const target = path.join(snapshot.dir, child.name)
     const entry = diskEntry(target)
-    if (entry?.stat.isDirectory() && entry.id === child.id) fs.rmSync(target, { recursive: true })
+    if (entry?.stat.isDirectory() && entry.id === child.id) {
+      makeWritableTree(target)
+      fs.rmSync(target, { recursive: true })
+    }
   }
   if (fs.readdirSync(snapshot.dir).length) return true
   assertDirectory(snapshot.dir, reservation.id)
@@ -1187,31 +1373,30 @@ export function resolveWindowsPowerShellPath(env = process.env) {
   return path.win32.join(rawRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
 }
 
-function aliasLinkType(linkPath) {
-  if (process.platform !== 'win32') return 'dir'
-  const script = "(Get-Item -Force -LiteralPath $env:BOTS_CONTEXT_HUB_ALIAS_PROBE -ErrorAction Stop).LinkType"
-  const output = execFileSync(
-    resolveWindowsPowerShellPath(),
-    ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
-    {
-      env: { ...process.env, BOTS_CONTEXT_HUB_ALIAS_PROBE: linkPath },
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-      timeout: 5000
-    }
-  ).trim()
-  if (output === 'Junction') return 'junction'
-  if (output === 'SymbolicLink') return 'dir'
-  throw createStoreError('RECOVERY_CONFLICT', 'Unable to confirm the alias link type')
+function aliasLinkType(_linkPath) {
+  // On Windows, always record and recreate directory aliases as junctions so restore works
+  // without Developer Mode / SeCreateSymbolicLinkPrivilege and without spawning PowerShell.
+  return process.platform === 'win32' ? 'junction' : 'dir'
 }
 
-function findMatchingAliasRecords(skillId, globalSkillReal, aliasDirs, { includeIdentity = false } = {}) {
+function findMatchingAliasRecords(skillId, globalSkillReal, aliasDirs, { includeIdentity = false, unsupportedRoots = null } = {}) {
   const matches = []
   const seenRoots = new Set()
   for (let i = 0; i < aliasDirs.length; i += 1) {
     const aliasDir = aliasDirs[i]
-    const root = regularDirectory(aliasDir)
+    let root = null
+    try {
+      root = regularDirectory(aliasDir)
+    } catch (err) {
+      if (err?.code === 'UNSUPPORTED_FILESYSTEM' && unsupportedRoots) {
+        const label = formatAliasRootLabel(aliasDir, i)
+        if (!unsupportedRoots.some((u) => u.label === label)) {
+          unsupportedRoots.push({ label, reason: 'UNSUPPORTED_FILESYSTEM' })
+        }
+        continue
+      }
+      throw err
+    }
     if (!root || seenRoots.has(root.id)) continue
     seenRoots.add(root.id)
     const candidate = path.join(root.dir, skillId)
@@ -1504,13 +1689,43 @@ function scanBotSkillsState(botRealDir) {
  */
 export function scanSkillInventory(options = {}) {
   const paths = resolveSkillPaths(options)
-  const orcaDigestIds = readOrcaDigestSkillIds(paths.globalSkillsDir)
-  const vaultManifest = readVaultManifest(options)
-  const profiles = loadRoleProfiles(options)
+  const unsupportedRoots = []
+  const recordUnsupported = (label) => {
+    if (!unsupportedRoots.some((item) => item.label === label)) {
+      unsupportedRoots.push({ label, reason: 'UNSUPPORTED_FILESYSTEM' })
+    }
+  }
+  let orcaDigestIds = new Set()
+  try {
+    orcaDigestIds = readOrcaDigestSkillIds(paths.globalSkillsDir)
+  } catch (err) {
+    if (err?.code === 'UNSUPPORTED_FILESYSTEM') recordUnsupported('~/.agents/skills')
+    else throw err
+  }
+  let vaultManifest = { version: 2, revision: 0, archived: Object.create(null) }
+  try {
+    vaultManifest = readVaultManifest(options)
+  } catch (err) {
+    if (err?.code === 'UNSUPPORTED_FILESYSTEM') recordUnsupported('~/.orca/skill-vault')
+    else throw err
+  }
+  let profiles = { ...DEFAULT_ROLE_PROFILES }
+  try {
+    profiles = loadRoleProfiles(options)
+  } catch (err) {
+    if (err?.code === 'UNSUPPORTED_FILESYSTEM') recordUnsupported('~/.orca/skill-vault')
+    else throw err
+  }
 
-  const globalRaw = scanDirectorySkills(paths.globalSkillsDir, 'global', orcaDigestIds)
+  let globalRaw = []
+  try {
+    globalRaw = scanDirectorySkills(paths.globalSkillsDir, 'global', orcaDigestIds)
+  } catch (err) {
+    if (err?.code === 'UNSUPPORTED_FILESYSTEM') recordUnsupported('~/.agents/skills')
+    else throw err
+  }
   const globalSkills = globalRaw.map((rec) => {
-    const aliases = findMatchingAliasRecords(rec.skillId, rec.realPath, paths.aliasDirs)
+    const aliases = findMatchingAliasRecords(rec.skillId, rec.realPath, paths.aliasDirs, { unsupportedRoots })
     return {
       skillId: rec.skillId,
       name: rec.name,
@@ -1531,7 +1746,13 @@ export function scanSkillInventory(options = {}) {
     }
   })
 
-  const vaultRaw = scanDirectorySkills(paths.vaultSkillsDir, 'vault', orcaDigestIds)
+  let vaultRaw = []
+  try {
+    vaultRaw = scanDirectorySkills(paths.vaultSkillsDir, 'vault', orcaDigestIds)
+  } catch (err) {
+    if (err?.code === 'UNSUPPORTED_FILESYSTEM') recordUnsupported('~/.orca/skill-vault/skills')
+    else throw err
+  }
   const vaultSkills = vaultRaw.map((rec) => {
     const manifestEntry = hasOwn(vaultManifest.archived, rec.skillId) ? vaultManifest.archived[rec.skillId] : null
     const rawLinks = Array.isArray(manifestEntry?.aliasRecords) ? manifestEntry.aliasRecords : []
@@ -1587,7 +1808,13 @@ export function scanSkillInventory(options = {}) {
     ...vaultSkills.map((s) => s.skillId)
   ])
   const bots = []
-  const botsRoot = regularDirectory(paths.botsDir)
+  let botsRoot = null
+  try {
+    botsRoot = regularDirectory(paths.botsDir)
+  } catch (err) {
+    if (err?.code === 'UNSUPPORTED_FILESYSTEM') recordUnsupported('~/.orca/bots')
+    else throw err
+  }
   if (botsRoot) {
     const entries = fs.readdirSync(botsRoot.dir)
     entries.sort()
@@ -1656,6 +1883,14 @@ export function scanSkillInventory(options = {}) {
         ? 'warning'
         : 'over_limit'
 
+  let retainedVaultSkills = []
+  try {
+    retainedVaultSkills = retainedSkillIds(regularDirectory(paths.vaultDir))
+  } catch (err) {
+    if (err?.code === 'UNSUPPORTED_FILESYSTEM') recordUnsupported('~/.orca/skill-vault')
+    else throw err
+  }
+
   return {
     paths: {
       globalSkillsLabel: '~/.agents/skills',
@@ -1663,8 +1898,9 @@ export function scanSkillInventory(options = {}) {
       vaultLabel: '~/.orca/skill-vault',
       botsLabel: '~/.orca/bots'
     },
+    unsupportedRoots,
     vaultManifestRevision: vaultManifest.revision,
-    retainedVaultSkills: retainedSkillIds(regularDirectory(paths.vaultDir)),
+    retainedVaultSkills,
     pendingVaultOperations: Object.entries(vaultManifest.archived)
       .flatMap(([skillId, entry]) => {
         const operation = entry.operation ? validateVaultOperation(entry.operation) : null
@@ -2038,7 +2274,8 @@ function commitVaultData(entry, paths, globalRoot, vaultSkills, save, aliasLabel
           fs.unlinkSync(checked.linkPath)
         } else {
           if (checked.alreadyRestored) continue
-          fs.symlinkSync(checked.rawTarget, checked.linkPath, alias.linkType)
+          const linkType = process.platform === 'win32' ? 'junction' : alias.linkType
+          fs.symlinkSync(checked.rawTarget, checked.linkPath, linkType)
         }
         aliasLabels.push(checked.displayLabel)
       } catch {
@@ -3407,4 +3644,193 @@ export function getSkillContent(params, options = {}) {
     references: availableReferences,
     updated_at: rec.updatedAt
   }
+}
+
+export const DISCIPLINE_SKILL_ID = 'bots-group-context-discipline'
+
+/**
+ * Inspect bundled discipline skill package against Vault / Global and projected Bots.
+ */
+export function inspectBundledDisciplineSync(bundleSkillDir, options = {}) {
+  const paths = resolveSkillPaths(options)
+  const bundleDir = path.resolve(bundleSkillDir)
+  const bundleManifest = computePackageManifestAndHash(bundleDir)
+  const vaultRec = inspectSkillPackageStrict(DISCIPLINE_SKILL_ID, paths.vaultSkillsDir, 'vault', new Set(), { includePackageHash: true })
+  const globalRec = inspectSkillPackageStrict(DISCIPLINE_SKILL_ID, paths.globalSkillsDir, 'global', new Set(), { includePackageHash: true })
+  const vaultManifest = readVaultManifest(options)
+
+  const targetSource = vaultRec ? 'vault' : globalRec ? 'global' : 'vault'
+  const currentSourceSha256 = vaultRec?.sha256 ?? globalRec?.sha256 ?? null
+  const currentSourcePackageSha256 = vaultRec?.packageSha256 ?? globalRec?.packageSha256 ?? null
+  const vaultNeedsUpdate = !vaultRec || vaultRec.packageSha256 !== bundleManifest.packageSha256
+
+  const outdatedBots = []
+  const botsRoot = regularDirectory(paths.botsDir)
+  if (botsRoot) {
+    for (const entryName of fs.readdirSync(botsRoot.dir).sort()) {
+      if (entryName.startsWith('.')) continue
+      const botRoot = path.join(botsRoot.dir, entryName)
+      const dirProbe = lstatSafe(botRoot)
+      if (!dirProbe.exists || dirProbe.lstat.isSymbolicLink() || !dirProbe.lstat.isDirectory()) continue
+      const botReal = fs.realpathSync(botRoot)
+      if (normalizeForCompare(botReal) !== normalizeForCompare(botRoot)) continue
+      const botJsonPath = path.join(botReal, 'bot.json')
+      const bjProbe = lstatSafe(botJsonPath)
+      if (!bjProbe.exists || bjProbe.lstat.isSymbolicLink() || !bjProbe.lstat.isFile()) continue
+      let botName = entryName
+      let botId = null
+      try {
+        const parsed = JSON.parse(fs.readFileSync(botJsonPath, 'utf8'))
+        if (!isPlainObject(parsed)) continue
+        if (typeof parsed.name === 'string' && parsed.name.trim()) botName = parsed.name.trim()
+        else if (typeof parsed.displayName === 'string' && parsed.displayName.trim()) botName = parsed.displayName.trim()
+        if (typeof parsed.id === 'string' && parsed.id.trim()) botId = parsed.id.trim()
+      } catch {
+        continue
+      }
+      const managed = readBotManagedManifest(botReal)
+      const entry = managed.skills?.[DISCIPLINE_SKILL_ID]
+      if (!entry) continue
+      const currentBotPkgHash = entry.packageSha256 ?? null
+      const currentBotSha256 = entry.sha256 ?? null
+      if (currentBotPkgHash !== bundleManifest.packageSha256 || currentBotSha256 !== bundleManifest.skillMdSha256) {
+        outdatedBots.push({
+          dirName: entryName,
+          botName,
+          botId,
+          profile: managed.profile,
+          currentSha256: currentBotSha256,
+          currentPackageSha256: currentBotPkgHash
+        })
+      }
+    }
+  }
+
+  return {
+    skillId: DISCIPLINE_SKILL_ID,
+    bundledSha256: bundleManifest.skillMdSha256,
+    bundledPackageSha256: bundleManifest.packageSha256,
+    targetSource,
+    vaultPresent: Boolean(vaultRec),
+    vaultSha256: vaultRec?.sha256 ?? null,
+    vaultPackageSha256: vaultRec?.packageSha256 ?? null,
+    currentSourceSha256,
+    currentSourcePackageSha256,
+    vaultManifestRevision: vaultManifest.revision,
+    vaultNeedsUpdate,
+    outdatedBots,
+    needsRefresh: vaultNeedsUpdate || outdatedBots.length > 0
+  }
+}
+
+/**
+ * Update Vault's bots-group-context-discipline package from the bundled plugin skill using
+ * the Vault exclusive lock and two-phase staging + atomic backup/publish transaction.
+ */
+export function refreshVaultDisciplineSkill(bundleSkillDir, options = {}) {
+  const paths = resolveSkillPaths(options)
+  const bundleDir = path.resolve(bundleSkillDir)
+  const bundleEntry = regularDirectory(bundleDir)
+  if (!bundleEntry) {
+    throw createStoreError('INVALID_SKILL_PACKAGE', 'Bundled discipline skill directory is missing')
+  }
+  const bundleManifest = computePackageManifestAndHash(bundleEntry.dir)
+  const bundleFingerprint = packageFingerprint(bundleManifest)
+  const lockParent = ensureRegularDirectory(path.dirname(paths.vaultLockPath))
+
+  return withExclusiveLock(path.join(lockParent.dir, path.basename(paths.vaultLockPath)), () => {
+    const vaultRoot = ensureRegularDirectory(paths.vaultDir)
+    const vaultSkills = ensureRegularDirectory(path.join(vaultRoot.dir, 'skills'))
+    checkPublishRoots([vaultSkills.dir], new Set())
+
+    const manifest = readVaultManifest(options)
+    if (options.expectedRevision !== undefined && manifest.revision !== options.expectedRevision) {
+      throw createStoreError('PREVIEW_STALE', 'Vault manifest revision changed since preview')
+    }
+    if (options.expectedBundledPackageSha256 && options.expectedBundledPackageSha256 !== bundleManifest.packageSha256) {
+      throw createStoreError('PREVIEW_STALE', 'Bundled discipline skill changed since preview')
+    }
+
+    const destDir = path.join(vaultSkills.dir, DISCIPLINE_SKILL_ID)
+    const existing = inspectSkillPackageStrict(DISCIPLINE_SKILL_ID, vaultSkills.dir, 'vault', new Set(), { includePackageHash: true })
+    if (existing && existing.packageSha256 === bundleManifest.packageSha256) {
+      return {
+        updated: false,
+        manifestRevision: manifest.revision,
+        previousSha256: existing.sha256,
+        newSha256: bundleManifest.skillMdSha256,
+        newPackageSha256: bundleManifest.packageSha256
+      }
+    }
+
+    const workspace = directoryReservation(vaultSkills)
+    const backupWorkspace = directoryReservation(vaultSkills)
+    const stagingDir = path.join(vaultSkills.dir, workspace.name)
+    const backupDir = path.join(vaultSkills.dir, backupWorkspace.name)
+    let stagedCreated = false
+    let backupCreated = false
+    let movedOldToBackup = false
+
+    try {
+      fs.mkdirSync(stagingDir, { mode: 0o700 })
+      stagedCreated = true
+      copyPackageContents(bundleEntry.dir, stagingDir)
+      const verified = computePackageManifestAndHash(stagingDir)
+      if (verified.packageSha256 !== bundleManifest.packageSha256 || packageFingerprint(verified) !== bundleFingerprint) {
+        throw createStoreError('COPY_VERIFY_FAILED', 'Staged discipline package verification failed')
+      }
+
+      if (existing) {
+        fs.mkdirSync(backupDir, { mode: 0o700 })
+        backupCreated = true
+        moveDirectoryNoReplace(destDir, path.join(backupDir, 'old'))
+        movedOldToBackup = true
+      }
+
+      moveDirectoryNoReplace(stagingDir, destDir)
+      stagedCreated = false
+
+      const prevRecord = hasOwn(manifest.archived, DISCIPLINE_SKILL_ID) ? manifest.archived[DISCIPLINE_SKILL_ID] : null
+      const globalRootId = prevRecord?.originalGlobalRootId ?? regularDirectory(paths.globalSkillsDir)?.id
+      manifest.archived[DISCIPLINE_SKILL_ID] = {
+        skillId: DISCIPLINE_SKILL_ID,
+        sha256: bundleManifest.skillMdSha256,
+        packageSha256: bundleManifest.packageSha256,
+        fingerprintVersion: TREE_FINGERPRINT_VERSION,
+        treeFingerprint: bundleFingerprint,
+        originalGlobalRoot: prevRecord?.originalGlobalRoot ?? paths.globalSkillsDir,
+        ...(globalRootId ? { originalGlobalRootId: globalRootId } : {}),
+        archivedAt: prevRecord?.archivedAt ?? Date.now(),
+        aliasRecords: Array.isArray(prevRecord?.aliasRecords) ? prevRecord.aliasRecords : [],
+        state: 'committed'
+      }
+      manifest.revision += 1
+      atomicWriteJson(path.join(vaultRoot.dir, VAULT_MANIFEST_FILENAME), manifest)
+
+      if (backupCreated) {
+        makeWritableTree(backupDir)
+        fs.rmSync(backupDir, { recursive: true, force: true })
+        backupCreated = false
+      }
+
+      return {
+        updated: true,
+        manifestRevision: manifest.revision,
+        previousSha256: existing?.sha256 ?? null,
+        newSha256: bundleManifest.skillMdSha256,
+        newPackageSha256: bundleManifest.packageSha256
+      }
+    } catch (err) {
+      if (movedOldToBackup && !diskEntry(destDir)) {
+        try { moveDirectoryNoReplace(path.join(backupDir, 'old'), destDir) } catch {}
+      }
+      if (stagedCreated) {
+        try { makeWritableTree(stagingDir); fs.rmSync(stagingDir, { recursive: true, force: true }) } catch {}
+      }
+      if (backupCreated && !movedOldToBackup) {
+        try { makeWritableTree(backupDir); fs.rmSync(backupDir, { recursive: true, force: true }) } catch {}
+      }
+      throw err
+    }
+  })
 }

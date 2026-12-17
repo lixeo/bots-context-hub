@@ -31,6 +31,8 @@ import {
 import type {
   BotComplianceItem,
   ComplianceAudit,
+  ComplianceMigrationPreview,
+  DisciplineRefreshPreview,
   HubEntryDetail,
   HubOverview,
   HubSsot,
@@ -120,6 +122,12 @@ const pageHistory = atom<number[]>([0])
 const handleBoxOpen = atom<boolean>(false)
 const selectedMountIds = atom<string[]>([])
 const selectedReattachIds = atom<string[]>([])
+const selectedMigrateIds = atom<string[]>([])
+const pendingMigrationPreview = atom<ComplianceMigrationPreview | null>(null)
+const migrationBusy = atom<boolean>(false)
+const migrationError = atom<string | null>(null)
+const migrationNotice = atom<{ message: string; txId?: string | null; canRollback?: boolean } | null>(null)
+const policyBusy = atom<boolean>(false)
 const localCommand = atom<{ kind: LocalCommandRequest['kind']; code: string } | null>(null)
 const commandLoading = atom<boolean>(false)
 const commandError = atom<string | null>(null)
@@ -153,6 +161,7 @@ const selectedProjectionProfile = atom<string>('')
 const pendingProjectionPreview = atom<SkillProjectionPreview | null>(null)
 const pendingClearPreview = atom<SkillClearProjectionPreview | null>(null)
 const pendingMaintenance = atom<SkillMaintenancePreview | null>(null)
+const pendingDisciplineRefresh = atom<DisciplineRefreshPreview | null>(null)
 
 const overviewAtom = atom<HubOverview | null>(null)
 const detailAtom = atom<HubEntryDetail | null>(null)
@@ -358,6 +367,149 @@ function selectReattachIds(ids: string[]): void {
   set(selectedReattachIds, ids)
 }
 
+function selectMigrateIds(ids: string[]): void {
+  const prev = read(pendingMigrationPreview)
+  if (prev?.previewToken) revokePreview(prev.previewToken)
+  set(pendingMigrationPreview, null)
+  set(migrationError, null)
+  set(selectedMigrateIds, ids)
+}
+
+async function requestMigrationPreview(ids = read(selectedMigrateIds)): Promise<void> {
+  if (read(migrationBusy) || ids.length === 0) return
+  const prev = read(pendingMigrationPreview)
+  if (prev?.previewToken) revokePreview(prev.previewToken)
+  set(pendingMigrationPreview, null)
+  set(migrationError, null)
+  set(migrationNotice, null)
+  set(migrationBusy, true)
+  try {
+    const preview = await plugin.request('compliance.previewMigrate', { botIds: ids })
+    set(pendingMigrationPreview, preview)
+  } catch (err) {
+    set(migrationError, `预览一键迁移失败: ${toErrorMessage(err)}`)
+  } finally {
+    set(migrationBusy, false)
+  }
+}
+
+async function confirmMigration(): Promise<void> {
+  const preview = read(pendingMigrationPreview)
+  if (!preview || read(migrationBusy)) return
+  if (isPreviewExpired(preview.expiresAt)) {
+    set(pendingMigrationPreview, null)
+    set(migrationError, '迁移预览已过期，请重新预览后再执行。')
+    return
+  }
+  const token = preview.previewToken
+  set(pendingMigrationPreview, null)
+  set(migrationBusy, true)
+  set(migrationError, null)
+  try {
+    const res = await plugin.request('compliance.applyMigrate', { previewToken: token })
+    set(selectedMigrateIds, [])
+    set(migrationNotice, {
+      message: res.status === 'noop'
+        ? '所选 Bot 均已处于最新稳定 Shim 挂载状态，无需写入。'
+        : `已完成原子迁移 ${res.migratedCount} 项、新接入 ${res.attachedCount} 项（新会话生效，运行中会话请重开或重启空闲会话）。`,
+      txId: res.txId || null,
+      canRollback: res.canRollback
+    })
+    void loadComplianceAudit(true)
+  } catch (err) {
+    set(migrationError, `执行一键迁移失败（已自动回滚未完成更改）: ${toErrorMessage(err)}`)
+  } finally {
+    set(migrationBusy, false)
+  }
+}
+
+async function rollbackMigrationByTxId(txId: string): Promise<void> {
+  if (!txId || read(migrationBusy)) return
+  set(migrationBusy, true)
+  set(migrationError, null)
+  try {
+    const res = await plugin.request('compliance.rollbackMigrate', { txId })
+    set(migrationNotice, {
+      message: `已撤销迁移事务 ${res.txId}：还原 ${res.restoredCount} 项${res.skippedModifiedCount > 0 ? `，跳过外部已改写 ${res.skippedModifiedCount} 项` : ''}（新会话生效）。`,
+      txId: null,
+      canRollback: false
+    })
+    void loadComplianceAudit(true)
+  } catch (err) {
+    set(migrationError, `撤销迁移失败: ${toErrorMessage(err)}`)
+  } finally {
+    set(migrationBusy, false)
+  }
+}
+
+async function toggleAutoMigratePolicy(nextEnabled: boolean): Promise<void> {
+  if (read(policyBusy)) return
+  set(policyBusy, true)
+  set(migrationError, null)
+  try {
+    const updated = await plugin.request('compliance.setAutoMigratePolicy', { autoMigrateStaleOnActivate: nextEnabled })
+    const cur = read(complianceAtom)
+    if (cur) set(complianceAtom, { ...cur, autoMigrateStaleOnActivate: updated.autoMigrateStaleOnActivate })
+    set(migrationNotice, {
+      message: updated.autoMigrateStaleOnActivate
+        ? '已开启「插件升级时自动迁移存量旧版挂载」（仅作用于旧版 hash 存量 Bot，不触碰未接入 Bot 与 SOUL.md）。'
+        : '已关闭「插件升级时自动迁移存量旧版挂载」（恢复默认手动一键预览/确认模式）。'
+    })
+  } catch (err) {
+    set(migrationError, `更新自动迁移策略失败: ${toErrorMessage(err)}`)
+  } finally {
+    set(policyBusy, false)
+  }
+}
+
+async function requestDisciplineRefreshPreview(): Promise<void> {
+  if (skillActionsUnavailable()) return
+  invalidatePendingSkillPreviews()
+  const seq = ++skillsPreviewSeq
+  set(skillsPreviewBusy, true)
+  set(skillsActionError, null)
+  set(skillsActionNotice, null)
+  try {
+    const preview = await plugin.request('skills.previewRefreshDiscipline')
+    if (seq !== skillsPreviewSeq) return revokePreview(preview.previewToken)
+    set(pendingDisciplineRefresh, preview)
+  } catch (err) {
+    if (seq !== skillsPreviewSeq) return
+    set(skillsActionError, `预览纪律技能刷新失败: ${toErrorMessage(err)}`)
+  } finally {
+    if (seq === skillsPreviewSeq) set(skillsPreviewBusy, false)
+  }
+}
+
+async function confirmDisciplineRefresh(): Promise<void> {
+  if (skillActionsUnavailable()) return
+  const preview = read(pendingDisciplineRefresh)
+  if (!preview || !preview.previewToken || preview.expiresAt === null) return
+  if (isPreviewExpired(preview.expiresAt)) {
+    invalidatePendingSkillPreviews()
+    set(skillsActionError, '纪律技能刷新预览已过期，请重新预览。')
+    return
+  }
+  const token = preview.previewToken
+  set(pendingDisciplineRefresh, null)
+  set(skillsWriting, true)
+  set(skillsActionError, null)
+  set(skillsActionNotice, null)
+  try {
+    const res = await plugin.request('skills.applyRefreshDiscipline', { previewToken: token })
+    set(skillsActionNotice, {
+      message: `已刷新纪律技能（${res.vaultUpdated ? 'Vault 已更新' : 'Vault 已是最新'}，同步 ${res.updatedBots.length} 个 Bot 投影${res.failedBots.length > 0 ? `，失败 ${res.failedBots.length} 个` : ''}，全程未改 SOUL.md）。`,
+      warning: res.failedBots.length > 0
+    })
+    void loadComplianceAudit(true)
+  } catch (err) {
+    set(skillsActionError, `刷新纪律技能失败: ${toErrorMessage(err)}`)
+  } finally {
+    set(skillsWriting, false)
+    void loadSkillInventory()
+  }
+}
+
 async function showLocalCommand(input: LocalCommandRequest): Promise<void> {
   clearLocalCommand()
   const seq = commandSeq
@@ -375,6 +527,7 @@ async function showLocalCommand(input: LocalCommandRequest): Promise<void> {
 async function loadComplianceAudit(refresh = true): Promise<void> {
   selectMountIds([])
   selectReattachIds([])
+  selectMigrateIds([])
   set(complianceAtom, null)
   const seq = ++complianceSeq
   set(complianceLoading, true)
@@ -402,7 +555,7 @@ function revokePreview(previewToken: string | null | undefined): void {
 
 function invalidatePendingSkillPreviews(): void {
   const pending = read(pendingArchivePreview) ?? read(pendingRestorePreview) ?? read(pendingProjectionPreview)
-    ?? read(pendingClearPreview) ?? read(pendingMaintenance)
+    ?? read(pendingClearPreview) ?? read(pendingMaintenance) ?? read(pendingDisciplineRefresh)
   revokePreview(pending?.previewToken)
   skillsPreviewSeq += 1
   set(skillsPreviewBusy, false)
@@ -411,6 +564,7 @@ function invalidatePendingSkillPreviews(): void {
   set(pendingProjectionPreview, null)
   set(pendingClearPreview, null)
   set(pendingMaintenance, null)
+  set(pendingDisciplineRefresh, null)
 }
 
 const SKILL_BLOCKERS: Record<string, string> = {
@@ -1452,7 +1606,7 @@ function renderMetricsTab() {
               </Stack>
             ) : <Text size="xs">{usage.l3.status === 'missing' ? '尚未建库' :
               usage.l3.status === 'wal_unavailable' ? 'WAL 文件异常，无法读取快照。' :
-              usage.l3.status === 'snapshot_unsupported' ? '非 WAL 库需要 Linux 或 macOS 上支持文件锁的系统 Python 3。' :
+              usage.l3.status === 'snapshot_unsupported' ? '非 WAL 库需要内置 node:sqlite 的 Node 24+ 运行时。' :
               usage.l3.status === 'snapshot_unstable' ? '数据库或回滚日志暂不稳定，未取得快照，请稍后刷新。' :
               usage.l3.status === 'budget_exceeded' ? '统计超过只读预算，未展示部分结果' : 'L3 读取失败'}</Text>}
           </Card>
@@ -1477,10 +1631,11 @@ function renderMetricsTab() {
             </Callout>
           ) : null}
           <Text size="xs" muted>
-            本页读取本机全量本地聚合文件，与 Orca 原生页默认 scope=orca 过滤及 Codex cachedInputTokens 包含口径可能存在差异。刷新仅重读本地快照，请从 Orca 原生用量入口触发采集。
+            本页读取本机全量本地聚合文件（Claude / Codex / OpenCode），与 Orca 原生页默认 scope=orca 过滤及 Codex cachedInputTokens 包含口径可能存在差异。Pi 1.10.0+ 支持 MCP 但与 Antigravity 均尚未纳入本地用量聚合；刷新仅重读本地快照，请从 Orca 原生用量入口触发采集。
           </Text>
           {renderProviderCard(usage.claude, 'Claude 用量与缓存')}
           {renderProviderCard(usage.codex, 'Codex 用量与缓存')}
+          {usage.opencode?.available ? renderProviderCard(usage.opencode, 'OpenCode 用量与缓存') : null}
         </Stack>
       )}
     </Stack>
@@ -1528,10 +1683,24 @@ function renderComplianceTab() {
   const reattachCandidates = audit.nodeMeetsRequirement && audit.canGenerateRegisterCommand
     ? active.filter(bot => bot.botId && bot.mcpStatus === 'attached_stale_version' && (bot.canGenerateReattachCommand ?? true))
     : []
+  const migrateCandidates = audit.nodeMeetsRequirement
+    ? active.filter(bot => bot.botId && bot.canMigrateToShim)
+    : []
   const selected = read(selectedMountIds)
   const targets = candidates.map(getComplianceBotKey).filter(id => selected.includes(id))
   const selectedReattach = read(selectedReattachIds)
   const reattachTargets = reattachCandidates.map(getComplianceBotKey).filter(id => selectedReattach.includes(id))
+  const selectedMigrate = read(selectedMigrateIds)
+  const migrateTargets = migrateCandidates.map(getComplianceBotKey).filter(id => selectedMigrate.includes(id))
+  const migrationPreview = read(pendingMigrationPreview)
+  const isMigrationBusy = read(migrationBusy)
+  const migErr = read(migrationError)
+  const migNotice = read(migrationNotice)
+  const rollbackTxId = migNotice?.canRollback && migNotice.txId
+    ? migNotice.txId
+    : audit.latestMigration?.canRollback
+      ? audit.latestMigration.txId
+      : null
   const local = read(localCommand)
   const loading = read(commandLoading)
   const inventory = read(skillsInventoryAtom)
@@ -1544,8 +1713,12 @@ function renderComplianceTab() {
             <Callout tone="warning" title="未检测到满足要求的 Node.js 24+ 运行时">
               <Text size="xs">{audit.nodeIssueReason ?? '请配置 BOTS_CONTEXT_HUB_NODE_PATH 后刷新。'}</Text>
             </Callout>
-          ) : <Text size="xs">{`Node v${audit.nodeVersion} · ${audit.commandShellKind}`}</Text>}
-          {!audit.workerCliReadable ? <Text size="xs">mcp/cli.mjs 缺失或不可读，无法生成派工命令。</Text> : null}
+          ) : (
+            <Text size="xs">
+              {`${audit.runtimeKind === 'electron' ? 'Electron (RunAsNode)' : 'Node'} v${audit.nodeVersion} · ${audit.commandShellKind}${audit.shimReady ? ' · 稳定 Shim 就绪' : ''}`}
+            </Text>
+          )}
+          {!audit.workerCliReadable && !audit.shimReady ? <Text size="xs">mcp/cli.mjs 缺失或不可读，无法生成派工命令。</Text> : null}
           {audit.nodeMeetsRequirement && audit.canGenerateWorkerCliCommand ? (
             <Button size="xs" disabled={loading} onPress={() => void showLocalCommand({ kind: 'worker' })}>
               查看 Worker 命令（仅用于本机复制）
@@ -1555,7 +1728,20 @@ function renderComplianceTab() {
         </Stack>
       </Card>
       {read(commandError) ? <Callout tone="warning" title="无法生成命令"><Text size="xs">{read(commandError)}</Text></Callout> : null}
-      <Card title={`MCP 与 L1 核验 · 活跃 ${active.length}`} description="L1 以受管技能包指纹匹配为准；插件升级后可勾选旧版挂载 Bot 生成重挂命令。">
+      {migErr ? <Callout tone="danger" title="一键迁移未完成"><Text size="xs">{migErr}</Text></Callout> : null}
+      {migNotice ? (
+        <Callout tone="success" title="迁移回执">
+          <Stack gap="xs">
+            <Text size="xs">{migNotice.message}</Text>
+            {migNotice.canRollback && migNotice.txId ? (
+              <Button size="xs" variant="outline" disabled={isMigrationBusy} onPress={() => void rollbackMigrationByTxId(migNotice.txId!)}>
+                撤销本次迁移
+              </Button>
+            ) : null}
+          </Stack>
+        </Callout>
+      ) : null}
+      <Card title={`MCP 与 L1 核验 · 活跃 ${active.length}`} description="L1 以受管技能包指纹匹配为准；支持一键原子迁移/接入至稳定 Shim（跨升级零漂移，新会话生效），保留复制命令作为兜底。">
         <Stack gap="sm">
           {!audit.activeBotCheckAvailable ? (
             <Callout tone="warning" title="无法获取本机活跃 Bot 清单">
@@ -1573,6 +1759,21 @@ function renderComplianceTab() {
               ]}
             />
           )}
+          <Row gap="xs" wrap align="center">
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={read(policyBusy)}
+              onPress={() => void toggleAutoMigratePolicy(!audit.autoMigrateStaleOnActivate)}
+            >
+              {`插件升级时自动迁移存量旧版挂载（${audit.autoMigrateStaleOnActivate ? '已开' : '默认关'}）`}
+            </Button>
+            {rollbackTxId && !(migNotice?.canRollback && migNotice.txId === rollbackTxId) ? (
+              <Button size="xs" variant="ghost" disabled={isMigrationBusy} onPress={() => void rollbackMigrationByTxId(rollbackTxId)}>
+                撤销上次迁移
+              </Button>
+            ) : null}
+          </Row>
           <Select label="接入筛选" value={filter} onChange={val => set(complianceFilter, val)}
             options={[
               { value: 'all', label: '全部活跃' },
@@ -1586,21 +1787,34 @@ function renderComplianceTab() {
             const id = getComplianceBotKey(bot)
             const checked = selected.includes(id)
             const reattachChecked = selectedReattach.includes(id)
+            const migrateChecked = selectedMigrate.includes(id)
             const target = inventory?.activeBotCheckAvailable && bot.botId && bot.l1Status === 'missing'
               ? inventory.bots.find(b => b.activeInOrca && b.botId === bot.botId && b.dirName === bot.dirName)
               : null
+            const modeSuffix =
+              bot.mcpStatus === 'attached_current' && bot.attachmentMode === 'shim'
+                ? '（via=shim）'
+                : bot.mcpStatus === 'attached_current' && bot.attachmentMode === 'direct'
+                  ? '（direct）'
+                  : ''
             const mcpDisplay =
               bot.issue === 'unknown_with_disk_config'
                 ? '发现私有配置，运行态未知，请人工检查'
                 : bot.issue === 'runtime_unavailable'
                   ? '运行时/CLI 暂不可用，请稍后刷新'
-                  : `${mcpLabels[bot.mcpStatus]}${bot.issue === 'timeout' ? '（超时）' : ''}`
+                  : `${mcpLabels[bot.mcpStatus]}${modeSuffix}${bot.issue === 'timeout' ? '（超时）' : ''}`
             return (
               <Stack key={id} gap="xs">
                 <Text weight="semibold" size="sm">{formatComplianceBotLabel(bot)}</Text>
                 <Text size="xs">{`MCP · ${mcpDisplay}`}</Text>
                 <Text size="xs">{`L1 · ${l1Labels[bot.l1Status]}`}</Text>
                 <Row gap="xs" wrap>
+                  {migrateCandidates.includes(bot) ? (
+                    <Button size="xs" variant="outline" disabled={isMigrationBusy} onPress={() =>
+                      selectMigrateIds(migrateChecked ? selectedMigrate.filter(key => key !== id) : [...selectedMigrate, id])}>
+                      {`${migrateChecked ? '取消' : '勾选'}一键迁移/接入 · ${id}`}
+                    </Button>
+                  ) : null}
                   {candidates.includes(bot) ? (
                     <Button size="xs" variant="outline" onPress={() =>
                       selectMountIds(checked ? selected.filter(key => key !== id) : [...selected, id])}>
@@ -1628,6 +1842,51 @@ function renderComplianceTab() {
           })}
         </Stack>
       </Card>
+      {migrateCandidates.length > 0 || migrateTargets.length > 0 || migrationPreview ? (
+        <Card title={`一键迁移 / 接入至稳定 Shim (${migrateTargets.length})`} description="写入前自动 0600 备份与 SHA-256 校验，仅改 bots-context-hub 条目，不碰其他 MCP 服务、凭据与 SOUL.md；新会话生效。">
+          <Stack gap="xs">
+            <Row gap="xs" wrap>
+              {migrateCandidates.some(b => b.mcpStatus === 'attached_stale_version') ? (
+                <Button size="xs" variant="outline" disabled={isMigrationBusy} onPress={() =>
+                  selectMigrateIds(migrateCandidates.filter(b => b.mcpStatus === 'attached_stale_version').map(getComplianceBotKey))}>
+                  全选旧版待迁移
+                </Button>
+              ) : null}
+              <Button size="xs" disabled={isMigrationBusy || migrateTargets.length === 0} onPress={() => void requestMigrationPreview(migrateTargets)}>
+                预览一键迁移 / 接入
+              </Button>
+              {migrateTargets.length > 0 ? (
+                <Button size="xs" variant="ghost" disabled={isMigrationBusy} onPress={() => selectMigrateIds([])}>
+                  清空迁移选择
+                </Button>
+              ) : null}
+            </Row>
+            {migrationPreview ? (
+              <Callout tone="warning" title={`Dry-Run 迁移预览（${migrationPreview.items.length} 个 Bot）`}>
+                <Stack gap="xs">
+                  <Text size="xs">
+                    {migrationPreview.items.map(item => `${item.botName}: ${item.beforeMode} → ${item.afterMode} (${item.action})`).join('；')}
+                  </Text>
+                  <Text size="xs" muted>
+                    {`${migrationPreview.usesElectronFallback ? '使用内置 Electron (ELECTRON_RUN_AS_NODE=1) 回退运行；' : ''}变更对新会话生效，支持一键撤销。`}
+                  </Text>
+                  <Row gap="xs" wrap>
+                    <Button size="xs" disabled={isMigrationBusy} onPress={() => void confirmMigration()}>
+                      确认执行迁移
+                    </Button>
+                    <Button size="xs" variant="ghost" disabled={isMigrationBusy} onPress={() => {
+                      revokePreview(migrationPreview.previewToken)
+                      set(pendingMigrationPreview, null)
+                    }}>
+                      取消
+                    </Button>
+                  </Row>
+                </Stack>
+              </Callout>
+            ) : null}
+          </Stack>
+        </Card>
+      ) : null}
       <Card title={`增量接入命令 (${targets.length})`} description="仅限已选且确认缺 MCP 的活跃 Bot，生成前重新核验。">
         <Stack gap="xs">
           {!audit.serverScriptReadable ? <Text size="xs">mcp/server.mjs 缺失或不可读，已禁用接入。</Text> : null}
@@ -1683,6 +1942,7 @@ function renderSkillGovernanceTab() {
   const projPreview = read(pendingProjectionPreview)
   const clearPreview = read(pendingClearPreview)
   const maintenance = read(pendingMaintenance)
+  const disciplineRefreshPreview = read(pendingDisciplineRefresh)
 
   const activeBots =
     inv && inv.activeBotCheckAvailable ? inv.bots.filter((b) => b.activeInOrca) : []
@@ -1804,6 +2064,49 @@ function renderSkillGovernanceTab() {
         <EmptyState icon="blocks" title="暂无 Skill 治理数据" description="点击刷新执行只读盘点。" />
       ) : (
         <Stack gap="md">
+          {inv.unsupportedRoots && inv.unsupportedRoots.length > 0 ? (
+            <Callout tone="warning" title="检测到不支持稳定 inode 的文件系统根目录">
+              <Text size="xs">
+                {`已标记为不支持（UNSUPPORTED_FILESYSTEM）：${inv.unsupportedRoots.map(r => r.label).join('、')}。相关写操作将安全拦截。`}
+              </Text>
+            </Callout>
+          ) : null}
+
+          {inv.disciplineSync?.needsRefresh || disciplineRefreshPreview ? (
+            <Callout tone="warning" title="托管群聊纪律技能有新版待刷新">
+              <Stack gap="xs">
+                <Text size="xs">
+                  {inv.disciplineSync
+                    ? `内置 bots-group-context-discipline (${inv.disciplineSync.bundledSha256.slice(0, 10)}) 与当前 ${inv.disciplineSync.vaultNeedsUpdate ? 'Vault' : '已投影 Bot'} 存在版本差异${inv.disciplineSync.outdatedBotCount > 0 ? `（落后 Bot：${inv.disciplineSync.outdatedBotNames.join('、')}）` : ''}。`
+                    : '准备刷新内置群聊纪律技能。'}
+                </Text>
+                {!disciplineRefreshPreview ? (
+                  <Button size="xs" variant="outline" disabled={busy} onPress={() => void requestDisciplineRefreshPreview()}>
+                    预览刷新纪律技能
+                  </Button>
+                ) : (
+                  <Stack gap="xs">
+                    <Text size="xs">
+                      {`哈希变更：${disciplineRefreshPreview.oldSha256 ? disciplineRefreshPreview.oldSha256.slice(0, 12) : '无'} → ${disciplineRefreshPreview.newSha256.slice(0, 12)}；${disciplineRefreshPreview.vaultNeedsUpdate ? '将更新 Vault 包' : 'Vault 已最新'}；同步受影响 Bot (${disciplineRefreshPreview.affectedBots.length})：${disciplineRefreshPreview.affectedBots.map(b => b.botName).join('、') || '无'}。绝不修改 SOUL.md。`}
+                    </Text>
+                    <Row gap="xs" wrap>
+                      <Button
+                        size="xs"
+                        disabled={busy || !disciplineRefreshPreview.previewToken}
+                        onPress={() => void confirmDisciplineRefresh()}
+                      >
+                        确认刷新纪律技能
+                      </Button>
+                      <Button size="xs" variant="ghost" disabled={busy} onPress={invalidatePendingSkillPreviews}>
+                        取消
+                      </Button>
+                    </Row>
+                  </Stack>
+                )}
+              </Stack>
+            </Callout>
+          ) : null}
+
           <Card title="三层 Skill 治理总览" description={inv.tokenEstimateNote}>
             <Stack gap="sm">
               <Row justify="between" align="center">

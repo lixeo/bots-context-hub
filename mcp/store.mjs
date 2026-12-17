@@ -899,69 +899,107 @@ function idleJournalStat(file) {
   return stat
 }
 
-// lockf uses the platform's native struct flock for F_SETLK. A separate
-// process both observes this process's SQLite locks and leaves them intact.
-const lockedCopy = String.raw`
-import errno, os, stat, sys
-try:
-    import fcntl
-except ImportError:
-    sys.exit('UNSUPPORTED')
-source, dest, limit = sys.argv[1:]
-flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-try:
-    src_fd = os.open(source, flags)
-except FileNotFoundError:
-    sys.exit('CHANGED')
-except OSError as err:
-    sys.exit('IO_ERROR:' + str(err.errno or 0))
-with os.fdopen(src_fd, 'rb') as db:
-    fd = db.fileno()
-    pending = 0x40000000
-    shared = fcntl.LOCK_SH | fcntl.LOCK_NB
-    try:
-        fcntl.lockf(fd, shared, 1, pending)
-        fcntl.lockf(fd, shared, 510, pending + 2)
-        fcntl.lockf(fd, fcntl.LOCK_UN, 1, pending)
-    except OSError as err:
-        if err.errno in (errno.EAGAIN, errno.EACCES):
-            sys.exit('BUSY')
-        if err.errno in (errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL):
-            sys.exit('UNSUPPORTED')
-        sys.exit('IO_ERROR:' + str(err.errno or 0))
+function buildNodeHelperEnv() {
+  const env = { ELECTRON_RUN_AS_NODE: '1' }
+  if (process.platform === 'win32') {
+    if (process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot
+    if (process.env.SYSTEMROOT) env.SYSTEMROOT = process.env.SYSTEMROOT
+    if (process.env.COMSPEC) env.COMSPEC = process.env.COMSPEC
+  }
+  return env
+}
 
-    mode = os.pread(fd, 2, 18)
-    if mode == b'\x02\x02':
-        sys.exit('IS_WAL')
-    if mode != b'\x01\x01':
-        sys.exit('CHANGED')
-    try:
-        journal = os.open(source + '-journal', flags)
-    except FileNotFoundError:
-        pass
-    except OSError as err:
-        sys.exit('IO_ERROR:' + str(err.errno or 0))
-    else:
-        with os.fdopen(journal, 'rb') as log:
-            info = os.fstat(journal)
-            if not stat.S_ISREG(info.st_mode) or (info.st_size and log.read(28) != bytes(28)):
-                sys.exit('ACTIVE')
-
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_size > int(limit):
-        sys.exit('CHANGED')
-    try:
-        dest_fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(dest_fd, 'wb') as out:
-            remaining = info.st_size
-            while remaining:
-                chunk = db.read(min(remaining, 256 * 1024))
-                if not chunk:
-                    sys.exit('CHANGED')
-                out.write(chunk)
-                remaining -= len(chunk)
-    except OSError as err:
-        sys.exit('IO_ERROR:' + str(err.errno or 0))
+// Execute rollback-mode SQLite snapshot in a separate Node 24+ process so SQLite
+// enforces real shared-lock & hot-journal checks without touching parent POSIX locks.
+const nodeRollbackSnapshotHelper = String.raw`
+const fs = require('node:fs');
+let DatabaseSync;
+try {
+  ({ DatabaseSync } = require('node:sqlite'));
+} catch {
+  process.stderr.write('UNSUPPORTED');
+  process.exit(2);
+}
+const [source, dest, limitRaw] = process.argv.slice(1);
+const limit = BigInt(limitRaw);
+const readFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+try {
+  const stat = fs.lstatSync(source, { bigint: true });
+  if (!stat.isFile() || stat.size > limit || stat.size < 100n) {
+    process.stderr.write('CHANGED');
+    process.exit(2);
+  }
+  const header = Buffer.alloc(20);
+  const fd = fs.openSync(source, readFlags);
+  let bytesRead = 0;
+  try { bytesRead = fs.readSync(fd, header, 0, 20, 0); } finally { fs.closeSync(fd); }
+  if (bytesRead < 20) {
+    process.stderr.write('CHANGED');
+    process.exit(2);
+  }
+  const mode = header.readUInt16BE(18);
+  if (mode === 0x0202) {
+    process.stderr.write('IS_WAL');
+    process.exit(2);
+  }
+  if (mode !== 0x0101) {
+    process.stderr.write('CHANGED');
+    process.exit(2);
+  }
+  const jStat = fs.lstatSync(source + '-journal', { bigint: true, throwIfNoEntry: false });
+  if (jStat) {
+    if (!jStat.isFile()) {
+      process.stderr.write('ACTIVE');
+      process.exit(2);
+    }
+    if (jStat.size > 0n) {
+      const jBuf = Buffer.alloc(28);
+      const jfd = fs.openSync(source + '-journal', readFlags);
+      let jRead = 0;
+      try { jRead = fs.readSync(jfd, jBuf, 0, 28, 0); } finally { fs.closeSync(jfd); }
+      if (jRead !== 28 || jBuf.some((b) => b !== 0)) {
+        process.stderr.write('ACTIVE');
+        process.exit(2);
+      }
+    }
+  }
+} catch (err) {
+  if (err && err.code === 'ENOENT') {
+    process.stderr.write('CHANGED');
+    process.exit(2);
+  }
+  if (err && err.code === 'EBUSY') {
+    process.stderr.write('BUSY');
+    process.exit(2);
+  }
+  process.stderr.write('IO_ERROR:' + (err && err.code ? err.code : 'IO'));
+  process.exit(2);
+}
+let db;
+try {
+  db = new DatabaseSync(source, { readOnly: true, timeout: 250 });
+  const escapedDest = dest.replaceAll("'", "''");
+  db.exec("VACUUM INTO '" + escapedDest + "'");
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(dest, 0o600); } catch {}
+  }
+} catch (err) {
+  const msg = String((err && err.message) || err || '');
+  const code = String((err && err.code) || '');
+  if (/database is locked|SQLITE_BUSY/i.test(msg)) {
+    process.stderr.write('BUSY');
+  } else if (/attempt to write a readonly database|SQLITE_READONLY/i.test(msg)) {
+    process.stderr.write('ACTIVE');
+  } else if (code === 'ERR_UNKNOWN_BUILTIN_MODULE' || /Cannot find module ['"]node:sqlite['"]/i.test(msg)) {
+    process.stderr.write('UNSUPPORTED');
+  } else {
+    const fsMatch = /\b(EACCES|EPERM|ENOSPC|EROFS|ENOENT|ENOTDIR|EIO)\b/.exec(msg) || /\b(EACCES|EPERM|ENOSPC|EROFS|ENOENT|ENOTDIR|EIO)\b/.exec(code);
+    process.stderr.write('IO_ERROR:' + (fsMatch ? fsMatch[1] : 'SQLITE'));
+  }
+  process.exit(2);
+} finally {
+  try { db?.close(); } catch {}
+}
 `
 
 function sanitizeFsErrorCode(err) {
@@ -975,10 +1013,12 @@ function snapshotIoError(reason) {
 
 function copyRollbackSnapshot(source, dest) {
   const unsupported = () => createStoreError('SNAPSHOT_UNSUPPORTED',
-    'Non-WAL reads require a working system Python 3 with POSIX byte-range locks on Linux or macOS.')
-  if (process.platform !== 'linux' && process.platform !== 'darwin') throw unsupported()
-  const result = spawnSync('/usr/bin/python3', ['-I', '-S', '-B', '-c', lockedCopy,
-    source, dest, String(SNAPSHOT_MAX_BYTES)], { env: {}, encoding: 'utf8', timeout: 5000, maxBuffer: 4096 })
+    'Non-WAL reads require a Node 24+ runtime with built-in node:sqlite support.')
+  const result = spawnSync(
+    process.execPath,
+    ['-e', nodeRollbackSnapshotHelper, source, dest, String(SNAPSHOT_MAX_BYTES)],
+    { env: buildNodeHelperEnv(), encoding: 'utf8', timeout: 5000, maxBuffer: 4096, windowsHide: true }
+  )
   if (result.status === 0) return true
   if (result.error?.code === 'ETIMEDOUT') throw createStoreError('SNAPSHOT_BUSY', 'Snapshot timed out. Retry later.')
   if (result.error?.code === 'ENOENT') throw unsupported()
@@ -987,9 +1027,11 @@ function copyRollbackSnapshot(source, dest) {
   if (stderr === 'BUSY') throw createStoreError('SNAPSHOT_BUSY', 'SQLite database is busy. Retry later.')
   if (stderr === 'IS_WAL' || stderr === 'CHANGED') return false
   if (stderr === 'ACTIVE') throw journalBusy()
-  if (stderr === 'UNSUPPORTED' || /ModuleNotFoundError|ImportError/i.test(stderr)) throw unsupported()
-  const ioMatch = /^IO_ERROR(?::(\d+))?$/.exec(stderr)
-  if (ioMatch) throw snapshotIoError(ioMatch[1] ? `errno ${ioMatch[1]}` : 'copy I/O')
+  if (stderr === 'UNSUPPORTED' || /ERR_UNKNOWN_BUILTIN_MODULE|Cannot find module ['"]node:sqlite['"]/i.test(stderr)) {
+    throw unsupported()
+  }
+  const ioMatch = /^IO_ERROR(?::([A-Za-z0-9_]+))?$/.exec(stderr)
+  if (ioMatch) throw snapshotIoError(ioMatch[1] ?? 'copy I/O')
   const knownCode = /\b(EACCES|EPERM|ENOSPC|EROFS|ENOENT|ENOTDIR|EIO)\b/.exec(stderr)?.[1]
   throw snapshotIoError(knownCode ?? `helper exit ${result.status ?? 'error'}`)
 }
@@ -998,12 +1040,14 @@ function copyRollbackSnapshot(source, dest) {
 // record locks. Keep both header and main-file reads in a separate process.
 function readSourcePrefix(file, bytes, output = 'pipe') {
   const options = { env: {}, timeout: output === 'pipe' ? 500 : 5000, maxBuffer: 1024,
-    stdio: ['ignore', output, 'ignore'] }
-  let result = spawnSync('/usr/bin/head', ['-c', String(bytes), file], options)
+    stdio: ['ignore', output, 'ignore'], windowsHide: true }
+  let result = process.platform !== 'win32'
+    ? spawnSync('/usr/bin/head', ['-c', String(bytes), file], options)
+    : { error: { code: 'ENOENT' }, status: null, stdout: Buffer.alloc(0) }
   if (result.error?.code === 'ENOENT') {
     result = spawnSync(process.execPath, ['-e',
       'require("node:fs").createReadStream(process.argv[1], {end: Number(process.argv[2])-1}).pipe(process.stdout)',
-      file, String(bytes)], { ...options, env: { ELECTRON_RUN_AS_NODE: '1' } })
+      file, String(bytes)], { ...options, env: buildNodeHelperEnv() })
   }
   if (result.status !== 0) throw createStoreError('DB_HEADER', 'Unable to read SQLite source safely.')
   return result.stdout
@@ -1094,6 +1138,17 @@ class ReadonlySnapshot extends DatabaseSync {
   }
 }
 
+export function resolveSnapshotTempParent(source, platform = process.platform, env = process.env) {
+  if (platform === 'win32') {
+    const hubHome = typeof env?.BOTS_CONTEXT_HUB_HOME === 'string' && env.BOTS_CONTEXT_HUB_HOME.trim()
+      ? path.resolve(env.BOTS_CONTEXT_HUB_HOME.trim())
+      : null
+    const baseDir = hubHome ?? path.dirname(source)
+    return path.join(baseDir, '.tmp-snapshots')
+  }
+  return os.tmpdir()
+}
+
 function openSnapshotAttempt(source) {
   const wal = source + '-wal'
   const journal = source + '-journal'
@@ -1114,7 +1169,11 @@ function openSnapshotAttempt(source) {
 
   let dir
   try {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'context-hub-read-'))
+    const tempParent = resolveSnapshotTempParent(source)
+    if (process.platform === 'win32') {
+      fs.mkdirSync(tempParent, { recursive: true, mode: 0o700 })
+    }
+    dir = fs.mkdtempSync(path.join(tempParent, 'context-hub-read-'))
     fs.chmodSync(dir, 0o700)
   } catch (err) {
     if (dir) removeSnapshot(dir)

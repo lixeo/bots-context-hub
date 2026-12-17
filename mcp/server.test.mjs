@@ -38,10 +38,14 @@ import {
   previewRestoreSkills,
   previewVaultMaintenance,
   readVaultManifest,
+  resolveSkillPaths,
   resolveWindowsPowerShellPath,
   restoreSkills,
   scanSkillInventory,
-  searchSkills
+  searchSkills,
+  validateBotDirName,
+  validateSkillId,
+  withExclusiveLock
 } from './skills-store.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -1577,7 +1581,7 @@ describe('v0.2.0 skills-store.mjs & MCP skill_search/skill_get', () => {
     const client = createMcpClient(fx.dbPath, fx.env)
     try {
       const init = await client.request('initialize', VALID_INIT_2025)
-      assert.equal(init.msg.result.serverInfo.version, '0.4.0')
+      assert.equal(init.msg.result.serverInfo.version, '0.5.0')
       client.notify('notifications/initialized', {})
 
       const listRes = await client.request('tools/list', {})
@@ -2438,6 +2442,78 @@ describe('v0.4.0 regressions (SSOT tail-first, CJK/substring/handle search, list
       assert.match(longSection.error.message, /section.*500/)
     } finally {
       store.close()
+    }
+  })
+
+  test('v0.5.0 skills-store: expanded multi-runtime aliasDirs, Windows reserved names, mkdir lock, and read-only cleanup', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bch-v05-skills-'))
+    const savedEnv = { ...process.env }
+    try {
+      delete process.env.BOTS_CONTEXT_HUB_ALIAS_DIRS
+      process.env.CLAUDE_CONFIG_DIR = path.join(tmp, 'custom-claude')
+      process.env.GROK_HOME = path.join(tmp, 'custom-grok')
+      process.env.KIRO_HOME = path.join(tmp, 'custom-kiro')
+      process.env.OPENCLAUDE_CONFIG_DIR = path.join(tmp, 'custom-openclaude')
+      process.env.HERMES_HOME = path.join(tmp, 'custom-hermes')
+      process.env.DSH_HOME = path.join(tmp, 'custom-dsh')
+      process.env.QWEN_CONFIG_DIR = path.join(tmp, 'custom-qwen')
+      process.env.XDG_CONFIG_HOME = path.join(tmp, 'custom-xdg')
+
+      const paths = resolveSkillPaths({ globalSkillsDir: path.join(tmp, 'agents', 'skills') })
+      const normAliases = paths.aliasDirs.map((p) => p.replace(/\\/g, '/'))
+      assert.ok(normAliases.some((p) => p.endsWith('/custom-claude/skills')))
+      assert.ok(normAliases.some((p) => p.endsWith('/custom-grok/skills')))
+      assert.ok(normAliases.some((p) => p.endsWith('/custom-kiro/skills')))
+      assert.ok(normAliases.some((p) => p.endsWith('/custom-openclaude/skills')))
+      assert.ok(normAliases.some((p) => p.endsWith('/custom-hermes/skills')))
+      assert.ok(normAliases.some((p) => p.endsWith('/custom-dsh/skills')))
+      assert.ok(normAliases.some((p) => p.endsWith('/custom-qwen/skills')))
+      assert.ok(normAliases.some((p) => p.endsWith('/custom-xdg/opencode/skills')))
+      assert.ok(normAliases.some((p) => p.endsWith('/custom-xdg/muse/skills')))
+      assert.ok(normAliases.some((p) => p.endsWith('/.pi/agent/skills')))
+      assert.ok(normAliases.some((p) => p.endsWith('/.codex/skills')))
+      assert.ok(normAliases.some((p) => p.endsWith('/.cursor/skills')))
+      assert.ok(!normAliases.some((p) => p.endsWith('/.agents/skills')))
+
+      for (const badId of ['con', 'nul', 'com1', 'lpt9', 'aux.txt', 'foo.']) {
+        assert.throws(() => validateSkillId(badId), { code: 'INVALID_PARAMS' })
+      }
+      for (const badBot of ['CON', 'PRN', 'COM1', 'LPT2', 'bot.', 'bot ']) {
+        assert.throws(() => validateBotDirName(badBot), { code: 'INVALID_PARAMS' })
+      }
+
+      // Portable mkdir lock works and reclaims stale dead-PID lock directory.
+      const lockDir = path.join(tmp, 'test.lock')
+      fs.mkdirSync(lockDir, { mode: 0o700 })
+      fs.writeFileSync(
+        path.join(lockDir, 'owner.json'),
+        JSON.stringify({ pid: 999999, ownerToken: 'dead-token', parentId: 'old', lockName: 'test.lock' })
+      )
+      let ran = false
+      withExclusiveLock(lockDir, () => {
+        ran = true
+        assert.equal(fs.statSync(lockDir).isDirectory(), true)
+      })
+      assert.equal(ran, true)
+      assert.equal(fs.existsSync(lockDir), false)
+
+      // Archiving a skill containing a read-only (0444) file completes cleanup cleanly without CLEANUP_PENDING.
+      const globalSkillsDir = path.join(tmp, 'ro-global')
+      const vaultDir = path.join(tmp, 'ro-vault')
+      const roSkillDir = path.join(globalSkillsDir, 'readonly-skill')
+      fs.mkdirSync(roSkillDir, { recursive: true })
+      const roMd = path.join(roSkillDir, 'SKILL.md')
+      fs.writeFileSync(roMd, '---\nname: readonly-skill\ndescription: Read-only test\n---\n# RO\nBody')
+      if (process.platform !== 'win32') fs.chmodSync(roMd, 0o444)
+      const archived = archiveSkills(['readonly-skill'], { globalSkillsDir, vaultDir, aliasDirs: [] })
+      assert.equal(archived.items[0].status, 'committed')
+      assert.deepEqual(archived.cleanupPending, [])
+    } finally {
+      for (const k of Object.keys(process.env)) {
+        if (!(k in savedEnv)) delete process.env[k]
+      }
+      Object.assign(process.env, savedEnv)
+      fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
 })

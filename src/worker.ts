@@ -15,20 +15,66 @@ import {
   applyVaultMaintenance,
   archiveSkills,
   clearBotProjection,
+  DISCIPLINE_SKILL_ID,
+  inspectBundledDisciplineSync,
   previewArchiveSkills,
   previewBotProjection,
   previewBotRecovery,
   previewClearBotProjection,
   previewRestoreSkills,
   previewVaultMaintenance,
+  refreshVaultDisciplineSkill,
   resolveSkillPaths,
   resolveUniqueBotDir,
   restoreSkills,
   scanSkillInventory
 } from '../mcp/skills-store.mjs'
+import {
+  detectCurrentPluginKey,
+  resolveShimPaths,
+  type ShimPathOptions
+} from '../mcp/shim-runtime.mjs'
+import {
+  buildPlatformExecInvocation,
+  collectOrcaElectronCandidates,
+  collectStandaloneNodeCandidates,
+  compareSemverDesc,
+  DEFAULT_TOTAL_PROBE_BUDGET_MS,
+  defaultIsExecutable,
+  defaultProbeNodeCapabilities,
+  defaultReadDirNames,
+  isStandaloneNodeBinary,
+  isStrictAbsolutePath,
+  MIN_MCP_NODE_MAJOR,
+  NODE24_PLACEHOLDER,
+  parseNodeMajor,
+  resolveOrcaAppDataDir,
+  SINGLE_PROBE_TIMEOUT_MS,
+  stripWinPathQuotes,
+  type NodeRuntimeDiscoveryOptions,
+  type ResolvedNodeRuntime
+} from './platform'
+import {
+  applyBotMigrationPlan,
+  ensureShimsAndPointer,
+  getLatestMigrationSummary,
+  maybeMigrateLegacyPanelState,
+  prepareBotMigrationPlan,
+  readMigrationPolicy,
+  rollbackBotMigration,
+  writeMigrationPolicy,
+  type MigrationPlan
+} from './migration'
 import type {
   BotComplianceItem,
   ComplianceAudit,
+  ComplianceAutoMigratePolicy,
+  ComplianceMigrationApply,
+  ComplianceMigrationPreview,
+  ComplianceMigrationRollback,
+  DisciplineRefreshApply,
+  DisciplineRefreshPreview,
+  DisciplineSyncSummary,
   HubEntryDetail,
   HubOverview,
   L3Metrics,
@@ -52,105 +98,23 @@ import type {
   UsageMetrics
 } from './protocol'
 
+export {
+  ensureShimsAndPointer,
+  maybeMigrateLegacyPanelState,
+  readMigrationPolicy,
+  resolveOrcaAppDataDir,
+  writeMigrationPolicy,
+  type NodeRuntimeDiscoveryOptions,
+  type ResolvedNodeRuntime
+}
+
 const DISCIPLINE_HEADING_TEXT_RE = /群聊上下文与\s*Token\s*纪律/
 const GLOBAL_SKILLS_THRESHOLD = 30
 const USAGE_WINDOW_DAYS = 7
-const MIN_MCP_NODE_MAJOR = 24
-const NODE24_PLACEHOLDER = '<node24-absolute-path>'
-const SINGLE_PROBE_TIMEOUT_MS = 1500
-const DEFAULT_TOTAL_PROBE_BUDGET_MS = 3500
 const ORCA_CLI_SINGLE_TIMEOUT_MS = 2500
 const BOT_TOOLS_SINGLE_TIMEOUT_MS = 8000
 const BOT_TOOLS_BUDGET_MS = 20000
 const ORCA_CLI_TOTAL_BUDGET_MS = 4000
-
-export interface ResolvedNodeRuntime {
-  executablePath: string
-  version: string | null
-  meetsRequirement: boolean
-  source: 'env' | 'execPath' | 'path' | 'version-manager' | 'fallback'
-  issueReason: string | null
-}
-
-export interface NodeRuntimeDiscoveryOptions {
-  env?: NodeJS.ProcessEnv
-  platform?: NodeJS.Platform
-  execPath?: string
-  versions?: NodeJS.ProcessVersions & { electron?: string }
-  homeDir?: string
-  totalProbeBudgetMs?: number
-  now?: () => number
-  isExecutable?: (candidate: string) => boolean
-  readDirNames?: (dirPath: string) => string[]
-  probeVersion?: (candidate: string, timeoutMs: number) => string | null
-}
-
-function isStrictAbsolutePath(raw: string, platform: NodeJS.Platform): boolean {
-  if (!raw || raw.includes('\0')) return false
-  if (platform === 'win32') {
-    return /^[A-Za-z]:[\\/]/.test(raw) || /^\\\\[^\\/?*:"<>|]+\\[^\\/?*:"<>|]+(?:\\|$)/.test(raw)
-  }
-  return path.posix.isAbsolute(raw)
-}
-
-function parseNodeMajor(version: string | null): number | null {
-  if (!version) return null
-  const match = /^v?(\d+)\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.exec(version.trim())
-  if (!match) return null
-  const major = Number(match[1])
-  return Number.isSafeInteger(major) ? major : null
-}
-
-function compareSemverDesc(a: string, b: string): number {
-  const parse = (raw: string): [number, number, number] => {
-    const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(raw.trim())
-    return m ? [Number(m[1]), Number(m[2] ?? 0), Number(m[3] ?? 0)] : [-1, -1, -1]
-  }
-  const pa = parse(a)
-  const pb = parse(b)
-  for (let i = 0; i < 3; i += 1) {
-    if (pa[i] !== pb[i]) return pb[i] - pa[i]
-  }
-  return b.localeCompare(a)
-}
-
-function isStandaloneNodeBinary(execPath: string, platform: NodeJS.Platform): boolean {
-  const base = (platform === 'win32' ? path.win32.basename(execPath) : path.posix.basename(execPath)).toLowerCase()
-  return platform === 'win32' ? base === 'node.exe' : base === 'node'
-}
-
-function defaultIsExecutable(candidate: string): boolean {
-  try {
-    const stat = fs.statSync(candidate)
-    if (!stat.isFile()) return false
-    fs.accessSync(candidate, fs.constants.X_OK)
-    return true
-  } catch {
-    return false
-  }
-}
-
-function defaultReadDirNames(dirPath: string): string[] {
-  try {
-    return fs.readdirSync(dirPath, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name)
-  } catch {
-    return []
-  }
-}
-
-function defaultProbeNodeVersion(candidate: string, timeoutMs = SINGLE_PROBE_TIMEOUT_MS): string | null {
-  try {
-    const out = execFileSync(candidate, ['-p', 'process.versions.node'], {
-      encoding: 'utf8',
-      timeout: Math.max(1, Math.floor(timeoutMs)),
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true
-    }).trim()
-    return parseNodeMajor(out) !== null ? out : null
-  } catch {
-    return null
-  }
-}
 
 let cachedDefaultNodeRuntime: { cacheKey: string; result: ResolvedNodeRuntime } | null = null
 
@@ -172,18 +136,31 @@ export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): Re
   const now = options?.now ?? Date.now
   const isExecutable = options?.isExecutable ?? defaultIsExecutable
   const readDirNames = options?.readDirNames ?? defaultReadDirNames
-  const probeVersion = options?.probeVersion ?? defaultProbeNodeVersion
+  const probeVersion = options?.probeVersion ?? defaultProbeNodeCapabilities
 
   const envPathValue = env.PATH ?? env.Path ?? ''
   const overridePath = env.BOTS_CONTEXT_HUB_NODE_PATH?.trim() ?? ''
   const cacheKey = [
     platform,
     execPath,
+    homeDir,
     overridePath,
     env.NVM_BIN ?? '',
     env.NVM_DIR ?? '',
     env.NVM_SYMLINK ?? '',
     env.NVM_HOME ?? '',
+    env.FNM_DIR ?? '',
+    env.FNM_MULTISHELL_PATH ?? '',
+    env.XDG_DATA_HOME ?? '',
+    env.MISE_DATA_DIR ?? '',
+    env.VOLTA_HOME ?? '',
+    env.ASDF_DATA_DIR ?? '',
+    env.NODENV_ROOT ?? '',
+    env.N_PREFIX ?? '',
+    env.ProgramFiles ?? '',
+    env.ProgramW6432 ?? '',
+    env.LOCALAPPDATA ?? '',
+    env.APPDATA ?? '',
     envPathValue
   ].join('\0')
   if (useDefaultCache && cachedDefaultNodeRuntime?.cacheKey === cacheKey) {
@@ -192,7 +169,7 @@ export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): Re
 
   const finish = (result: ResolvedNodeRuntime): ResolvedNodeRuntime => {
     if (useDefaultCache) {
-      // Only cache verified Node 24+ runtimes so failed detections retry on the next refresh.
+      // Only cache verified runtimes so failed detections retry on the next refresh.
       cachedDefaultNodeRuntime = result.meetsRequirement ? { cacheKey, result } : null
     }
     return result
@@ -201,20 +178,23 @@ export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): Re
   const deadline = now() + totalProbeBudgetMs
 
   if (overridePath) {
-    if (!isStrictAbsolutePath(overridePath, platform)) {
+    const cleanedOverride = platform === 'win32' ? stripWinPathQuotes(overridePath) : overridePath
+    if (!isStrictAbsolutePath(cleanedOverride, platform)) {
       return finish({
         executablePath: NODE24_PLACEHOLDER,
         version: null,
         meetsRequirement: false,
+        runtimeKind: 'node',
         source: 'env',
         issueReason: 'BOTS_CONTEXT_HUB_NODE_PATH 必须是平台完整绝对路径，已回退为占位符。'
       })
     }
-    if (!isExecutable(overridePath)) {
+    if (!isExecutable(cleanedOverride)) {
       return finish({
         executablePath: NODE24_PLACEHOLDER,
         version: null,
         meetsRequirement: false,
+        runtimeKind: 'node',
         source: 'env',
         issueReason: 'BOTS_CONTEXT_HUB_NODE_PATH 指向的文件不存在或不可执行，已回退为占位符。'
       })
@@ -222,14 +202,15 @@ export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): Re
     const remainingMs = deadline - now()
     const probed =
       remainingMs > 0
-        ? probeVersion(overridePath, Math.min(SINGLE_PROBE_TIMEOUT_MS, Math.max(1, remainingMs)))
+        ? probeVersion(cleanedOverride, Math.min(SINGLE_PROBE_TIMEOUT_MS, Math.max(1, remainingMs)))
         : null
     const major = parseNodeMajor(probed)
     if (major !== null && major >= MIN_MCP_NODE_MAJOR) {
       return finish({
-        executablePath: overridePath,
+        executablePath: cleanedOverride,
         version: probed,
         meetsRequirement: true,
+        runtimeKind: 'node',
         source: 'env',
         issueReason: null
       })
@@ -238,10 +219,11 @@ export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): Re
       executablePath: NODE24_PLACEHOLDER,
       version: probed,
       meetsRequirement: false,
+      runtimeKind: 'node',
       source: 'env',
       issueReason: probed
-        ? `BOTS_CONTEXT_HUB_NODE_PATH 版本为 v${probed}（需 >= ${MIN_MCP_NODE_MAJOR}），已回退为占位符。`
-        : 'BOTS_CONTEXT_HUB_NODE_PATH 版本探测失败，已回退为占位符。'
+        ? `BOTS_CONTEXT_HUB_NODE_PATH 版本为 v${probed}（需 >= ${MIN_MCP_NODE_MAJOR} 且支持 node:sqlite + FTS5），已回退为占位符。`
+        : 'BOTS_CONTEXT_HUB_NODE_PATH 能力探测失败（需 Node 24+ 且内置 node:sqlite + FTS5），已回退为占位符。'
     })
   }
 
@@ -257,88 +239,13 @@ export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): Re
       executablePath: execPath,
       version: versions.node ?? null,
       meetsRequirement: true,
+      runtimeKind: 'node',
       source: 'execPath',
       issueReason: null
     })
   }
 
-  const pathApi = platform === 'win32' ? path.win32 : path.posix
-  const binName = platform === 'win32' ? 'node.exe' : 'node'
-  const candidates: Array<{ candidatePath: string; source: 'path' | 'version-manager' }> = []
-  const seen = new Set<string>()
-  const addCandidate = (candidatePath: string, source: 'path' | 'version-manager'): void => {
-    const trimmed = candidatePath.trim()
-    if (!isStrictAbsolutePath(trimmed, platform)) return
-    const key = platform === 'win32' ? trimmed.toLowerCase() : trimmed
-    if (seen.has(key)) return
-    seen.add(key)
-    candidates.push({ candidatePath: trimmed, source })
-  }
-
-  const pathSep = platform === 'win32' ? ';' : ':'
-  for (const dir of envPathValue.split(pathSep)) {
-    const trimmedDir = dir.trim()
-    if (isStrictAbsolutePath(trimmedDir, platform)) {
-      addCandidate(pathApi.join(trimmedDir, binName), 'path')
-    }
-  }
-
-  const nvmBin = env.NVM_BIN?.trim() ?? ''
-  if (isStrictAbsolutePath(nvmBin, platform)) {
-    addCandidate(pathApi.join(nvmBin, binName), 'version-manager')
-  }
-
-  const addVersionedRoot = (rootDir: string, buildBinPath: (entry: string) => string): void => {
-    if (!isStrictAbsolutePath(rootDir, platform)) return
-    const entries = readDirNames(rootDir).slice().sort(compareSemverDesc)
-    for (const entry of entries) {
-      addCandidate(buildBinPath(entry), 'version-manager')
-    }
-  }
-
-  if (platform === 'win32') {
-    const nvmSymlink = env.NVM_SYMLINK?.trim() ?? ''
-    if (isStrictAbsolutePath(nvmSymlink, platform)) {
-      addCandidate(path.win32.join(nvmSymlink, 'node.exe'), 'version-manager')
-    }
-    const nvmHome = env.NVM_HOME?.trim() ?? ''
-    if (isStrictAbsolutePath(nvmHome, platform)) {
-      addVersionedRoot(nvmHome, (entry) => path.win32.join(nvmHome, entry, 'node.exe'))
-    }
-    addCandidate('C:\\Program Files\\nodejs\\node.exe', 'path')
-  } else {
-    const nvmDirEnv = env.NVM_DIR?.trim() ?? ''
-    const nvmRoot = isStrictAbsolutePath(nvmDirEnv, platform)
-      ? path.posix.join(nvmDirEnv, 'versions', 'node')
-      : isStrictAbsolutePath(homeDir, platform)
-        ? path.posix.join(homeDir, '.nvm', 'versions', 'node')
-        : ''
-    if (nvmRoot) {
-      addVersionedRoot(nvmRoot, (entry) => path.posix.join(nvmRoot, entry, 'bin', 'node'))
-    }
-
-    if (isStrictAbsolutePath(homeDir, platform)) {
-      for (const fnmRoot of [
-        path.posix.join(homeDir, '.fnm', 'node-versions'),
-        path.posix.join(homeDir, '.local', 'share', 'fnm', 'node-versions')
-      ]) {
-        addVersionedRoot(fnmRoot, (entry) => path.posix.join(fnmRoot, entry, 'installation', 'bin', 'node'))
-      }
-
-      const miseRoot = path.posix.join(homeDir, '.local', 'share', 'mise', 'installs', 'node')
-      addVersionedRoot(miseRoot, (entry) => path.posix.join(miseRoot, entry, 'bin', 'node'))
-
-      const voltaRoot = path.posix.join(homeDir, '.volta', 'tools', 'image', 'node')
-      addVersionedRoot(voltaRoot, (entry) => path.posix.join(voltaRoot, entry, 'bin', 'node'))
-
-      const asdfRoot = path.posix.join(homeDir, '.asdf', 'installs', 'nodejs')
-      addVersionedRoot(asdfRoot, (entry) => path.posix.join(asdfRoot, entry, 'bin', 'node'))
-    }
-
-    addCandidate('/usr/local/bin/node', 'path')
-    addCandidate('/opt/homebrew/bin/node', 'path')
-    addCandidate('/usr/bin/node', 'path')
-  }
+  const candidates = collectStandaloneNodeCandidates({ platform, env, homeDir, readDirNames })
 
   let bestLowerVersion: string | null = null
   let budgetExhausted = false
@@ -357,6 +264,7 @@ export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): Re
         executablePath: candidatePath,
         version: probed,
         meetsRequirement: true,
+        runtimeKind: 'node',
         source,
         issueReason: null
       })
@@ -366,10 +274,42 @@ export function resolveMcpNodeRuntime(options?: NodeRuntimeDiscoveryOptions): Re
     }
   }
 
+  // Fallback to Orca Electron binary (ELECTRON_RUN_AS_NODE=1) only after passing capability probe.
+  if (!budgetExhausted) {
+    const electronCandidates = collectOrcaElectronCandidates({ platform, execPath, versions, env, homeDir })
+    const electronEnv = { ELECTRON_RUN_AS_NODE: '1' }
+    for (const electronPath of electronCandidates) {
+      const remainingMs = deadline - now()
+      if (remainingMs <= 0) {
+        budgetExhausted = true
+        break
+      }
+      if (!isExecutable(electronPath)) continue
+      const perCandidateTimeout = Math.min(SINGLE_PROBE_TIMEOUT_MS, Math.max(1, remainingMs))
+      const probed = probeVersion(electronPath, perCandidateTimeout, electronEnv)
+      const major = parseNodeMajor(probed)
+      if (major !== null && major >= MIN_MCP_NODE_MAJOR) {
+        return finish({
+          executablePath: electronPath,
+          version: probed,
+          meetsRequirement: true,
+          runtimeKind: 'electron',
+          env: electronEnv,
+          source: 'electron-fallback',
+          issueReason: null
+        })
+      }
+      if (probed && (!bestLowerVersion || compareSemverDesc(probed, bestLowerVersion) < 0)) {
+        bestLowerVersion = probed
+      }
+    }
+  }
+
   return finish({
     executablePath: NODE24_PLACEHOLDER,
     version: bestLowerVersion,
     meetsRequirement: false,
+    runtimeKind: 'node',
     source: 'fallback',
     issueReason: budgetExhausted
       ? '本机 Node 探测达到总耗时预算上限，已回退为占位符；可点击刷新重试或设置 BOTS_CONTEXT_HUB_NODE_PATH。'
@@ -382,18 +322,6 @@ function resolveBotsDir(): string {
   return override ? path.resolve(override) : path.join(os.homedir(), '.orca', 'bots')
 }
 
-function resolveOrcaAppDataDir(): string {
-  const override = process.env.BOTS_CONTEXT_HUB_ORCA_APPDATA?.trim()
-  if (override) return path.resolve(override)
-  const appData = process.env.APPDATA?.trim()
-  if (appData) return path.join(appData, 'orca')
-  const xdgConfigHome = process.env.XDG_CONFIG_HOME?.trim()
-  if (xdgConfigHome && isStrictAbsolutePath(xdgConfigHome, process.platform)) {
-    return path.join(xdgConfigHome, 'orca')
-  }
-  return path.join(os.homedir(), '.config', 'orca')
-}
-
 function resolveSkillsDir(): string {
   const globalOverride = process.env.BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR?.trim()
   if (globalOverride) return path.resolve(globalOverride)
@@ -401,13 +329,21 @@ function resolveSkillsDir(): string {
   return override ? path.resolve(override) : path.join(os.homedir(), '.agents', 'skills')
 }
 
-function resolveMcpServerPath(): string {
+function resolvePluginRootDir(): string {
   try {
     const thisDir = path.dirname(fileURLToPath(import.meta.url))
-    return path.resolve(thisDir, '..', 'mcp', 'server.mjs')
+    return path.resolve(thisDir, '..')
   } catch {
-    return path.resolve(process.cwd(), 'mcp', 'server.mjs')
+    return path.resolve(process.cwd())
   }
+}
+
+function resolveMcpServerPath(): string {
+  return path.resolve(resolvePluginRootDir(), 'mcp', 'server.mjs')
+}
+
+function resolveBundledDisciplineDir(): string {
+  return path.resolve(resolvePluginRootDir(), 'skills', DISCIPLINE_SKILL_ID)
 }
 
 function psSingleQuote(raw: string): string {
@@ -450,34 +386,49 @@ function quoteMcpToken(raw: string): string {
  * - win32: PowerShell 5.1+ single-quoting + CommandLineToArgvW quote/trailing-backslash escaping.
  * - posix (linux/darwin): bash/zsh outer quoting (double quotes when no '!', else single quotes).
  */
+function formatCliCommandToken(cliCommand: string | undefined, platform: NodeJS.Platform): string {
+  const trimmed = cliCommand?.trim()
+  if (!trimmed) return platform === 'linux' ? 'orca-ide' : 'orca'
+  if (/^[A-Za-z0-9._-]+$/.test(trimmed)) return trimmed
+  if (platform === 'win32') return `& ${psSingleQuote(trimmed)}`
+  return posixSingleQuote(trimmed)
+}
+
 export function formatBotToolsAddCommand(
   mcpServerPath: string,
   botTarget: string,
   nodePath: string = resolveMcpNodeRuntime().executablePath,
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  options?: { cliCommand?: string; env?: Record<string, string> }
 ): string {
-  const innerCmd = `${quoteMcpToken(nodePath)} ${quoteMcpToken(mcpServerPath)}`
+  const envPrefix = options?.env && Object.keys(options.env).length > 0
+    ? Object.entries(options.env)
+      .filter(([k, v]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && typeof v === 'string')
+      .map(([k, v]) => `${k}=${v}`)
+      .join(' ') + ' '
+    : ''
+  const innerCmd = `${envPrefix}${quoteMcpToken(nodePath)} ${quoteMcpToken(mcpServerPath)}`
+  const cliToken = formatCliCommandToken(options?.cliCommand, platform)
   if (platform === 'win32') {
-    return `orca bot tools add ${psSingleQuote(escapePsNativeArg(innerCmd))} --name bots-context-hub --bot ${psSingleQuote(escapePsNativeArg(botTarget))} --environment local`
+    return `${cliToken} bot tools add ${psSingleQuote(escapePsNativeArg(innerCmd))} --name bots-context-hub --bot ${psSingleQuote(escapePsNativeArg(botTarget))} --environment local`
   }
-  // On Linux, use `orca-ide` so pasting into an external terminal never launches GNOME's /usr/bin/orca screen reader.
-  const cliName = platform === 'linux' ? 'orca-ide' : 'orca'
-  return `${cliName} bot tools add ${posixOuterQuote(innerCmd)} --name bots-context-hub --bot ${posixSingleQuote(botTarget)} --environment local`
+  return `${cliToken} bot tools add ${posixOuterQuote(innerCmd)} --name bots-context-hub --bot ${posixSingleQuote(botTarget)} --environment local`
 }
 
 export function formatBotToolsReattachCommand(
   mcpServerPath: string,
   botTarget: string,
   nodePath: string = resolveMcpNodeRuntime().executablePath,
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  options?: { cliCommand?: string; env?: Record<string, string> }
 ): string {
-  const addCmd = formatBotToolsAddCommand(mcpServerPath, botTarget, nodePath, platform)
+  const addCmd = formatBotToolsAddCommand(mcpServerPath, botTarget, nodePath, platform, options)
+  const cliToken = formatCliCommandToken(options?.cliCommand, platform)
   if (platform === 'win32') {
-    const rmCmd = `orca bot tools rm bots-context-hub --bot ${psSingleQuote(escapePsNativeArg(botTarget))} --environment local`
+    const rmCmd = `${cliToken} bot tools rm bots-context-hub --bot ${psSingleQuote(escapePsNativeArg(botTarget))} --environment local`
     return `${rmCmd}; if ($?) { ${addCmd} }`
   }
-  const cliName = platform === 'linux' ? 'orca-ide' : 'orca'
-  const rmCmd = `${cliName} bot tools rm bots-context-hub --bot ${posixSingleQuote(botTarget)} --environment local`
+  const rmCmd = `${cliToken} bot tools rm bots-context-hub --bot ${posixSingleQuote(botTarget)} --environment local`
   return `${rmCmd} && ${addCmd}`
 }
 
@@ -781,7 +732,7 @@ export interface ReadProviderUsageOptions {
 }
 
 export function readProviderUsage(
-  provider: 'claude' | 'codex',
+  provider: 'claude' | 'codex' | 'opencode',
   filePath: string,
   now: Date,
   options?: ReadProviderUsageOptions
@@ -917,7 +868,7 @@ export function readProviderUsage(
     cacheWrite1hTokens += cWrite1h
     if (explicitTotal > 0) {
       totalTokens += explicitTotal
-    } else if (provider === 'codex') {
+    } else if (provider === 'codex' || provider === 'opencode') {
       totalTokens += inp + out
     } else {
       totalTokens += inp + out + cRead + cWrite
@@ -927,7 +878,7 @@ export function readProviderUsage(
 
   let cacheReadRatio: number | null = null
   let cacheReuseRatio: number | null = null
-  if (provider === 'codex') {
+  if (provider === 'codex' || provider === 'opencode') {
     if (inputTokens > 0) {
       cacheReadRatio = Math.min(1, cacheReadTokens / inputTokens)
       cacheReuseRatio = cacheReadRatio
@@ -1062,7 +1013,7 @@ export function readL3Metrics(now: Date): L3Metrics {
   }
 }
 
-const COVERED_USAGE_PROVIDERS = new Set(['claude', 'codex'])
+const COVERED_USAGE_PROVIDERS = new Set(['claude', 'codex', 'opencode', 'opencode-go'])
 
 function buildProviderCoverage(lookup: ReturnType<typeof queryActiveOrcaBots>): ProviderCoverageSummary {
   if (!lookup.available) {
@@ -1109,23 +1060,31 @@ export function buildUsageMetrics(activeLookup = queryActiveOrcaBots()): UsageMe
   const orcaDir = resolveOrcaAppDataDir()
   const skillsDir = resolveSkillsDir()
   const isolatedAppData = Boolean(process.env.BOTS_CONTEXT_HUB_ORCA_APPDATA?.trim())
+  const claudeConfigBase = process.env.CLAUDE_CONFIG_DIR?.trim()
+    ? path.resolve(process.env.CLAUDE_CONFIG_DIR.trim())
+    : path.join(os.homedir(), '.claude')
+  const codexHomeBase = process.env.CODEX_HOME?.trim()
+    ? path.resolve(process.env.CODEX_HOME.trim())
+    : path.join(os.homedir(), '.codex')
   const claudeSourceDir =
     process.env.BOTS_CONTEXT_HUB_CLAUDE_PROJECTS_DIR?.trim() ||
-    (!isolatedAppData ? path.join(os.homedir(), '.claude', 'projects') : null)
+    (!isolatedAppData ? path.join(claudeConfigBase, 'projects') : null)
   const codexSourceDir =
     process.env.BOTS_CONTEXT_HUB_CODEX_SESSIONS_DIR?.trim() ||
-    (!isolatedAppData ? path.join(os.homedir(), '.codex', 'sessions') : null)
+    (!isolatedAppData ? path.join(codexHomeBase, 'sessions') : null)
   const claude = readProviderUsage('claude', path.join(orcaDir, 'orca-claude-usage.json'), now, {
     sourceDir: claudeSourceDir
   })
   const codex = readProviderUsage('codex', path.join(orcaDir, 'orca-codex-usage.json'), now, {
     sourceDir: codexSourceDir
   })
+  const opencode = readProviderUsage('opencode', path.join(orcaDir, 'orca-opencode-usage.json'), now)
   const globalSkillsCount = countGlobalSkills(skillsDir)
 
   return {
     claude,
     codex,
+    opencode,
     providerCoverage: buildProviderCoverage(activeLookup),
     globalSkillsCount,
     globalSkillsThreshold: GLOBAL_SKILLS_THRESHOLD,
@@ -1287,9 +1246,11 @@ function defaultExecOrcaCli(
   timeoutMs: number,
   env: NodeJS.ProcessEnv = process.env
 ): string {
-  return execFileSync(cliPath, args, {
+  const cleanEnv = buildOrcaCliSubprocessEnv(env)
+  const invocation = buildPlatformExecInvocation(cliPath, args, process.platform, cleanEnv)
+  return execFileSync(invocation.command, invocation.args, {
     encoding: 'utf8',
-    env: buildOrcaCliSubprocessEnv(env),
+    env: cleanEnv,
     timeout: Math.max(1, Math.floor(timeoutMs)),
     stdio: ['ignore', 'pipe', 'ignore'],
     windowsHide: true
@@ -1344,7 +1305,7 @@ function* iterateRawOrcaCliPaths(
 
   function* yieldFromStrictPath(binNames: string[]): Generator<string> {
     for (const dir of envPathValue.split(pathSep)) {
-      const trimmedDir = dir.trim()
+      const trimmedDir = platform === 'win32' ? stripWinPathQuotes(dir) : dir.trim()
       if (!isStrictAbsolutePath(trimmedDir, platform)) continue
       for (const binName of binNames) {
         yield* yieldCandidate(pathApi.join(trimmedDir, binName))
@@ -1542,6 +1503,9 @@ export function queryActiveOrcaBots(options?: QueryActiveOrcaBotsOptions): {
     execPath,
     env.ORCA_CLI_COMMAND ?? '',
     env.BOTS_CONTEXT_HUB_ORCA_APPDATA ?? '',
+    env.ORCA_USER_DATA_PATH ?? '',
+    env.ORCA_DEV_USER_DATA_PATH ?? '',
+    env.ORCA_PROFILE ?? '',
     env.XDG_CONFIG_HOME ?? '',
     env.PATH ?? env.Path ?? ''
   ].join('\0')
@@ -1635,7 +1599,7 @@ function acquireToolSlot(deadline: number): Promise<boolean> {
 const botIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/
 
 function unknownMcp(issue: McpAudit['issue']): McpAudit {
-  return { mcpStatus: 'unknown', issue, serviceName: null, transport: null, matchesCurrent: null }
+  return { mcpStatus: 'unknown', attachmentMode: 'none', issue, serviceName: null, transport: null, matchesCurrent: null }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1658,14 +1622,14 @@ function normalizeServerPathForMatch(rawPath: string): string {
   return path.posix.normalize(slashNorm)
 }
 
-function isStaleHubServerPath(scriptPath: string, currentServerPath: string): boolean {
+export function isStaleHubServerPath(scriptPath: string, currentServerPath: string): boolean {
   if (path.relative(currentServerPath, scriptPath) === '') return false
   const normScript = normalizeServerPathForMatch(scriptPath)
   const normCurrent = normalizeServerPathForMatch(currentServerPath)
   if (normScript.toLowerCase() === normCurrent.toLowerCase()) return false
 
-  // (a) Same Orca local.bots-context-hub install root with a different version/contentHash directory.
-  const currentRootMatch = /^(.+\/local\.bots-context-hub)\/[^/]+\/mcp\/server\.mjs$/i.exec(normCurrent)
+  // (a) Same Orca <publisher>.bots-context-hub install root with a different version/contentHash directory.
+  const currentRootMatch = /^(.+\/plugins\/[a-z0-9]+(?:-[a-z0-9]+)*\.bots-context-hub)\/[^/]+\/mcp\/server\.mjs$/i.exec(normCurrent)
   if (currentRootMatch) {
     const sharedRootPrefix = `${currentRootMatch[1].toLowerCase()}/`
     const normScriptLower = normScript.toLowerCase()
@@ -1677,12 +1641,25 @@ function isStaleHubServerPath(scriptPath: string, currentServerPath: string): bo
     }
   }
 
-  // (b) Standard Orca plugin install layout: .../plugins/local.bots-context-hub/<16-64 hex hash>/mcp/server.mjs
-  return /(?:^|\/)plugins\/local\.bots-context-hub\/[a-f0-9]{16,64}\/mcp\/server\.mjs$/i.test(normScript)
+  // (b) Standard Orca plugin install layout for any valid publisher key:
+  //     .../plugins/<publisher>.bots-context-hub/<16-64 hex hash>/mcp/server.mjs
+  return /(?:^|\/)plugins\/[a-z0-9]+(?:-[a-z0-9]+)*\.bots-context-hub\/[a-f0-9]{16,64}\/mcp\/server\.mjs$/i.test(normScript)
+}
+
+function pathsMatchNormalized(a: string, b: string): boolean {
+  if (path.relative(a, b) === '') return true
+  const na = normalizeServerPathForMatch(a)
+  const nb = normalizeServerPathForMatch(b)
+  return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb
 }
 
 // Orca returns a display string in own[].detail. Never execute it or pass it to the panel.
-export function classifyTools(stdout: string, server: string, verifiedNodes = verifiedNodePaths()): McpAudit {
+export function classifyTools(
+  stdout: string,
+  server: string,
+  verifiedNodes = verifiedNodePaths(),
+  shimPath: string | null = resolveShimPaths().mcpShimPath
+): McpAudit {
   const invalid = unknownMcp('invalid_response')
   let response: unknown
   try { response = JSON.parse(stdout) } catch { return invalid }
@@ -1698,53 +1675,59 @@ export function classifyTools(stdout: string, server: string, verifiedNodes = ve
   if ([...own, ...inherited].some(row => row.name.trim() !== row.name)) return invalid
   const matches = own.filter(row => row.name === serviceName)
   const inheritedHub = inherited.some(row => row.name === serviceName)
-  const other: McpAudit = { mcpStatus: 'attached_other_source', issue: 'other_source',
+  const other: McpAudit = { mcpStatus: 'attached_other_source', attachmentMode: 'direct', issue: 'other_source',
     serviceName, transport: null, matchesCurrent: null, staleHubInstall: false }
-  const broken: McpAudit = { ...other, mcpStatus: 'misconfigured', issue: 'invalid_config' }
+  const broken: McpAudit = { ...other, mcpStatus: 'misconfigured', attachmentMode: 'none', issue: 'invalid_config' }
   if (problems != null && (!isRecord(problems) || Object.keys(problems).length)) {
     return isRecord(problems) && Object.hasOwn(problems, serviceName) ? broken : invalid
   }
   if (!matches.length) {
-    return inheritedHub ? other : { ...invalid, mcpStatus: 'missing', issue: null }
+    return inheritedHub ? other : { ...invalid, mcpStatus: 'missing', attachmentMode: 'none', issue: null }
   }
   if (matches.length !== 1 || inheritedHub) return broken
   const row = matches[0]
   if (row.remote === true) return { ...broken, transport: 'remote', matchesCurrent: false }
   if (row.remote !== false || typeof row.detail !== 'string') return broken
-  const detail = row.detail.trim()
+  const detail = row.detail.trim().replace(/^ELECTRON_RUN_AS_NODE=1\s+/, '')
   // Match the verified prefix first because both displayed paths can contain spaces.
   const executable = verifiedNodes.find(node => detail.startsWith(node + ' '))
-    ?? /^(.+?[\\/]node(?:\.exe)?|node(?:\.exe)?)\s+/i.exec(detail)?.[1]
+    ?? /^(.+?[\\/](?:node|orca(?:-ide)?)(?:\.exe)?|node(?:\.exe)?)\s+/i.exec(detail)?.[1]
   const script = executable ? detail.slice(executable.length).trimStart() : ''
   if (!executable || (!path.isAbsolute(executable) && !/^node(?:\.exe)?$/i.test(executable)) ||
-      !path.isAbsolute(script) || !/[\\/]server\.mjs$/i.test(script)) {
+      !path.isAbsolute(script) || !/[\\/](?:server|mcp-shim)\.mjs$/i.test(script)) {
     return { ...broken, transport: 'stdio', matchesCurrent: false }
   }
-  const matchesCurrent = path.relative(server, script) === ''
+  if (shimPath && pathsMatchNormalized(shimPath, script)) {
+    return { ...other, transport: 'stdio', matchesCurrent: true, staleHubInstall: false,
+      attachmentMode: 'shim', mcpStatus: 'attached_current', issue: null }
+  }
+  const matchesCurrent = pathsMatchNormalized(server, script)
   if (matchesCurrent) {
     return { ...other, transport: 'stdio', matchesCurrent: true, staleHubInstall: false,
-      mcpStatus: 'attached_current', issue: null }
+      attachmentMode: 'direct', mcpStatus: 'attached_current', issue: null }
   }
   if (isStaleHubServerPath(script, server)) {
     return { ...other, transport: 'stdio', matchesCurrent: false, staleHubInstall: true,
-      mcpStatus: 'attached_stale_version', issue: 'stale_version' }
+      attachmentMode: 'direct', mcpStatus: 'attached_stale_version', issue: 'stale_version' }
   }
   return { ...other, transport: 'stdio', matchesCurrent: false, staleHubInstall: false,
-    mcpStatus: 'attached_other_source', issue: 'other_source' }
+    attachmentMode: 'direct', mcpStatus: 'attached_other_source', issue: 'other_source' }
 }
 
 type ToolsRunner = (cli: string, args: string[], timeout: number, env: NodeJS.ProcessEnv) => Promise<string>
 
 const runBotTools: ToolsRunner = (cli, args, timeout, env) => new Promise((resolve, reject) => {
-  execFile(cli, args, { timeout, killSignal: 'SIGKILL', env, encoding: 'utf8', windowsHide: true, maxBuffer: 512 * 1024 },
+  const invocation = buildPlatformExecInvocation(cli, args, process.platform, env)
+  execFile(invocation.command, invocation.args, { timeout, killSignal: 'SIGKILL', env, encoding: 'utf8', windowsHide: true, maxBuffer: 512 * 1024 },
     (error, stdout) => error ? reject(error) : resolve(stdout))
 })
 
 export async function probeBotTools(ids: string[], cli: string, server: string, refresh: boolean,
   run = runBotTools, budgetMs = BOT_TOOLS_BUDGET_MS, verifiedNodes = verifiedNodePaths()): Promise<Map<string, McpAudit>> {
   const env = buildOrcaCliSubprocessEnv()
-  const namespace = [os.hostname(), cli, server, verifiedNodes, resolveOrcaAppDataDir(), resolveBotsDir(),
-    env.ORCA_PROFILE, env.ORCA_USER_DATA_DIR, env.ORCA_HOME, env.HOME, env.USERPROFILE]
+  const shimPath = resolveShimPaths().mcpShimPath
+  const namespace = [os.hostname(), cli, server, shimPath, verifiedNodes, resolveOrcaAppDataDir(), resolveBotsDir(),
+    env.ORCA_PROFILE, env.ORCA_USER_DATA_PATH, env.ORCA_DEV_USER_DATA_PATH, env.ORCA_USER_DATA_DIR, env.ORCA_HOME, env.HOME, env.USERPROFILE]
   const results = new Map<string, McpAudit>()
   const deadline = Date.now() + budgetMs
   for (const [key, item] of toolsCache) {
@@ -1781,7 +1764,7 @@ export async function probeBotTools(ids: string[], cli: string, server: string, 
         processResult,
         new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), timeout) })
       ])
-      if (output !== null) audit = classifyTools(output, server, verifiedNodes)
+      if (output !== null) audit = classifyTools(output, server, verifiedNodes, shimPath)
     } catch (err) {
       audit = unknownMcp(
         isRecord(err) && err.killed
@@ -1812,12 +1795,26 @@ function hasPrivateConfig(root: string, id: string): boolean {
   } catch { return false }
 }
 
-export function formatWorkerCli(node: string, server: string, platform = process.platform): string {
+export function formatWorkerCli(
+  node: string,
+  serverOrCli: string,
+  platform = process.platform,
+  env?: Record<string, string>
+): string {
   const windows = platform === 'win32'
-  const quote = windows ? psSingleQuote : posixSingleQuote
   const paths = windows ? path.win32 : path.posix
-  const cli = paths.join(paths.dirname(server), 'cli.mjs')
-  return (windows ? '& ' : '') + [node, cli, 'get', 'ctx://scope/key', '--section', '1'].map(quote).join(' ')
+  const cli = /[\\/](?:cli|cli-shim)\.mjs$/i.test(serverOrCli)
+    ? serverOrCli
+    : paths.join(paths.dirname(serverOrCli), 'cli.mjs')
+  const args = [cli, 'get', 'ctx://scope/key', '--section', '1']
+  const electronPrefix = env?.ELECTRON_RUN_AS_NODE === '1'
+    ? (windows ? `$env:ELECTRON_RUN_AS_NODE='1'; ` : 'ELECTRON_RUN_AS_NODE=1 ')
+    : ''
+  if (windows) {
+    const quotedArgs = args.map((arg) => psSingleQuote(escapePsNativeArg(arg)))
+    return `${electronPrefix}& ${psSingleQuote(node)} ${quotedArgs.join(' ')}`
+  }
+  return `${electronPrefix}${[node, ...args].map(posixSingleQuote).join(' ')}`
 }
 
 interface AuditOptions {
@@ -1833,21 +1830,30 @@ function readableScript(script: string): boolean {
   } catch { return false }
 }
 
-function localCommandSupport(server: string) {
+function localCommandSupport(server: string, allowShim = true) {
   const runtime = resolveMcpNodeRuntime({})
+  const shimPaths = resolveShimPaths()
+  const shimReady = allowShim && readableScript(shimPaths.mcpShimPath) && readableScript(shimPaths.cliShimPath)
   const serverScriptReadable = readableScript(server)
   const workerCliReadable = readableScript(path.join(path.dirname(server), 'cli.mjs'))
   const nodeMeetsRequirement = runtime.meetsRequirement && !/[\r\n]/.test(runtime.executablePath)
     && defaultIsExecutable(runtime.executablePath)
   return {
+    runtime,
     node: runtime.executablePath,
+    shimPaths,
+    shimReady,
     verifiedNodes: nodeMeetsRequirement ? verifiedNodePaths(runtime) : [],
     status: {
-      nodeMeetsRequirement, serverScriptReadable, workerCliReadable,
+      nodeMeetsRequirement,
+      runtimeKind: runtime.runtimeKind,
+      shimReady,
+      serverScriptReadable,
+      workerCliReadable,
       nodeVersion: runtime.version?.match(/^v?(\d+\.\d+\.\d+)/)?.[1] ?? null,
-      nodeIssueReason: nodeMeetsRequirement ? null : '未找到可执行的 Node 24+，请检查 BOTS_CONTEXT_HUB_NODE_PATH。',
-      canGenerateRegisterCommand: nodeMeetsRequirement && serverScriptReadable,
-      canGenerateWorkerCliCommand: nodeMeetsRequirement && workerCliReadable
+      nodeIssueReason: nodeMeetsRequirement ? null : '未找到可执行的 Node 24+ 或内置 Electron 运行时，请检查 BOTS_CONTEXT_HUB_NODE_PATH。',
+      canGenerateRegisterCommand: nodeMeetsRequirement && (shimReady || serverScriptReadable),
+      canGenerateWorkerCliCommand: nodeMeetsRequirement && (shimReady || workerCliReadable)
     }
   }
 }
@@ -1855,26 +1861,38 @@ function localCommandSupport(server: string) {
 export async function buildLocalCommands(
   input: LocalCommandRequest, options: AuditOptions = {}, lookup?: ReturnType<typeof queryActiveOrcaBots>
 ): Promise<{ command: string }> {
-  const server = options.serverPath ?? resolveMcpServerPath()
+  const explicitServer = options.serverPath
+  const server = explicitServer ?? resolveMcpServerPath()
+  const allowShim = !explicitServer
   const unavailable = '本机命令不可用，请刷新并检查 Node 24、插件脚本与 Bot 挂载状态。'
   if (input?.kind === 'worker') {
-    const { node, status } = localCommandSupport(server)
+    const { node, runtime, shimPaths, shimReady, status } = localCommandSupport(server, allowShim)
     if (!status.canGenerateWorkerCliCommand) throw new Error(unavailable)
-    return { command: formatWorkerCli(node, server) }
+    const targetCli = allowShim && shimReady ? shimPaths.cliShimPath : server
+    return { command: formatWorkerCli(node, targetCli, process.platform, runtime.env) }
   }
   if ((input?.kind !== 'register' && input?.kind !== 'reattach') || !Array.isArray(input.botIds) || !input.botIds.length ||
       !input.botIds.every(id => typeof id === 'string' && botIdPattern.test(id))) throw new Error(unavailable)
   const ids = [...new Set(input.botIds)]
   const active = lookup ?? queryActiveOrcaBots()
   if (!active.available || !active.cliPath || !ids.every(id => active.byId.has(id))) throw new Error(unavailable)
-  const { node, verifiedNodes, status } = localCommandSupport(server)
+  const { node, runtime, shimPaths, shimReady, verifiedNodes, status } = localCommandSupport(server, allowShim)
   const current = await probeBotTools(ids, active.cliPath, server, true, options.runTools, undefined, verifiedNodes)
   const expectedStatus = input.kind === 'reattach' ? 'attached_stale_version' : 'missing'
   if (!status.canGenerateRegisterCommand || !ids.every(id => current.get(id)?.mcpStatus === expectedStatus)) {
     throw new Error(unavailable)
   }
+  const targetScript = allowShim && shimReady ? shimPaths.mcpShimPath : server
+  const resolvedCli =
+    (active.cliPath && defaultIsExecutable(active.cliPath) ? active.cliPath : undefined) ??
+    (!lookup ? process.env.ORCA_CLI_COMMAND?.trim() || undefined : undefined)
   const formatter = input.kind === 'reattach' ? formatBotToolsReattachCommand : formatBotToolsAddCommand
-  return { command: ids.map(id => formatter(server, id, node)).join('\n') }
+  return {
+    command: ids.map(id => formatter(targetScript, id, node, process.platform, {
+      cliCommand: resolvedCli,
+      env: runtime.env
+    })).join('\n')
+  }
 }
 
 export async function buildComplianceAudit(
@@ -1883,7 +1901,7 @@ export async function buildComplianceAudit(
   const botsDir = resolveBotsDir()
   const botsDirExists = defaultResolveRealPath(botsDir) === path.resolve(botsDir)
   const mcpServerPath = options.serverPath ?? resolveMcpServerPath()
-  const { status, verifiedNodes } = localCommandSupport(mcpServerPath)
+  const { status, verifiedNodes } = localCommandSupport(mcpServerPath, !options.serverPath)
   const commandShellKind: 'posix' | 'powershell' = process.platform === 'win32' ? 'powershell' : 'posix'
   const bots: BotComplianceItem[] = []
   const probes = activeLookup.cliPath
@@ -1997,6 +2015,17 @@ export async function buildComplianceAudit(
       )
       const hasSkillFile = skillText !== null && skillText.trim().length > 0
 
+      const canMigrateToShim = Boolean(
+        status.nodeMeetsRequirement &&
+        activeInOrca &&
+        resolvedId &&
+        diskId &&
+        diskIdCounts.get(diskId) === 1 &&
+        (mcp.mcpStatus === 'attached_stale_version' ||
+          mcp.mcpStatus === 'missing' ||
+          (mcp.mcpStatus === 'attached_current' && mcp.attachmentMode !== 'shim'))
+      )
+
       bots.push({
         ...mcp,
         issue: diskHint ? 'unknown_with_disk_config' : mcp.issue,
@@ -2012,7 +2041,8 @@ export async function buildComplianceAudit(
         canGenerateRegisterCommand: status.canGenerateRegisterCommand && activeInOrca
           && !!resolvedId && mcp.mcpStatus === 'missing',
         canGenerateReattachCommand: status.canGenerateRegisterCommand && activeInOrca
-          && !!resolvedId && mcp.mcpStatus === 'attached_stale_version'
+          && !!resolvedId && mcp.mcpStatus === 'attached_stale_version',
+        canMigrateToShim
       })
     }
     bots.sort((a, b) => {
@@ -2033,8 +2063,13 @@ export async function buildComplianceAudit(
   }
   const activeBotsList = bots.filter(b => b.activeInOrca)
 
+  const policy = readMigrationPolicy()
+  const latestMigration = getLatestMigrationSummary()
+
   return {
     ...status,
+    autoMigrateStaleOnActivate: policy.autoMigrateStaleOnActivate,
+    latestMigration,
     botsDirExists,
     activeBotCheckAvailable: activeLookup.available,
     totalBots: bots.length,
@@ -2094,12 +2129,28 @@ type MaintenanceIntent = (
   | { kind: 'vault_recovery' | 'migration'; skillId: string }
 ) & { planHash: string }
 
+interface DisciplineRefreshIntent {
+  bundleDir: string
+  bundledPackageSha256: string
+  vaultManifestRevision: number
+  vaultNeedsUpdate: boolean
+  affectedBots: Array<{
+    botHandle: string
+    botId: string
+    dirName: string
+    botName: string
+    profile: string | null
+  }>
+}
+
 type PreviewIntents = {
   archive: VaultPreviewIntent
   restore: VaultPreviewIntent
   projection: BotPreviewIntent
   clear_projection: BotPreviewIntent
   maintenance: MaintenanceIntent
+  migration: { plan: MigrationPlan; botsDir: string }
+  refresh_discipline: DisciplineRefreshIntent
 }
 
 type PreviewTokenRecord = { [A in keyof PreviewIntents]: { action: A; expiresAt: number; intent: PreviewIntents[A] } }[keyof PreviewIntents]
@@ -2160,6 +2211,13 @@ const SANITIZED_SKILL_ERROR_MESSAGES: Record<string, string> = {
   SYMLINK_NOT_ALLOWED: '检测到非法符号链接，已拦截操作。',
   INVALID_BOT_SKILLS_DIR: 'Bot skills 目录校验失败，必须是普通物理目录。',
   INVALID_SKILL_PACKAGE: '技能包结构不完整或包含非法条目。',
+  UNSUPPORTED_FILESYSTEM: '当前文件系统不支持稳定 inode 标识，写操作已安全拦截。',
+  CAS_CONFLICT: '目标 Bot 配置文件在预览后发生变更，已中止写入，请刷新重试。',
+  INVALID_BOT_TOOLS: '目标 Bot 的 bot-tools.json 格式无效或存在重复服务名，请先修复。',
+  UNSUPPORTED_MCP_STATE: '所选 Bot 当前挂载状态不支持一键迁移（如自定义第三方源），请检查后重试。',
+  TX_NOT_FOUND: '未找到对应的迁移事务记录，无法撤销。',
+  TX_NOT_ROLLBACKABLE: '该迁移事务已撤销或未完整提交，无法重复撤销。',
+  RUNTIME_UNAVAILABLE: '未找到可用的 Node 24+ 或内置 Electron 运行时。',
   LOCK_TIMEOUT: '技能仓库正被其他进程占用，请稍后重试。',
   LOCK_ERROR: '无法获取技能仓库排他锁。',
   INVALID_PARAMS: '请求参数不合法，请检查后重试。',
@@ -2288,8 +2346,33 @@ export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
       referencedByProfiles: profileRefsBySkill.get(skill.skillId) ?? []
     }))
 
+    let disciplineSync: DisciplineSyncSummary | null = null
+    try {
+      const bundleDir = resolveBundledDisciplineDir()
+      if (fs.existsSync(path.join(bundleDir, 'SKILL.md'))) {
+        const sync = inspectBundledDisciplineSync(bundleDir)
+        const activeIds = new Set(bots.filter((b) => b.activeInOrca).map((b) => b.botId))
+        const activeOutdated = activeLookup.available
+          ? sync.outdatedBots.filter((b) => b.botId && activeIds.has(b.botId))
+          : sync.outdatedBots
+        disciplineSync = {
+          skillId: sync.skillId,
+          bundledSha256: sync.bundledSha256,
+          currentSourceSha256: sync.currentSourceSha256,
+          vaultNeedsUpdate: sync.vaultNeedsUpdate,
+          outdatedBotCount: activeOutdated.length,
+          outdatedBotNames: activeOutdated.map((b) => b.botName),
+          needsRefresh: sync.vaultNeedsUpdate || activeOutdated.length > 0
+        }
+      }
+    } catch {
+      disciplineSync = null
+    }
+
     return {
       paths: inv.paths,
+      unsupportedRoots: inv.unsupportedRoots ?? [],
+      disciplineSync,
       vaultManifestRevision: inv.vaultManifestRevision,
       pendingVaultOperations: inv.pendingVaultOperations,
       retainedVaultSkills: inv.retainedVaultSkills,
@@ -2547,14 +2630,376 @@ export function applyMaintenanceAction(input: { previewToken: string }): SkillMa
   })
 }
 
+export async function previewMigrationAction(
+  input: { botIds: string[] },
+  options: AuditOptions & ShimPathOptions = {},
+  lookup?: ReturnType<typeof queryActiveOrcaBots>
+): Promise<ComplianceMigrationPreview> {
+  if (!Array.isArray(input?.botIds) || input.botIds.length === 0 ||
+      !input.botIds.every((id) => typeof id === 'string' && botIdPattern.test(id))) {
+    throw toSanitizedSkillError({ code: 'INVALID_PARAMS' })
+  }
+  const ids = [...new Set(input.botIds)]
+  const active = lookup ?? queryActiveOrcaBots()
+  if (!active.available || !ids.every((id) => active.byId.has(id))) {
+    throw toSanitizedSkillError({ code: 'BOT_NOT_ACTIVE' })
+  }
+
+  const shimEnsured = ensureShimsAndPointer({
+    ...options,
+    pluginRootDir: resolvePluginRootDir()
+  })
+  const server = options.serverPath ?? resolveMcpServerPath()
+  const { runtime, verifiedNodes } = localCommandSupport(server)
+  if (!runtime.meetsRequirement) {
+    throw toSanitizedSkillError({ code: 'RUNTIME_UNAVAILABLE' })
+  }
+  const targetScriptPath = readableScript(shimEnsured.mcpShimPath) ? shimEnsured.mcpShimPath : server
+  const usesShim = targetScriptPath === shimEnsured.mcpShimPath
+
+  const audits = active.cliPath
+    ? await probeBotTools(ids, active.cliPath, server, true, options.runTools, undefined, verifiedNodes)
+    : new Map<string, McpAudit>()
+
+  const botsDir = resolveBotsDir()
+  const skillPaths = resolveSkillPaths({ botsDir })
+  const targets: Array<{
+    botId: string
+    dirName: string
+    botName: string
+    botRoot: string
+    mcpStatus: string
+    attachmentMode: 'shim' | 'direct' | 'none'
+  }> = []
+
+  try {
+    for (const botId of ids) {
+      const live = active.byId.get(botId)
+      if (!live) throw Object.assign(new Error('Inactive bot'), { code: 'BOT_NOT_ACTIVE' })
+      const disk = resolveUniqueBotDir(skillPaths, botId)
+      const audit = audits.get(botId)
+      const mcpStatus = audit?.mcpStatus ?? 'missing'
+      const attachmentMode = audit?.attachmentMode ?? 'none'
+      targets.push({
+        botId,
+        dirName: disk.botDirName,
+        botName: live.name,
+        botRoot: disk.botDir,
+        mcpStatus,
+        attachmentMode
+      })
+    }
+    const plan = prepareBotMigrationPlan(targets, runtime, targetScriptPath, usesShim)
+    const { token, expiresAt } = issuePreviewToken('migration', { plan, botsDir })
+    return {
+      dryRun: true,
+      previewToken: token,
+      expiresAt,
+      usesShim,
+      usesElectronFallback: runtime.runtimeKind === 'electron',
+      restartHint: true,
+      items: plan.items.map((item) => ({
+        botId: item.botId,
+        botName: item.botName,
+        beforeMode: item.beforeMode,
+        afterMode: usesShim ? 'shim' : 'direct',
+        action: item.action
+      }))
+    }
+  } catch (err) {
+    throw toSanitizedSkillError(err)
+  }
+}
+
+export function applyMigrationAction(
+  input: { previewToken: string },
+  options: ShimPathOptions = {}
+): ComplianceMigrationApply {
+  return runSanitizedSkillOp(() => {
+    const { plan, botsDir } = consumePreviewToken(input?.previewToken, 'migration')
+    const result = applyBotMigrationPlan(plan, { ...options, botsDir })
+    toolsCache.clear()
+    return {
+      dryRun: false,
+      txId: result.txId,
+      status: result.status,
+      migratedCount: result.migratedCount,
+      attachedCount: result.attachedCount,
+      usesElectronFallback: result.usesElectronFallback,
+      restartHint: true,
+      canRollback: result.canRollback,
+      bots: result.bots
+    }
+  })
+}
+
+export function rollbackMigrationAction(
+  input: { txId: string },
+  options: ShimPathOptions = {}
+): ComplianceMigrationRollback {
+  return runSanitizedSkillOp(() => {
+    const res = rollbackBotMigration(input?.txId, { ...options, botsDir: resolveBotsDir() })
+    toolsCache.clear()
+    return res
+  })
+}
+
+export function setAutoMigratePolicyAction(
+  input: { autoMigrateStaleOnActivate: boolean },
+  options: ShimPathOptions = {}
+): ComplianceAutoMigratePolicy {
+  return runSanitizedSkillOp(() => {
+    const saved = writeMigrationPolicy(Boolean(input?.autoMigrateStaleOnActivate), options)
+    return {
+      autoMigrateStaleOnActivate: saved.autoMigrateStaleOnActivate,
+      updatedAt: saved.updatedAt
+    }
+  })
+}
+
+export function previewRefreshDisciplineAction(
+  options: { bundleDir?: string } = {}
+): DisciplineRefreshPreview {
+  return runSanitizedSkillOp(() => {
+    const bundleDir = options.bundleDir ?? resolveBundledDisciplineDir()
+    const sync = inspectBundledDisciplineSync(bundleDir)
+    const activeLookup = queryActiveOrcaBots()
+    const affectedBots: DisciplineRefreshIntent['affectedBots'] = []
+    const previewBots: DisciplineRefreshPreview['affectedBots'] = []
+
+    for (const bot of sync.outdatedBots) {
+      if (!bot.botId) continue
+      const live = activeLookup.available ? activeLookup.byId.get(bot.botId) : undefined
+      if (activeLookup.available && !live) continue
+      const botName = live?.name ?? bot.botName
+      const handleRec = getOrAssignBotHandle(bot.botId, bot.dirName)
+      const displayName = formatSkillBotDisplayName(botName, bot.botId, bot.dirName)
+      affectedBots.push({
+        botHandle: handleRec.botHandle,
+        botId: bot.botId,
+        dirName: bot.dirName,
+        botName,
+        profile: bot.profile
+      })
+      previewBots.push({
+        botHandle: handleRec.botHandle,
+        botName,
+        displayName,
+        profile: bot.profile,
+        currentSha256: bot.currentSha256
+      })
+    }
+
+    const needsRefresh = sync.vaultNeedsUpdate || affectedBots.length > 0
+    const issued = needsRefresh
+      ? issuePreviewToken('refresh_discipline', {
+          bundleDir,
+          bundledPackageSha256: sync.bundledPackageSha256,
+          vaultManifestRevision: sync.vaultManifestRevision,
+          vaultNeedsUpdate: sync.vaultNeedsUpdate,
+          affectedBots
+        })
+      : null
+
+    return {
+      dryRun: true,
+      previewToken: issued?.token ?? null,
+      expiresAt: issued?.expiresAt ?? null,
+      skillId: sync.skillId,
+      oldSha256: sync.currentSourceSha256,
+      newSha256: sync.bundledSha256,
+      vaultNeedsUpdate: sync.vaultNeedsUpdate,
+      affectedBots: previewBots,
+      needsRefresh
+    }
+  })
+}
+
+export function applyRefreshDisciplineAction(input: { previewToken: string }): DisciplineRefreshApply {
+  return runSanitizedSkillOp(() => {
+    const intent = consumePreviewToken(input?.previewToken, 'refresh_discipline')
+    const vaultResult = refreshVaultDisciplineSkill(intent.bundleDir, {
+      expectedRevision: intent.vaultManifestRevision,
+      expectedBundledPackageSha256: intent.bundledPackageSha256
+    })
+
+    const updatedBots: string[] = []
+    const failedBots: Array<{ botName: string; reason: string }> = []
+    const botsDir = resolveBotsDir()
+    const skillPaths = resolveSkillPaths({ botsDir })
+
+    for (const bot of intent.affectedBots) {
+      try {
+        const disk = resolveUniqueBotDir(skillPaths, bot.botId)
+        if (disk.botDirName !== bot.dirName) {
+          failedBots.push({ botName: bot.botName, reason: 'BOT_IDENTITY_MISMATCH' })
+          continue
+        }
+        const preview = previewBotProjection(disk.botDirName, null, bot.profile, { expectedBotId: bot.botId })
+        applyBotProjection(disk.botDirName, null, bot.profile, {
+          expectedBotId: bot.botId,
+          expectedPlanHash: preview.planHash
+        })
+        updatedBots.push(bot.botName)
+      } catch (err) {
+        const code = isRecord(err) && typeof err.code === 'string' ? err.code : 'IO_ERROR'
+        failedBots.push({ botName: bot.botName, reason: code })
+      }
+    }
+
+    return {
+      dryRun: false,
+      skillId: DISCIPLINE_SKILL_ID,
+      vaultUpdated: vaultResult.updated,
+      manifestRevision: vaultResult.manifestRevision,
+      previousSha256: vaultResult.previousSha256,
+      newSha256: vaultResult.newSha256,
+      updatedBots,
+      failedBots
+    }
+  })
+}
+
+export interface KeepWarmBootstrapOptions extends ShimPathOptions {
+  pluginRootDir?: string
+  serverPath?: string
+  runTools?: ToolsRunner
+  activeLookup?: ReturnType<typeof queryActiveOrcaBots>
+  skipStatusBar?: boolean
+}
+
+export async function runKeepWarmBootstrap(
+  orca?: Partial<OrcaWorkerApi> | null,
+  options: KeepWarmBootstrapOptions = {}
+): Promise<{
+  shimsUpdated: boolean
+  pointerUpdated: boolean
+  panelStateMigrated: boolean
+  autoMigratedCount: number
+  statusBarText: string | null
+}> {
+  const pluginRootDir = options.pluginRootDir ?? resolvePluginRootDir()
+  const ensured = ensureShimsAndPointer({ ...options, pluginRootDir })
+  const detected = detectCurrentPluginKey(pluginRootDir, options.platform)
+  const panelMigration = maybeMigrateLegacyPanelState({
+    ...options,
+    activePluginKey: detected?.pluginKey ?? ensured.activePluginKey
+  })
+
+  let autoMigratedCount = 0
+  let statusBarText: string | null = null
+  let statusBarTone: 'neutral' | 'warning' = 'neutral'
+  let statusBarTooltip = 'Bots Context Hub status & migration'
+
+  try {
+    const policy = readMigrationPolicy(options)
+    const active = options.activeLookup ?? queryActiveOrcaBots()
+    const server = options.serverPath ?? resolveMcpServerPath()
+    const audit = await buildComplianceAudit(false, active, { serverPath: server, runTools: options.runTools })
+
+    if (policy.autoMigrateStaleOnActivate && active.available) {
+      // Opt-in auto-migration ONLY touches active bots currently attached to a stale plugin hash.
+      // Never touches missing bots, attached_other_source, or SOUL.md.
+      const staleBotIds = audit.bots
+        .filter((b) => b.activeInOrca && b.botId && b.mcpStatus === 'attached_stale_version')
+        .map((b) => b.botId as string)
+      if (staleBotIds.length > 0) {
+        const preview = await previewMigrationAction({ botIds: staleBotIds }, options, active)
+        const applied = applyMigrationAction({ previewToken: preview.previewToken }, options)
+        autoMigratedCount = applied.migratedCount
+      }
+    }
+
+    const refreshedAudit = autoMigratedCount > 0
+      ? await buildComplianceAudit(true, active, { serverPath: server, runTools: options.runTools })
+      : audit
+
+    let disciplineNeedsRefresh = false
+    try {
+      const bundleDir = resolveBundledDisciplineDir()
+      if (fs.existsSync(path.join(bundleDir, 'SKILL.md'))) {
+        disciplineNeedsRefresh = inspectBundledDisciplineSync(bundleDir).needsRefresh
+      }
+    } catch {
+      disciplineNeedsRefresh = false
+    }
+
+    const staleCount = refreshedAudit.mcpStaleVersion ?? 0
+    const attachedCount = refreshedAudit.mcpAttachedCurrent ?? 0
+    const activeCount = refreshedAudit.activeBots
+    if (staleCount > 0) {
+      statusBarText = `Hub · 待迁移 (${staleCount})`
+      statusBarTone = 'warning'
+      statusBarTooltip = `${staleCount} 个活跃 Bot 仍指向旧版插件路径，打开 Tab 3 一键迁移至稳定 Shim`
+    } else if (disciplineNeedsRefresh) {
+      statusBarText = 'Hub · 纪律待刷新'
+      statusBarTone = 'warning'
+      statusBarTooltip = '内置群聊纪律技能已有新版，打开 Tab 4 一键刷新'
+    } else if (activeCount > 0) {
+      statusBarText = `Hub · ${attachedCount}/${activeCount}`
+      statusBarTone = 'neutral'
+      statusBarTooltip = `Bots Context Hub · ${attachedCount}/${activeCount} 活跃 Bot 已就绪`
+    } else {
+      statusBarText = 'Context Hub'
+      statusBarTone = 'neutral'
+    }
+
+    if (!options.skipStatusBar && orca && typeof (orca as { statusBar?: { update?: unknown } }).statusBar?.update === 'function') {
+      const statusBar = (orca as { statusBar: { update: (id: string, patch: Record<string, unknown>) => unknown } }).statusBar
+      await Promise.resolve(statusBar.update('hub-status', {
+        text: statusBarText,
+        tone: statusBarTone,
+        tooltip: statusBarTooltip
+      }))
+    }
+  } catch {
+    // Status bar / auto-check must never block worker activation.
+  }
+
+  return {
+    shimsUpdated: ensured.shimsUpdated,
+    pointerUpdated: ensured.pointerUpdated,
+    panelStateMigrated: panelMigration.migrated,
+    autoMigratedCount,
+    statusBarText
+  }
+}
+
+function shouldRunKeepWarmOnActivate(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.BOTS_CONTEXT_HUB_SKIP_KEEP_WARM === '1') return false
+  const forceKeepWarm = env.BOTS_CONTEXT_HUB_FORCE_KEEP_WARM === '1'
+  const isUnderTestRunner =
+    Boolean(env.NODE_TEST_CONTEXT) ||
+    process.execArgv.some((arg) => arg === '--test' || arg.startsWith('--test-')) ||
+    process.argv.some((arg) => arg === '--test')
+  if (isUnderTestRunner && !forceKeepWarm) return false
+  const hasExplicitHubHome = Boolean(env.BOTS_CONTEXT_HUB_HOME?.trim())
+  const hasTestIsolationOverride = Boolean(
+    env.BOTS_CONTEXT_HUB_BOTS_DIR?.trim() ||
+    env.BOTS_CONTEXT_HUB_SKILL_VAULT?.trim() ||
+    env.BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR?.trim() ||
+    env.BOTS_CONTEXT_HUB_DB?.trim()
+  )
+  if (hasTestIsolationOverride && !hasExplicitHubHome && !forceKeepWarm) return false
+  // Only auto-write shims/pointer from an installed Orca plugin copy (<userData>/plugins/<key>/<hash>)
+  // or when BOTS_CONTEXT_HUB_HOME is explicitly configured (prevents `orca plugin check` on a source checkout from mutating host files).
+  return forceKeepWarm || hasExplicitHubHome || detectCurrentPluginKey(resolvePluginRootDir()) !== null
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('hub.overview', async (input) => buildHubOverview(input))
   orca.panels.handle('hub.entryDetail', async (input) => readHubEntryDetail(input))
   orca.panels.handle('metrics.usage', async () => buildUsageMetrics())
   orca.panels.handle('compliance.audit', async input => buildComplianceAudit(input?.refresh === true))
   orca.panels.handle('compliance.buildCommands', async input => buildLocalCommands(input))
+  orca.panels.handle('compliance.previewMigrate', async input => previewMigrationAction(input))
+  orca.panels.handle('compliance.applyMigrate', async input => applyMigrationAction(input))
+  orca.panels.handle('compliance.rollbackMigrate', async input => rollbackMigrationAction(input))
+  orca.panels.handle('compliance.setAutoMigratePolicy', async input => setAutoMigratePolicyAction(input))
   orca.panels.handle('skills.invalidatePreview', async input => ({ invalidated: !!takePreview(input?.previewToken) }))
   orca.panels.handle('skills.inventory', async () => buildSkillGovernanceInventory())
+  orca.panels.handle('skills.previewRefreshDiscipline', async () => previewRefreshDisciplineAction())
+  orca.panels.handle('skills.applyRefreshDiscipline', async (input) => applyRefreshDisciplineAction(input))
   orca.panels.handle('skills.previewArchive', async (input) => previewArchiveAction(input))
   orca.panels.handle('skills.archive', async (input) => applyArchiveAction(input))
   orca.panels.handle('skills.previewRestore', async (input) => previewRestoreAction(input))
@@ -2565,4 +3010,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('skills.clearProjection', async (input) => applyClearProjectionAction(input))
   orca.panels.handle('skills.previewMaintenance', async (input) => previewMaintenanceAction(input))
   orca.panels.handle('skills.applyMaintenance', async (input) => applyMaintenanceAction(input))
+
+  if (shouldRunKeepWarmOnActivate()) {
+    // Idempotent, zero-polling keep-warm bootstrap on worker activation.
+    void runKeepWarmBootstrap(orca)
+  }
 }

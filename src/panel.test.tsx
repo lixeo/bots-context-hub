@@ -1279,3 +1279,237 @@ test('v0.4.0 Panel: Tab 2 stale source/coverage/auto-refresh, Tab 3 denoised L1 
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
 })
+
+test('v0.5.0 Panel: Tab 2 OpenCode card, Tab 3 one-click shim migration/rollback & auto-migrate toggle, Tab 4 discipline refresh', async () => {
+  const migratePreviewCalls: string[][] = []
+  const migrateApplyCalls: string[] = []
+  const rollbackCalls: string[] = []
+  const policyCalls: boolean[] = []
+  let disciplineApplyCalls = 0
+
+  const auditState: ComplianceAudit = {
+    botsDirExists: true,
+    activeBotCheckAvailable: true,
+    totalBots: 2,
+    activeBots: 2,
+    compliantBots: 2,
+    mcpAttachedCurrent: 1,
+    mcpStaleVersion: 1,
+    l1Matched: 2,
+    bots: [
+      {
+        dirName: 'bot-a',
+        botName: 'BotA',
+        botId: 'bot-a-1',
+        activeInOrca: true,
+        hasSoulFile: true,
+        hasSoulDiscipline: true,
+        hasSkillFile: true,
+        compliant: true,
+        mcpStatus: 'attached_stale_version',
+        attachmentMode: 'direct',
+        serviceName: 'bots-context-hub',
+        transport: 'stdio',
+        matchesCurrent: false,
+        staleHubInstall: true,
+        issue: 'stale_version',
+        l1Status: 'matched',
+        canGenerateRegisterCommand: false,
+        canGenerateReattachCommand: true,
+        canMigrateToShim: true
+      },
+      {
+        dirName: 'bot-b',
+        botName: 'BotB',
+        botId: 'bot-b-1',
+        activeInOrca: true,
+        hasSoulFile: true,
+        hasSoulDiscipline: true,
+        hasSkillFile: true,
+        compliant: true,
+        mcpStatus: 'attached_current',
+        attachmentMode: 'shim',
+        serviceName: 'bots-context-hub',
+        transport: 'stdio',
+        matchesCurrent: true,
+        staleHubInstall: false,
+        issue: null,
+        l1Status: 'matched',
+        canGenerateRegisterCommand: false,
+        canGenerateReattachCommand: false,
+        canMigrateToShim: false
+      }
+    ],
+    canGenerateRegisterCommand: true,
+    canGenerateWorkerCliCommand: true,
+    serverScriptReadable: true,
+    workerCliReadable: true,
+    nodeVersion: '24.21.0',
+    nodeMeetsRequirement: true,
+    runtimeKind: 'node',
+    shimReady: true,
+    autoMigrateStaleOnActivate: false,
+    latestMigration: null,
+    nodeIssueReason: null,
+    commandShellKind: 'posix',
+    refreshedAt: Date.now()
+  }
+
+  const baseUsage: UsageMetrics = {
+    ...usageFixture,
+    l3: { status: 'snapshot_unsupported', days: [], totalChars: 0, savedChars: 0, missingAuthors: 0, authors: [], ssots: [] },
+    opencode: {
+      provider: 'opencode', available: true, filePath: 'orca-opencode-usage.json', checkedAtMs: Date.now(),
+      fileMtimeMs: Date.now(), scanEnabled: true, lastScanStartedAt: Date.now() - 1000, lastScanCompletedAt: Date.now() - 500, lastScanError: null,
+      overallFirstDate: '2026-12-16', overallLastDate: '2026-12-16', windowFirstDate: '2026-12-16', windowLastDate: '2026-12-16', windowDates: ['2026-12-16'],
+      freshnessAgeMs: 500, scanAgeMinutes: 0, freshnessSource: 'lastScanCompletedAt', freshnessStatus: 'fresh',
+      daysWindow: 7, activeDays: 1, inputTokens: 500, outputTokens: 100, cacheReadTokens: 300, cacheWriteTokens: 0,
+      cacheWrite1hTokens: 0, totalTokens: 600, cacheReadRatio: 0.6, cacheReuseRatio: 0.6, cacheRatioLabel: '缓存输入 / 总输入',
+      turnOrEventCount: 3, note: null
+    }
+  }
+
+  const skillInv: SkillGovernanceInventory = {
+    paths: { globalSkillsLabel: '~/.agents/skills', aliasDirLabels: ['~/.claude/skills'], vaultLabel: '~/.orca/skill-vault', botsLabel: '~/.orca/bots' },
+    unsupportedRoots: [],
+    disciplineSync: {
+      skillId: 'bots-group-context-discipline',
+      bundledSha256: 'bbbbbbbbbbbbbbbb',
+      currentSourceSha256: 'aaaaaaaaaaaaaaaa',
+      vaultNeedsUpdate: true,
+      outdatedBotCount: 1,
+      outdatedBotNames: ['BotA'],
+      needsRefresh: true
+    },
+    vaultManifestRevision: 1,
+    pendingVaultOperations: [],
+    retainedVaultSkills: [],
+    tokenEstimateNote: 'estimate',
+    healthyLimit: 12,
+    warnLimit: 30,
+    healthStatus: 'healthy',
+    globalCount: 0,
+    vaultCount: 0,
+    globalEstimatedTokens: 0,
+    vaultEstimatedTokens: 0,
+    savedEstimatedTokens: 0,
+    categoryCounts: { 'pstack-principle': 0, 'pstack-workflow': 0, 'orca-bundled': 0, 'bot-discipline': 0, custom: 0 },
+    globalSkills: [],
+    vaultSkills: [],
+    profiles: { 'group-common': ['bots-group-context-discipline'] },
+    activeBotCheckAvailable: true,
+    bots: [],
+    refreshedAt: Date.now()
+  }
+
+  const host = mockHost({
+    requests: {
+      'hub.overview': () => ({
+        dbPath: 'hub.sqlite', dbExists: true, scopeFilter: null, scopes: [], ssots: [],
+        entries: [], entriesOffset: 0, entriesLimit: 50, entriesHasMore: false, entriesNextOffset: null,
+        totalEntries: 0, totalChars: 0, estimatedSavedChars: 0, phase1Files: [], refreshedAt: Date.now()
+      }),
+      'metrics.usage': () => baseUsage,
+      'compliance.audit': () => auditState,
+      'compliance.previewMigrate': (input) => {
+        migratePreviewCalls.push(input.botIds)
+        return {
+          dryRun: true,
+          previewToken: 'mig-tok-1',
+          expiresAt: Date.now() + 60_000,
+          usesShim: true,
+          usesElectronFallback: false,
+          restartHint: true,
+          items: [{ botId: 'bot-a-1', botName: 'BotA', beforeMode: 'stale', afterMode: 'shim', action: 'migrate' }]
+        }
+      },
+      'compliance.applyMigrate': (input) => {
+        migrateApplyCalls.push(input.previewToken)
+        return {
+          dryRun: false,
+          txId: 'mig-1797000000000-abcdef123456',
+          status: 'committed',
+          migratedCount: 1,
+          attachedCount: 0,
+          usesElectronFallback: false,
+          restartHint: true,
+          canRollback: true,
+          bots: [{ botId: 'bot-a-1', botName: 'BotA', action: 'migrate', status: 'migrated' }]
+        }
+      },
+      'compliance.rollbackMigrate': (input) => {
+        rollbackCalls.push(input.txId)
+        return {
+          txId: input.txId,
+          restoredCount: 1,
+          skippedModifiedCount: 0,
+          bots: [{ botId: 'bot-a-1', botName: 'BotA', status: 'restored' }]
+        }
+      },
+      'compliance.setAutoMigratePolicy': (input) => {
+        policyCalls.push(input.autoMigrateStaleOnActivate)
+        return { autoMigrateStaleOnActivate: input.autoMigrateStaleOnActivate, updatedAt: Date.now() }
+      },
+      'skills.inventory': () => skillInv,
+      'skills.invalidatePreview': () => ({ invalidated: true }),
+      'skills.previewRefreshDiscipline': () => ({
+        dryRun: true,
+        previewToken: 'disc-tok-1',
+        expiresAt: Date.now() + 60_000,
+        skillId: 'bots-group-context-discipline',
+        oldSha256: 'aaaaaaaaaaaaaaaa',
+        newSha256: 'bbbbbbbbbbbbbbbb',
+        vaultNeedsUpdate: true,
+        affectedBots: [{ botHandle: 'bh-1', botName: 'BotA', displayName: 'BotA (bot-a)', profile: 'group-common', currentSha256: 'aaaaaaaaaaaaaaaa' }],
+        needsRefresh: true
+      }),
+      'skills.applyRefreshDiscipline': () => {
+        disciplineApplyCalls += 1
+        return {
+          dryRun: false,
+          skillId: 'bots-group-context-discipline',
+          vaultUpdated: true,
+          manifestRevision: 2,
+          previousSha256: 'aaaaaaaaaaaaaaaa',
+          newSha256: 'bbbbbbbbbbbbbbbb',
+          updatedBots: ['BotA'],
+          failedBots: []
+        }
+      }
+    }
+  })
+
+  view = await mount(panel, { host, persisted: { plugin: { activeTab: stored('hub', 1) } } })
+
+  // Tab 2: Python-free non-WAL copy and OpenCode usage card
+  await view.select({ label: 'Context Hub 视图' }, 'metrics')
+  assert.ok(view.find({ text: /内置 node:sqlite 的 Node 24\+ 运行时/ }))
+  assert.equal(view.find({ text: /Python/ }), null)
+  assert.ok(view.find({ text: /OpenCode 用量与缓存/ }))
+
+  // Tab 3: via=shim badge, one-click migrate preview -> confirm -> undo, plus opt-in policy toggle
+  await view.select({ label: 'Context Hub 视图' }, 'compliance')
+  assert.ok(view.find({ text: /via=shim/ }))
+  assert.ok(view.find({ text: /稳定 Shim 就绪/ }))
+  await view.press({ text: '全选旧版待迁移' })
+  await view.press({ text: '预览一键迁移 / 接入' })
+  assert.deepEqual(migratePreviewCalls, [['bot-a-1']])
+  assert.ok(view.find({ text: /BotA: stale → shim/ }))
+  await view.press({ text: '确认执行迁移' })
+  assert.deepEqual(migrateApplyCalls, ['mig-tok-1'])
+  await view.press({ text: '撤销本次迁移' })
+  assert.deepEqual(rollbackCalls, ['mig-1797000000000-abcdef123456'])
+  await view.press({ text: /插件升级时自动迁移存量旧版挂载/ })
+  assert.deepEqual(policyCalls, [true])
+
+  // Tab 4: discipline skill refresh preview -> confirm
+  await view.select({ label: 'Context Hub 视图' }, 'skills')
+  await view.press({ text: '预览刷新纪律技能' })
+  assert.ok(view.find({ text: /绝不修改 SOUL\.md/ }))
+  await view.press({ text: '确认刷新纪律技能' })
+  assert.equal(disciplineApplyCalls, 1)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})

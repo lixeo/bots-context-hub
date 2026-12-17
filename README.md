@@ -4,7 +4,7 @@
 
 - **L1（群聊表达纪律）**：≤ 400 字群内微格式、受管投影通用协作 Skill（[SKILL.md](skills/bots-group-context-discipline/SKILL.md)）与可选 `SOUL.md` 条款（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
 - **L2（会话与缓存护航）**：Prompt Cache 护航、`host-idle-compaction`、里程碑 `/compact` 与全局 Skills 瘦身（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
-- **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（8 个固定顺序工具：6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.4.0**（默认只读、Dry-Run 预览确认后写入），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
+- **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（8 个固定顺序工具：6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.5.0**（稳定自动升级 Shim + Keep-Warm 状态栏自检 + Dry-Run 预览确认后写入），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
 
 > 实测数据与已知边界见 [实测验证摘要](docs/validation-summary.md)（8 工具 MCP 固定顺序清单、多运行时协作压测与自动化门禁覆盖）。
 
@@ -12,41 +12,48 @@
 
 ## 环境要求
 
-- **Node.js >= 24**（需支持内置 `node:sqlite` 与 `node:test`。Linux 若系统 `/usr/bin/node` 为旧版而 Node 24 由 nvm / fnm / mise / volta / asdf 管理，Tab 3 会自动跳过 Electron 宿主与 Node < 24 并定位 Node 24 绝对路径；也可通过环境变量 `BOTS_CONTEXT_HUB_NODE_PATH` 显式指定）
-- **Orca >= 1.4.246**（用于加载侧边栏插件与运行 `orca plugin` 门禁命令）
-- **Skill 治理写操作**使用支持硬链接与独占目录移动的文件系统。同一次目录发布或回收须在同一卷内完成。Windows 使用系统 PowerShell，Linux 使用 `/usr/bin/python3` 调用 `renameat2`，macOS 使用 `/usr/bin/ruby` 调用 `renamex_np`。原语不可用时停止该操作并保留可核验副本。只读盘点和 MCP 按需加载仍可使用。
+- **Node.js >= 24**（需支持内置 `node:sqlite` 与 FTS5；自动探测 PATH 与 nvm / fnm / mise / volta / asdf / nodenv / n / scoop / winget / Chocolatey，也可通过 `BOTS_CONTEXT_HUB_NODE_PATH` 显式指定）。若本机未安装独立 Node 24+，插件会自动探测并验证 Orca 内置 Electron（通过 `ELECTRON_RUN_AS_NODE=1` 回退运行）。
+- **Orca >= 1.4.248**（支持 `statusBarItems` Keep-Warm 自检、加载侧边栏插件与运行 `orca plugin` 门禁命令）。
+- **跨平台 SQLite 只读快照**：默认 WAL 与非 WAL（5 种回滚日志模式）均使用内置 `node:sqlite` 完成隔离快照读取，无需 `/usr/bin/python3`，支持 Linux / macOS / Windows。
+- **Skill 治理写操作**：采用跨文件系统可移植的原子 `mkdir` 锁目录；独占目录发布须在同一卷内完成，Windows 目录别名统一使用 `junction`（无需 Developer Mode 或 PowerShell 探测）。不支持稳定 inode（`ino === 0`）的卷在只读盘点中显式标为 `UNSUPPORTED_FILESYSTEM`，写操作安全拦截。
 
 ---
 
 ## 目录结构
 
 ```text
-bots-context-hub/
+bots-context-hub/                # 独立公开仓库根（github.com/lixeo/bots-context-hub）
 ├── mcp/
-│   ├── store.mjs                # 共享纯 ESM SQLite 存储层（WAL + busy_timeout + FTS5/字面混合检索 + SSOT 乐观锁 + CommonMark 章节切分）
+│   ├── store.mjs                # 共享纯 ESM SQLite 存储层（WAL + FTS5/字面混合检索 + 去 Python Node 24 VACUUM INTO 回滚快照）
 │   ├── store.d.mts              # 供 src/worker.ts 复用的 ESM TypeScript 类型声明
-│   ├── skills-store.mjs         # 三层 Skill 治理存储层（盘点分类、Vault 归档与无损回滚、角色 Profile 受管实副本投影、按需检索与分段读取）
+│   ├── shim-runtime.mjs         # 稳定 Shim 生成器、runtime-pointer.json 校验与平台 userData 解析
+│   ├── shim-runtime.d.mts       # shim-runtime.mjs 类型声明
+│   ├── shim.test.mjs            # 稳定 Shim 边界、fail-closed 与升级/卸载回归测试
+│   ├── skills-store.mjs         # 三层 Skill 治理存储层（对齐 Orca 1.4.311 多运行时技能根、mkdir 锁、Vault 归档/回滚与纪律刷新）
 │   ├── skills-store.d.mts       # skills-store.mjs 的 ESM TypeScript 类型声明
-│   ├── skill-publish.mjs        # 跨平台同卷独占目录移动原语（Windows PowerShell / Linux renameat2 / macOS renamex_np）
-│   ├── cli.mjs                  # 子 Worker 六个只读命令
-│   ├── cli.test.mjs             # 洁净环境、活跃 WAL、只读连接与 Vault 验证
+│   ├── skill-publish.mjs        # 跨平台同卷独占目录移动原语
+│   ├── cli.mjs                  # 子 Worker 六个只读命令（支持直接执行与 shim 同进程 import）
+│   ├── cli.test.mjs             # 洁净环境、活跃 WAL、全平台无 Python 回滚快照与 Vault 验证
 │   ├── read-tools.mjs           # CLI 与 MCP 共用的只读分发
-│   ├── server.mjs               # 纯标准库 JSON-RPC 2.0 Stdio MCP Server（v0.4.0，8 个固定顺序工具，严格 64 KiB 整帧预算与单 drain 背压）
+│   ├── server.mjs               # 纯标准库 JSON-RPC 2.0 Stdio MCP Server（v0.5.0，8 个固定顺序工具）
 │   └── server.test.mjs          # store.mjs + skills-store.mjs + server.mjs 端到端全隔离测试
 ├── src/
-│   ├── protocol.ts              # Panel <-> Worker 请求类型契约（含 Tab 4 Skill 治理 Dry-Run / Apply 协议）
-│   ├── worker.ts                # trusted-worker（复用 mcp/store.mjs 与 mcp/skills-store.mjs，默认只读、确认后写入）
-│   ├── panel.tsx                # 4 标签 Orca components 侧边栏面板（零构建步骤，含 Tab 4 Skill 治理与各 Tab 独立容错）
+│   ├── protocol.ts              # Panel <-> Worker 请求类型契约（含一键原子迁移/回滚与纪律技能刷新）
+│   ├── platform.ts              # 跨平台路径、Node 24+ sqlite/FTS5 能力探针、Electron 回退与 Windows .cmd 包装
+│   ├── migration.ts             # Shim/指针同步、panel-state 安全迁移与 bot-tools.json 原子迁移/回滚引擎
+│   ├── worker.ts                # trusted-worker（Keep-Warm 自检、状态栏更新、默认只读、确认后写入）
+│   ├── panel.tsx                # 4 标签 Orca components 侧边栏面板（零构建步骤）
 │   ├── panel.check.ts           # orca plugin check 场景（loaded / empty / error）
-│   ├── worker.test.ts           # Worker 隔离目录单元测试（跨平台 bash/PowerShell 命令校验、Node 24 发现、本地午夜 7 天边界、重名遗留 Bot 识别与 Tab 4 去匿名化）
-│   └── panel.test.tsx           # Panel 分页、消失 Scope 回退、失败清旧态与故障隔离测试
+│   ├── worker.test.ts           # Worker 跨平台、Keep-Warm、迁移/回滚与 Tab 4 单元测试
+│   └── panel.test.tsx           # Panel 分页、一键迁移/回滚、OpenCode 与纪律刷新交互测试
 ├── skills/
 │   └── bots-group-context-discipline/
 │       └── SKILL.md             # L1 通用群聊协作模板（400 字微格式、SSOT 模板、证据落盘与 /compact 指引）
 ├── docs/
-│   ├── bots-group-l1-l2-playbook.md  # L1+L2 治理手册（SOUL.md 条款模板、Prompt Cache 护航、空闲压缩与全局 Skills 瘦身）
-│   └── validation-summary.md         # 去敏实测数据与 3 项已知 P2 边界
-├── orca-plugin.json             # Orca 插件清单（trusted-worker，capabilities: []）
+│   ├── bots-group-l1-l2-playbook.md  # L1+L2 治理手册
+│   └── validation-summary.md         # 去敏实测数据与已知边界
+├── LICENSE                      # MIT License
+├── orca-plugin.json             # Orca 插件清单（v0.5.0，trusted-worker，capabilities: []，含 hub-status 状态栏条目）
 └── tsconfig.json
 ```
 
@@ -72,7 +79,7 @@ bots-context-hub/
 
 用 `-h` 或 `--help` 查看参数。成功时查询结果为 JSON，失败时退出码非零并在 stderr 返回结构化错误（包含动作化诊断：候选句柄、章节目录与参数范围提示）。两个技能命令不打开 SQLite。父子进程如使用自定义库或 Vault，应使用相同的路径配置。
 
-CLI、Tab 1 和 L3 的 SQLite 只读连接只打开私有临时快照，关闭连接时删除快照。主库与 WAL 文件合计上限为 256 MiB。默认 WAL 库无需 Python。Linux 和 macOS 读取非 WAL 库时，由系统 `/usr/bin/python3` 在 SQLite 共享锁内复核日志模式、检查回滚日志并复制主库，复制完成即释放锁。仅缺少 Python 3 或缺少 POSIX 锁支持时返回 `SNAPSHOT_UNSUPPORTED`；临时目录不可写/不存在或磁盘/权限 I/O 失败统一返回 `SNAPSHOT_IO_ERROR`。文件变化或锁冲突时最多尝试三次。遇到 `ROLLBACK_JOURNAL_ACTIVE` 或 `SNAPSHOT_BUSY` 时，请等待写事务结束后重试。
+CLI、Tab 1 和 L3 的 SQLite 只读连接只打开私有临时快照（Windows 落于用户私有目录，关闭连接即清理）。主库与 WAL 文件合计上限为 256 MiB。WAL 与 5 种非 WAL 回滚日志模式均通过 Node 24+ 子进程内置 `node:sqlite` 执行 `VACUUM INTO` 完成跨平台隔离快照，不依赖 `/usr/bin/python3`。若运行时缺少 `node:sqlite` 返回 `SNAPSHOT_UNSUPPORTED`；临时目录不可写或磁盘 I/O 失败返回 `SNAPSHOT_IO_ERROR`。文件变化或锁冲突时最多尝试三次，遇到 `ROLLBACK_JOURNAL_ACTIVE` 或 `SNAPSHOT_BUSY` 请等待写事务结束后重试。
 
 ### 1. MCP 工具（`mcp/server.mjs`）
 
@@ -89,12 +96,14 @@ CLI、Tab 1 和 L3 的 SQLite 只读连接只打开私有临时快照，关闭�
 
 ### 2. 侧边栏面板（`src/panel.tsx`）
 
-- **权限与安全红线**：`orca-plugin.json`（v0.4.0）保持 `execution: "trusted-worker"` 与 `capabilities: []`、零 npm 运行时依赖；打开或刷新面板**默认只读**，所有归档/还原/投影写操作必须先通过 Dry-Run 预览并由用户点击确认按钮后才执行；绝不修改 `<botDir>/bot.json`、`<botDir>/.agents/skills`、`<botDir>/.claude/skills` 或未托管的手工技能目录；文件读取与打包严格校验常规文件且 `nlink === 1`，阻止符号链接与同卷硬链接越界。
+- **权限与安全红线**：`orca-plugin.json`（v0.5.0）保持 `execution: "trusted-worker"` 与 `capabilities: []`、零 npm 运行时依赖，新增 1 项轻量状态栏条目 `hub-status` 启用 Keep-Warm 自检（幂等、零轮询）。批准启用后自动同步 `~/.orca/context-hub/bin/{mcp-shim.mjs,cli-shim.mjs}` 与 `runtime-pointer.json`，并在从旧 `local.bots-context-hub` 切换至 `lixeo.bots-context-hub` 时只读迁移缺失的 `panel-state.json`。所有 Bot 配置迁移与技能归档/还原/投影写操作默认均须先经 Dry-Run 预览并由用户确认，绝不修改 `bot.json`、`SOUL.md` 或未托管手工技能。
 - **Tab 1 · 上下文与 SSOT**提示缺 `goal` 的 Scope 和当前筛选内缺 `author_bot` 的文档数。支持 Scope 切换、消失 Scope 自动回退全库、条目列表分批翻页（单 Scope >200 条全部可浏览）、章节预览（章节失效时自动或一键回退全文）、历史偏移栈无漂移翻页、异步乱序防护，以及切换/失败时立即清空旧态防止复制错句柄。
-- **Tab 2 · Token 体检**按本地日历聚合近七天 Claude / Codex 快照，展示扫描相对距今时间、最近刷新时间（切回 Tab 2 若已陈旧自动按需刷新）、有界只读源会话活动探测（源会话新于快照时标注 `source_newer_than_snapshot` 并提示从 Orca 原生入口触发采集），以及基于活跃 Bot 清单的 Provider 覆盖与盲区横幅（明确标注 Antigravity / Pi 等未纳入本地聚合的运行时，并说明与 Orca 原生 `scope=orca` 及 Codex `cachedInputTokens` 口径差异）。
+- **Tab 2 · Token 体检**按本地日历聚合近七天 Claude / Codex / OpenCode（`orca-opencode-usage.json`）快照，尊重 `CLAUDE_CONFIG_DIR` / `CODEX_HOME` 与跨平台 Orca userData 路径（含 macOS `~/Library/Application Support/orca` 与 `ORCA_USER_DATA_PATH`）。提供源会话新鲜度探测（`source_newer_than_snapshot`）与 Provider 覆盖统计（Pi 1.10.0+ 支持 MCP 但与 Antigravity 均尚未纳入本地用量聚合）。
   - L3 独立按 UTC 日历日统计现存条目的首次创建和最近变更（含新建，同一键多次更新只保留最后一次）。总字符和指针净省按 JS UTF-16 计算，每篇扣除句柄、摘要和 32 字符，最低计零。另列作者分布、未标注数及 SSOT 状态。统计上限为 20,000 篇、200 位作者和 200 份 SSOT，超出时间或数量预算会提示，避免把部分结果当成总计。
-- **Tab 3 · 规范与接入**按本机注册表 ID 读取 `bot tools`，重叠审计共享 3 个探测槽位，单个 Bot 最多等待 8 秒，每轮探测总预算 20 秒，缓存 15 秒，刷新时重新核验。L1 合规统一以受管技能包指纹匹配（`l1Status === 'matched'`）为准，顶部清晰汇总活跃数、MCP 当前版挂载数与 L1 匹配数；区分瞬时运行时/CLI 不可用（`runtime_unavailable`）与真实配置缺失（`missing`）；识别指向旧版插件 `contentHash` 路径的 Bot（`attached_stale_version`），允许按需勾选并生成逐 Bot 的 `rm + add` 升级重挂命令（常规审计 DTO 零私有绝对路径泄露）。
+- **Tab 3 · 规范与接入**支持泛化识别任意 `<publisher>.bots-context-hub/<hash>/mcp/server.mjs` 旧版挂载，并把指向稳定 `~/.orca/context-hub/bin/mcp-shim.mjs` 的 Bot 识别为 `attached_current (via=shim)`。支持「一键迁移 / 接入至稳定 Shim」（Dry-Run 预览 → 确认执行 → `0600` 备份与 SHA-256 CAS 校验 + 失败自动回滚 +「撤销本次迁移」按钮），并提供默认关闭的「插件升级时自动迁移存量旧版挂载」显式开关；同时保留「复制跨平台命令」兜底（默认指向稳定 Shim 与已探测的 Orca CLI 路径）。
 - **Tab 4 · Skill 治理**
+  - 默认别名追踪根对齐 Orca `1.4.311` 全部 11 个受管 provider 全局根及 OpenCode / Muse / Hermes / DSH / Qwen / Codex / Gemini / Droid / Pi / OMP / Qoder / Prime Agent / Copilot 等运行时根（严格排除 `~/.agents/skills` 与 workspace 根）。
+  - 新增「托管纪律技能一键刷新」：当内置 `skills/bots-group-context-discipline/SKILL.md` 更新时，状态栏与 Tab 4 提示预览差异（旧→新哈希与受影响 Bot），确认后通过两阶段 Vault 事务更新 Vault 并同步刷新所有已投影 Bot（全程绝不修改 `SOUL.md`）。
   - 按分类与 ID 或名称前缀筛选，分组选取或取消，跨筛选保留选择并显示隐藏数量。对被活跃 Bot 投影或角色 Profile 引用的全局技能标注「受引用保护」并默认排除出批量一键勾选。即时估算剩余项和每轮元数据节省。核对实际可归档数、已核验别名与冲突后再确认。预览令牌五分钟内单次有效。勾选变化、刷新或生成新预览时，Worker 会作废旧令牌。
   - **可辨识目标选择与防误投**：下拉与 Dry-Run 预览均展示真实 Bot 名称、目录名与稳定注册表 ID（如 `Builder-Bot (builder · <bot-id>)`）；切换目标 Bot 时自动同步其已保存的 Profile，未分配时显式留空不再静默固定为 `builder`；预览前即展示各 Profile 的期望技能与缺失技能源（如 `plan` / `blast-radius` / `benchmark-checklist`）。
   - **三层治理模型**：Tier 0 全局核心（≤12 健康 / 13–30 提醒 / >30 超标）、Tier 1 Bot 角色受管实目录副本投影（`<botDir>/skills/<skill-id>/` + `.orca-skill-managed.json`，兼容 Windows Antigravity `agy`）、Tier 2 `~/.orca/skill-vault` 归档和预览后还原。还原核验文件相对路径、字节与完整目录树，包括空目录，并重建已登记且可核验的别名。权限、ACL、所有者和时间戳不在指纹范围内。
@@ -112,90 +121,70 @@ CLI、Tab 1 和 L3 的 SQLite 只读连接只打开私有临时快照，关闭�
 1. 将 [skills/bots-group-context-discipline/SKILL.md](skills/bots-group-context-discipline/SKILL.md) 复制到 `~/.agents/skills/bots-group-context-discipline/SKILL.md`（或目标 Bot 的 `~/.orca/bots/<bot-name>/skills/bots-group-context-discipline/SKILL.md`）。
 2. 参考 [L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md) 将标准条款追加到各 Bot 的 `~/.orca/bots/<bot-name>/SOUL.md`。
 
-### 2. 安装与更新 Orca 侧边栏插件（Monorepo 本地路径）
+### 2. 原生安装与更新 Orca 侧边栏插件
 
-本插件位于 `plugings` monorepo 的子目录 `bots-context-hub/` 中。Orca 当前不支持直接安装 GitHub 子目录 URL（例如把 `/tree/main/bots-context-hub` 传入 `plugin install` 会将子目录路径误解析为分支名而失败）。请克隆仓库后按本地子目录安装与更新（无需构建步骤）。
+本仓库已独立公开于 `https://github.com/lixeo/bots-context-hub`，直接支持 Orca 原生 Git 安装与更新（派生安装身份 `lixeo.bots-context-hub`，无需构建步骤）。
 
 > Linux 外部终端请使用 `orca-ide`（避免误触发系统 `/usr/bin/orca` GNOME 屏幕阅读器；Orca 内置终端亦可用 `orca`）；macOS / Windows 使用 `orca`。
 
 #### Linux
 
 ```bash
-git clone https://github.com/lixeo/plugings.git <local-plugings-dir>
-orca-ide plugin install <local-plugings-dir>/bots-context-hub
-# 后续更新：
-git -C <local-plugings-dir> pull
-orca-ide plugin install <local-plugings-dir>/bots-context-hub
+orca-ide plugin install lixeo/bots-context-hub
+# 后续更新（挂载稳定 Shim 的 Bot 自动跟随，无需重挂）：
+orca-ide plugin update lixeo.bots-context-hub
 ```
 
 #### macOS / Windows
 
 ```sh
-git clone https://github.com/lixeo/plugings.git <local-plugings-dir>
-orca plugin install <local-plugings-dir>/bots-context-hub
+orca plugin install lixeo/bots-context-hub
 # 后续更新：
-git -C <local-plugings-dir> pull
-orca plugin install <local-plugings-dir>/bots-context-hub
+orca plugin update lixeo.bots-context-hub
 ```
 
 首次安装带 `trusted-worker` 的插件时，Orca 会返回审批指纹并提示附带 `--approve <fingerprint>` 重跑同一条安装命令。
 
-### 3. 为 Bot 挂载 Stdio MCP Server
+> **从旧 `local.bots-context-hub` 迁移**：先安装 `lixeo/bots-context-hub` 并完成审批；打开侧边栏 **Tab 3 · 规范与接入**，勾选所有活跃 Bot 执行「一键迁移 / 接入至稳定 Shim」（验证全部 `attached_current (via=shim)`）后，再运行 `orca plugin uninstall local.bots-context-hub` 清理旧身份。Hub SQLite 与 Skill Vault 路径独立于插件 Key，迁移零数据丢失。
 
-先查询当前活跃 Bot ID 或名称（也可直接在侧边栏 **Tab 3 · 规范与接入** 勾选确认缺 MCP 的 Bot 并复制增量接入命令）：
+### 3. 为 Bot 挂载 Stdio MCP Server（推荐稳定 Shim）
+
+批准启用插件后，Worker 会自动在 `~/.orca/context-hub/bin/` 写入零依赖稳定入口 `mcp-shim.mjs` 与 `cli-shim.mjs`。
+
+- **推荐方式**：在侧边栏 **Tab 3 · 规范与接入** 勾选目标 Bot，点击「预览一键迁移 / 接入」核对 Diff 后确认执行（自动 `0600` 备份、支持一键撤销、新会话生效）。挂载到 `mcp-shim.mjs` 后，后续每次 `orca plugin update` 或回滚均自动跟随 Orca 原子维护的 `current` 指针，**永久无需手工重挂**。
+- **命令行兜底**（可直接在 Tab 3 复制对应平台命令）：
 
 ```bash
 # Linux（外部终端与 Orca 内置终端均可用）
-orca-ide bot list --environment local --json
+orca-ide bot tools add "'<node24-absolute-path>' '$HOME/.orca/context-hub/bin/mcp-shim.mjs'" --name bots-context-hub --bot '<bot-id-or-name>' --environment local
 
-# macOS / Windows
-orca bot list --environment local --json
+# macOS
+orca bot tools add "'<node24-absolute-path>' '$HOME/.orca/context-hub/bin/mcp-shim.mjs'" --name bots-context-hub --bot '<bot-id-or-name>' --environment local
 ```
-
-#### Linux（POSIX Shell：bash / zsh）
-
-Linux 下若通过 nvm / fnm / mise / volta 管理 Node 24，切勿使用系统自带的旧版 `/usr/bin/node`（如 v18/v20）或 Electron 宿主路径，应使用 Node 24 的绝对路径（如 `~/.nvm/versions/node/v24.x.y/bin/node`）。Tab 3 在 Linux 上默认生成 `orca-ide` 命令（避免在 Ubuntu/Debian 外部终端误触发 `/usr/bin/orca` GNOME 屏幕阅读器；Orca 内置终端同样支持 `orca-ide` 或 `orca`）：
-
-```bash
-orca-ide bot tools add "'<node24-absolute-path>' '<local-plugings-dir>/bots-context-hub/mcp/server.mjs'" --name bots-context-hub --bot '<bot-id-or-name>' --environment local
-```
-
-#### macOS（POSIX Shell：bash / zsh）
-
-```bash
-orca bot tools add "'<node24-absolute-path>' '<local-plugings-dir>/bots-context-hub/mcp/server.mjs'" --name bots-context-hub --bot '<bot-id-or-name>' --environment local
-```
-
-#### Windows（PowerShell 5.1+）
-
-在 Windows PowerShell 5.1 下使用外层单引号（内部转义 ASCII 与 Unicode 单引号 `'`/`‘`/`’`/`‚`/`‛` 及路径引号/尾部反斜杠）保护参数边界，将 `<node24-absolute-path>` 替换为本机 Node 24 绝对路径，`<local-plugings-dir>` 替换为仓库路径，`<bot-id-or-name>` 替换为实时 Bot ID 或名称：
 
 ```powershell
-orca bot tools add '''<node24-absolute-path>'' ''<local-plugings-dir>\bots-context-hub\mcp\server.mjs''' --name bots-context-hub --bot '<bot-id-or-name>' --environment local
+# Windows（PowerShell 5.1+）
+orca bot tools add '''<node24-absolute-path>'' ''$HOME\.orca\context-hub\bin\mcp-shim.mjs''' --name bots-context-hub --bot '<bot-id-or-name>' --environment local
 ```
 
-独立运行 MCP Server 验证：
-
-```sh
-"<node24-absolute-path>" "<local-plugings-dir>/bots-context-hub/mcp/server.mjs"
-```
+若本机无独立 Node 24+ 而回退到 Orca 内置 Electron，Tab 3 一键迁移会自动在 `bot-tools.json` 写入 `env: { ELECTRON_RUN_AS_NODE: "1" }`，兜底命令也会自动附带 `ELECTRON_RUN_AS_NODE=1` 前缀。
 
 ### 4. 多 Bot 群聊落地顺序建议
 
-1. **安装插件并自检**：安装本地目录后打开侧边栏 **Tab 3 · 规范与接入**，确认已识别本机 Node 24 运行时及实时活跃 Bot 列表。
-2. **挂载 L3 MCP**：复制 Tab 3 生成的单 Bot 或批量 `orca bot tools add` 命令，按需为参与群聊协作的活跃 Bot 挂载 `bots-context-hub`。
-3. **投影 L1 技能并瘦身全局技能**：在 **Tab 4 · Skill 治理** 中核对真实 Bot 名称、目录、ID 及 Profile 缺失技能源，先预览 Dry-Run Diff，再按 `group-common` / `lead` / `researcher` / `builder` / `reviewer` / `verifier` 投影受管副本（`l1Status === 'matched'` 即 L1 合规）；如全局技能超标，可将低频非引用技能归档至 Vault 并通过 `skill_search` / `skill_get` 按需加载。
-4. **插件升级后重挂 MCP（按需）**：若升级插件后 Tab 3 提示旧版插件挂载（`attached_stale_version`），勾选目标 Bot 并复制生成的 `rm + add` 升级重挂命令执行即可；`SOUL.md` 纪律条款可按需参考 [L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md) 追加。
+1. **安装并启用插件**：运行 `orca plugin install lixeo/bots-context-hub` 并审批，状态栏自动显示 `Hub` 健康状态，并自动落盘稳定 Shim。
+2. **一键接入或迁移至稳定 Shim**：在 **Tab 3 · 规范与接入** 勾选参与群聊协作的活跃 Bot，预览并执行一键迁移/接入（新会话生效）；后续插件升级零手工重挂。
+3. **投影 L1 技能与按需刷新**：在 **Tab 4 · Skill 治理** 按角色模板投影受管副本（`l1Status === 'matched'` 即 L1 合规）；内置纪律技能更新时点击「预览刷新纪律技能」同步更新 Vault 与已投影 Bot。
+4. **瘦身全局技能**：全局技能超标时，将低频非引用技能归档至 Vault 并通过 `skill_search` / `skill_get` 按需加载。
 
 ---
 
 ## 开发与门禁验证命令
 
-在仓库根目录执行（Linux 外部终端将 `orca` 替换为 `orca-ide`）：
+在独立仓库根目录执行（Linux 外部终端将 `orca` 替换为 `orca-ide`）：
 
 ```sh
-node --test --test-timeout=15000 bots-context-hub/mcp/server.test.mjs bots-context-hub/mcp/cli.test.mjs
-orca plugin validate bots-context-hub --json
-orca plugin test bots-context-hub --json
-orca plugin check bots-context-hub --json
+node --test --test-timeout=15000 mcp/server.test.mjs mcp/cli.test.mjs mcp/shim.test.mjs
+orca plugin validate . --json
+orca plugin test . --json
+orca plugin check . --json
 ```
