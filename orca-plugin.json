@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bots-context-hub",
   "name": "Bots Context Hub",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "L3 Context Hub MCP Server and Orca sidebar panel for Groups command center, whole-group rule alignment, per-Bot/Group token attribution, shared ctx:// entries, SSOT, stable auto-upgrade shims, and 3-tier Skill Governance.",
   "repository": "https://github.com/lixeo/bots-context-hub",
   "license": "MIT",

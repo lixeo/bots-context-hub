@@ -1,5 +1,5 @@
-// Root sidebar Panel component assembling all four v0.6.0 tabs (Groups default, Metrics, Skills, Hub).
-import { Button, Heading, read, Row, Separator, set, Stack, Tab, Tabs } from 'orca'
+// Root sidebar Panel component for 280px narrow sidebar (v0.6.1: compact header + 4 two-char tabs).
+import { Badge, Box, IconButton, read, Row, set, Stack, Tab, Tabs, Text, type Tone } from 'orca'
 import { clearLocalCommand } from './compliance-actions'
 import { cancelGroupApplyPreview } from './groups-actions'
 import { refreshAll } from './setup'
@@ -8,11 +8,16 @@ import {
   activeTab,
   complianceLoading,
   groupApplyBusy,
+  groupsError,
   groupsLoading,
+  groupsOverviewAtom,
+  hubError,
   hubLoading,
+  skillsError,
   skillsLoading,
   skillsWriting,
   usageAtom,
+  usageError,
   usageLoading
 } from './state'
 import { renderGroupsTab } from './tabs/GroupsTab'
@@ -33,16 +38,40 @@ export default function Panel() {
     read(skillsLoading) ||
     read(skillsWriting)
 
-  return (
-    <Stack gap="md">
-      <Row justify="between" align="center">
-        <Heading level={2}>Bots Context Hub</Heading>
-        <Button size="xs" variant="outline" icon="refresh" disabled={anyLoading} onPress={() => refreshAll()}>
-          刷新
-        </Button>
-      </Row>
+  const anyError = Boolean(read(groupsError) || read(hubError) || read(usageError) || read(skillsError))
+  const groupsOverview = read(groupsOverviewAtom)
+  const hasPendingGroupFix = Boolean(groupsOverview?.groups.some((g) => !g.governance.allCompliant && g.governance.localActiveMembers > 0))
 
-      <Separator />
+  const statusTone: Tone = anyLoading
+    ? 'neutral'
+    : anyError
+      ? 'danger'
+      : hasPendingGroupFix
+        ? 'warning'
+        : 'success'
+  const statusLabel = anyLoading ? '同步中' : anyError ? '异常' : hasPendingGroupFix ? '待对齐' : '就绪'
+
+  return (
+    <Stack gap="sm">
+      <Row justify="between" align="center" gap="xs">
+        <Box grow minWidth={0}>
+          <Row gap="xs" align="center">
+            <Text size="sm" weight="semibold" truncate>
+              Context Hub
+            </Text>
+            <Badge tone={statusTone}>{statusLabel}</Badge>
+          </Row>
+        </Box>
+        <IconButton
+          icon="refresh"
+          label="刷新"
+          tooltip="刷新全部视图"
+          variant="ghost"
+          size="xs"
+          disabled={anyLoading}
+          onPress={() => refreshAll()}
+        />
+      </Row>
 
       <Tabs
         label="Context Hub 视图"
@@ -60,16 +89,16 @@ export default function Panel() {
           }
         }}
       >
-        <Tab value="groups" label="群组总控" icon="bot">
+        <Tab value="groups" label="群组">
           {renderGroupsTab()}
         </Tab>
-        <Tab value="metrics" label="Token 监控" icon="bar-chart-3">
+        <Tab value="metrics" label="用量">
           {renderMetricsTab()}
         </Tab>
-        <Tab value="skills" label="技能库" icon="blocks">
+        <Tab value="skills" label="技能">
           {renderSkillGovernanceTab()}
         </Tab>
-        <Tab value="hub" label="上下文" icon="database">
+        <Tab value="hub" label="知识">
           {renderHubTab()}
         </Tab>
       </Tabs>

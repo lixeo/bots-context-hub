@@ -165,7 +165,7 @@ test('P1-10: byte-trimmed 9-entry scope shows next page, irregular offset stack 
 
   // 4. P1-01: Compliance section inside Groups when CLI unavailable MUST hide concrete disk bot command and show warning + retry!
   await view.select({ label: 'Context Hub 视图' }, 'groups')
-  await view.toggle({ type: 'Collapsible', label: /未归组独立 Bot 与单 Bot 高级运维/ })
+  await view.toggle({ type: 'Collapsible', label: /未归组与高级运维/ })
   assert.ok(view.find({ text: /无法获取本机活跃 Bot 清单/ }))
   assert.equal(view.find({ label: 'orca bot tools add 命令' }), null)
 

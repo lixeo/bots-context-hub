@@ -1,10 +1,8 @@
-// Tab 1 (Default): Groups Command Center — Group switcher, whole-group rule alignment, members, work summary,
-// and folded ungrouped / single-Bot advanced operations (preserving 100% of ComplianceTab capabilities).
+// Tab 1 (Default): Groups Command Center redesigned for 280px narrow sidebar.
 import {
   Badge,
   Button,
   Callout,
-  Card,
   Collapsible,
   EmptyState,
   List,
@@ -16,10 +14,10 @@ import {
   Stack,
   Text
 } from 'orca'
-import type { GroupMemberInfo } from '../../protocol'
+import { CompactRow, CompactSection, KpiGrid } from '../components/CompactUi'
 import { renderGroupApplySection } from '../components/GroupApplySection'
 import { renderGroupSummaryCard } from '../components/GroupSummaryCard'
-import { l1Labels, mcpLabels } from '../format'
+import { shortL1Badge, shortMcpBadge } from '../format'
 import { loadGroupsOverview } from '../groups-actions'
 import {
   groupsError,
@@ -35,29 +33,11 @@ import { renderComplianceTab } from './ComplianceTab'
 
 const ITEM_STATUS_LABELS: Record<string, string> = {
   working: '进行中',
-  needs_you: '待你拍板',
+  needs_you: '待拍板',
   waiting: '等待中',
   planned: '计划中',
   done: '已完成',
   canceled: '已取消'
-}
-
-function memberMcpBadge(member: GroupMemberInfo): { tone: 'success' | 'warning' | 'danger'; label: string } {
-  if (member.mcpStatus === 'attached_current') {
-    const mode = member.attachmentMode === 'shim' ? 'via=shim' : member.attachmentMode === 'direct' ? 'direct' : ''
-    return { tone: member.canMigrateToShim ? 'warning' : 'success', label: mode ? `MCP · ${mode}` : 'MCP · 当前' }
-  }
-  if (member.mcpStatus === 'misconfigured') return { tone: 'danger', label: 'MCP · 异常' }
-  return { tone: 'warning', label: `MCP · ${mcpLabels[member.mcpStatus]}` }
-}
-
-function memberL1Badge(member: GroupMemberInfo): { tone: 'success' | 'warning' | 'neutral'; label: string } {
-  if (member.l1Status === 'matched' && !member.disciplineOutdated) {
-    return { tone: 'success', label: 'L1 · 已匹配' }
-  }
-  if (member.disciplineOutdated) return { tone: 'warning', label: 'L1 · 待更新' }
-  if (member.l1Status === 'unknown') return { tone: 'neutral', label: 'L1 · 未知' }
-  return { tone: 'warning', label: `L1 · ${l1Labels[member.l1Status]}` }
 }
 
 export function renderGroupsTab() {
@@ -78,9 +58,9 @@ export function renderGroupsTab() {
       : ''
 
   return (
-    <Stack gap="md">
+    <Stack gap="sm">
       {err ? (
-        <Callout tone="danger" title="群组总览加载失败">
+        <Callout tone="danger" title="群组加载失败">
           <Stack gap="xs">
             <Text size="xs">{err}</Text>
             <Button size="xs" variant="outline" onPress={() => void loadGroupsOverview(true)}>
@@ -91,139 +71,162 @@ export function renderGroupsTab() {
       ) : null}
 
       {isLoading && !overview ? (
-        <Row gap="sm" align="center">
-          <Spinner label="正在读取本地群组与成员状态" />
-          <Text muted size="sm">正在聚合群组、Items、Tasks 与治理状态...</Text>
+        <Row gap="xs" align="center">
+          <Spinner label="加载群组" />
+          <Text muted size="xs">加载群组中...</Text>
         </Row>
       ) : !overview ? (
-        <EmptyState icon="bot" title="暂无群组数据" description="点击刷新读取本地 Orca 群组与 Bot 状态。" />
+        <EmptyState icon="bot" title="暂无群组" description="点击刷新读取本地状态" />
       ) : (
-        <Stack gap="md">
+        <Stack gap="sm">
           {overview.groups.length > 0 && selectedGroup ? (
             <>
-              {renderGroupSummaryCard(overview.groups, selectedGroup.id)}
+              {renderGroupSummaryCard(overview.groups, selectedGroup)}
+
               {renderGroupApplySection(selectedGroup)}
 
-              <Card
-                title={`成员状态 (${selectedGroup.governance.totalMembers})`}
-                description="活跃度来自本地会话时间戳与运行轮次推断（activitySource=inferred），非实时权威状态"
-              >
-                <Stack gap="sm">
+              <KpiGrid
+                items={[
+                  { label: '成员', value: String(selectedGroup.governance.totalMembers) },
+                  {
+                    label: '进行中',
+                    value: String(selectedGroup.work.workingItems),
+                    tone: selectedGroup.work.workingItems > 0 ? 'accent' : undefined
+                  },
+                  {
+                    label: '待拍板',
+                    value: String(selectedGroup.work.needsYouItems),
+                    tone: selectedGroup.work.needsYouItems > 0 ? 'warning' : undefined
+                  },
+                  { label: '活跃任务', value: String(selectedGroup.work.activeTasksCount) }
+                ]}
+              />
+
+              <CompactSection title={`成员 (${selectedGroup.governance.totalMembers})`}>
+                <Stack gap="xs">
                   {selectedGroup.members.map((member) => {
-                    const mcp = memberMcpBadge(member)
-                    const l1 = memberL1Badge(member)
+                    const mcp = shortMcpBadge(member.mcpStatus, member.canMigrateToShim)
+                    const l1 = shortL1Badge(member.l1Status, member.disciplineOutdated)
                     return (
-                      <Stack key={`${selectedGroup.id}-${member.botId}`} gap="xs">
-                        <Row justify="between" align="center" wrap>
-                          <Row gap="xs" align="center" wrap>
-                            <Text size="sm" weight="semibold">{member.botName}</Text>
-                            {member.runtime ? <Badge tone="neutral">{member.runtime}</Badge> : null}
-                            <Badge tone={member.profile ? 'accent' : 'neutral'}>
-                              {member.profile ? `Profile · ${member.profile}` : '未分配 Profile'}
-                            </Badge>
-                            {member.sharedGroupCount > 1 ? (
-                              <Badge tone="warning">{`共用 ${member.sharedGroupCount} 组`}</Badge>
-                            ) : null}
-                            {!member.activeInOrca ? <Badge tone="neutral">未激活</Badge> : null}
-                          </Row>
-                          <Row gap="xs" wrap>
+                      <CompactRow
+                        key={`${selectedGroup.id}-${member.botId}`}
+                        title={member.botName}
+                        right={
+                          <>
                             <Badge tone={mcp.tone}>{mcp.label}</Badge>
                             <Badge tone={l1.tone}>{l1.label}</Badge>
-                          </Row>
-                        </Row>
-                        <Row justify="between" align="center" wrap>
-                          <Text size="xs" muted>
-                            {`推断活动：${
-                              member.activity.lastActivityAt
-                                ? new Date(member.activity.lastActivityAt).toLocaleString()
-                                : '暂无记录'
-                            }${member.activity.activeTurnCount > 0 ? ` · 活跃轮次 ${member.activity.activeTurnCount}` : ''}（推断）`}
-                          </Text>
-                          {member.sharedGroupNames.length > 0 ? (
-                            <Text size="xs" muted>{`同属：${member.sharedGroupNames.join('、')}`}</Text>
-                          ) : null}
-                        </Row>
-                      </Stack>
+                          </>
+                        }
+                      />
                     )
                   })}
-
                   {selectedGroup.remoteMembers.map((rm) => (
-                    <Row key={`remote-${rm.botId}`} justify="between" align="center" wrap>
-                      <Text size="sm" muted>{rm.displayName}</Text>
-                      <Badge tone="neutral">远端只读</Badge>
-                    </Row>
+                    <CompactRow
+                      key={`remote-${rm.botId}`}
+                      title={rm.displayName}
+                      muted
+                      right={<Badge tone="neutral">远端</Badge>}
+                    />
                   ))}
                 </Stack>
-              </Card>
+              </CompactSection>
 
-              <Card
-                title="工作与任务摘要"
-                description="按成员 chat_id 精准反查 Items 与关联 Dispatch Tasks（不读取消息正文）"
+              <Collapsible
+                title={`成员详情 (${selectedGroup.members.length + selectedGroup.remoteMembers.length})`}
+                open={isSectionOpen(`groups.memberDetails.${selectedGroup.id}`)}
+                onChange={(next) => setSectionOpen(`groups.memberDetails.${selectedGroup.id}`, next)}
               >
                 <Stack gap="sm">
-                  <Row justify="between" align="center" wrap>
-                    <Text size="sm" weight="medium">
-                      {`进行中 ${selectedGroup.work.workingItems} · 待你拍板 ${selectedGroup.work.needsYouItems} · 等待中 ${selectedGroup.work.waitingItems} · 活跃任务 ${selectedGroup.work.activeTasksCount}`}
-                    </Text>
-                    <Badge tone={selectedGroup.work.needsYouItems > 0 ? 'warning' : 'neutral'}>
-                      {selectedGroup.work.needsYouItems > 0
-                        ? `待拍板 ${selectedGroup.work.needsYouItems}`
-                        : `总 Items ${selectedGroup.work.totalItems}`}
-                    </Badge>
-                  </Row>
-
-                  <Collapsible
-                    title={`展开未关闭 Items (${selectedGroup.work.openItems.length}) 与活跃 Tasks (${selectedGroup.work.activeTasks.length})`}
-                    open={isSectionOpen(`groups.workDetails.${selectedGroup.id}`)}
-                    onChange={(next) => setSectionOpen(`groups.workDetails.${selectedGroup.id}`, next)}
-                  >
-                    <Stack gap="sm">
-                      {selectedGroup.work.openItems.length === 0 ? (
-                        <Text size="xs" muted>当前无未关闭 Items。</Text>
-                      ) : (
-                        <List label="群组未关闭 Items 列表">
-                          {selectedGroup.work.openItems.map((item) => (
-                            <ListItem
-                              key={item.uid}
-                              icon="file-text"
-                              title={`#${item.number} ${item.title}`}
-                              description={`${ITEM_STATUS_LABELS[item.status] ?? item.status} · owner ${item.ownerBotId}`}
-                            />
-                          ))}
-                        </List>
-                      )}
-
-                      {selectedGroup.work.activeTasks.length === 0 ? (
-                        <Text size="xs" muted>当前无活跃关联 Tasks。</Text>
-                      ) : (
-                        <List label="群组活跃 Tasks 列表">
-                          {selectedGroup.work.activeTasks.map((task) => (
-                            <ListItem
-                              key={task.id}
-                              icon="blocks"
-                              title={task.title}
-                              description={`${task.status}${task.dispatchState ? ` · dispatch:${task.dispatchState}` : ''}`}
-                            />
-                          ))}
-                        </List>
-                      )}
+                  {selectedGroup.members.map((member) => (
+                    <Stack key={`detail-${selectedGroup.id}-${member.botId}`} gap="xs">
+                      <CompactRow
+                        title={member.botName}
+                        right={
+                          <>
+                            {member.runtime ? <Badge tone="neutral">{member.runtime}</Badge> : null}
+                            <Badge tone={member.profile ? 'accent' : 'neutral'}>
+                              {member.profile ?? '无Profile'}
+                            </Badge>
+                          </>
+                        }
+                      />
+                      <Text size="xs" muted>
+                        {`推断活动：${
+                          member.activity.lastActivityAt
+                            ? new Date(member.activity.lastActivityAt).toLocaleString()
+                            : '暂无'
+                        }${member.activity.activeTurnCount > 0 ? ` · 轮次 ${member.activity.activeTurnCount}` : ''}（推断）`}
+                      </Text>
+                      {member.sharedGroupCount > 1 ? (
+                        <Text size="xs" muted>
+                          {`共用 ${member.sharedGroupCount} 组${member.sharedGroupNames.length > 0 ? ` · 同属：${member.sharedGroupNames.join('、')}` : ''}`}
+                        </Text>
+                      ) : null}
+                      {!member.activeInOrca ? (
+                        <Text size="xs" muted>当前未在 Orca 激活</Text>
+                      ) : null}
                     </Stack>
-                  </Collapsible>
+                  ))}
+                  {selectedGroup.remoteMembers.map((rm) => (
+                    <CompactRow
+                      key={`remote-detail-${rm.botId}`}
+                      title={rm.displayName}
+                      muted
+                      right={<Badge tone="neutral">远端只读</Badge>}
+                    />
+                  ))}
                 </Stack>
-              </Card>
+              </Collapsible>
+
+              <Collapsible
+                title={`事项与任务 (${selectedGroup.work.openItems.length}/${selectedGroup.work.activeTasks.length})`}
+                open={isSectionOpen(`groups.workDetails.${selectedGroup.id}`)}
+                onChange={(next) => setSectionOpen(`groups.workDetails.${selectedGroup.id}`, next)}
+              >
+                <Stack gap="sm">
+                  {selectedGroup.work.openItems.length === 0 ? (
+                    <Text size="xs" muted>无未关闭事项。</Text>
+                  ) : (
+                    <List label="群组未关闭 Items 列表">
+                      {selectedGroup.work.openItems.map((item) => (
+                        <ListItem
+                          key={item.uid}
+                          icon="file-text"
+                          title={`#${item.number} ${item.title}`}
+                          description={`${ITEM_STATUS_LABELS[item.status] ?? item.status} · ${item.ownerBotId}`}
+                        />
+                      ))}
+                    </List>
+                  )}
+
+                  {selectedGroup.work.activeTasks.length === 0 ? (
+                    <Text size="xs" muted>无活跃任务。</Text>
+                  ) : (
+                    <List label="群组活跃 Tasks 列表">
+                      {selectedGroup.work.activeTasks.map((task) => (
+                        <ListItem
+                          key={task.id}
+                          icon="blocks"
+                          title={task.title}
+                          description={`${task.status}${task.dispatchState ? ` · ${task.dispatchState}` : ''}`}
+                        />
+                      ))}
+                    </List>
+                  )}
+                </Stack>
+              </Collapsible>
             </>
           ) : (
             <EmptyState
               icon="bot"
-              title="未发现本地 Orca 群组"
-              description="可在下方展开「未归组独立 Bot 与单 Bot 高级运维」继续管理独立 Bot。"
+              title="暂无本地群组"
+              description="可展开下方高级运维管理独立 Bot"
             />
           )}
 
           {overview.warnings.length > 0 ? (
             <Collapsible
-              title={`只读降级提示 (${overview.warnings.length})`}
-              description="缺失或受限数据源已自动降级，不阻塞面板使用"
+              title={`降级提示 (${overview.warnings.length})`}
               open={isSectionOpen('groups.warnings')}
               onChange={(next) => setSectionOpen('groups.warnings', next)}
             >
@@ -236,42 +239,44 @@ export function renderGroupsTab() {
             </Collapsible>
           ) : null}
 
-          <Row justify="between" align="center" wrap>
-            <Text size="xs" muted>快照时间</Text>
-            {overview.snapshotAt > 0 ? <RelativeTime at={overview.snapshotAt} muted /> : <Text size="xs" muted>本地只读</Text>}
+          <Row justify="between" align="center" gap="xs">
+            <Text size="xs" muted>快照</Text>
+            {overview.snapshotAt > 0 ? (
+              <RelativeTime at={overview.snapshotAt} format="short" muted />
+            ) : (
+              <Text size="xs" muted>只读</Text>
+            )}
           </Row>
         </Stack>
       )}
 
       <Collapsible
-        title={`未归组独立 Bot 与单 Bot 高级运维 (${overview?.ungroupedBots.length ?? 0})`}
-        description="默认折叠 · 含未归组独立 Bot 清单，以及单 Bot 原子迁移/回滚/自动开关/Worker CLI/增量接入完整能力"
+        title={`未归组与高级运维 (${overview?.ungroupedBots.length ?? 0})`}
         open={isSectionOpen('groups.advancedCompliance', advancedTriggerKey)}
         onChange={(next) => setSectionOpen('groups.advancedCompliance', next, advancedTriggerKey)}
       >
-        <Stack gap="md">
+        <Stack gap="sm">
           {overview && overview.ungroupedBots.length > 0 ? (
-            <Card title={`未归组独立 Bot (${overview.ungroupedBots.length})`} description="存在于活跃注册表或本地磁盘但未加入任何群组的 Bot">
+            <CompactSection title={`未归组 Bot (${overview.ungroupedBots.length})`}>
               <Stack gap="xs">
-                {overview.ungroupedBots.map((bot) => (
-                  <Row key={`${bot.botId ?? bot.dirName ?? bot.botName}`} justify="between" align="center" wrap>
-                    <Row gap="xs" align="center" wrap>
-                      <Text size="xs" weight="semibold">{bot.botName}</Text>
-                      {bot.runtime ? <Badge tone="neutral">{bot.runtime}</Badge> : null}
-                      {bot.diskOnly ? <Badge tone="warning">仅磁盘目录（CLI 未注册）</Badge> : null}
-                    </Row>
-                    <Row gap="xs" wrap>
-                      <Badge tone={bot.mcpStatus === 'attached_current' ? 'success' : 'warning'}>
-                        {`MCP · ${mcpLabels[bot.mcpStatus]}`}
-                      </Badge>
-                      <Badge tone={bot.l1Status === 'matched' ? 'success' : 'neutral'}>
-                        {`L1 · ${l1Labels[bot.l1Status]}`}
-                      </Badge>
-                    </Row>
-                  </Row>
-                ))}
+                {overview.ungroupedBots.map((bot) => {
+                  const mcp = shortMcpBadge(bot.mcpStatus)
+                  const l1 = shortL1Badge(bot.l1Status)
+                  return (
+                    <CompactRow
+                      key={`${bot.botId ?? bot.dirName ?? bot.botName}`}
+                      title={bot.botName}
+                      right={
+                        <>
+                          <Badge tone={mcp.tone}>{mcp.label}</Badge>
+                          <Badge tone={l1.tone}>{l1.label}</Badge>
+                        </>
+                      }
+                    />
+                  )
+                })}
               </Stack>
-            </Card>
+            </CompactSection>
           ) : null}
 
           {renderComplianceTab()}

@@ -560,9 +560,33 @@ const sampleGroups: GroupsOverview = {
             activeTurnCount: 1,
             snapshotAt: 1796890000000
           }
+        },
+        {
+          botId: 'bot-agy-1',
+          botName: 'Lead-Agy',
+          dirName: 'lead',
+          runtime: 'antigravity',
+          sessionId: 'bot-group-member-demo-2',
+          activeInOrca: true,
+          mcpStatus: 'attached_current',
+          attachmentMode: 'shim',
+          canMigrateToShim: false,
+          l1Status: 'matched',
+          disciplineOutdated: false,
+          profile: 'lead',
+          profileStatus: 'complete',
+          missingSources: [],
+          sharedGroupCount: 1,
+          sharedGroupNames: [],
+          activity: {
+            activitySource: 'inferred',
+            lastActivityAt: 1796889000000,
+            activeTurnCount: 0,
+            snapshotAt: 1796890000000
+          }
         }
       ],
-      remoteMembers: [],
+      remoteMembers: [{ botId: 'bot-remote-1', displayName: 'Remote-Helper', hostId: 'remote', readOnly: true }],
       work: {
         totalItems: 3,
         workingItems: 1,
@@ -578,7 +602,7 @@ const sampleGroups: GroupsOverview = {
             ownerBotId: 'bot-codex-1',
             chatId: 'bot-group-member-demo-1',
             status: 'needs_you',
-            title: '确认 v0.6.0 群组对齐方案',
+            title: '确认 v0.6.1 窄侧栏布局方案',
             updatedAt: 1796890000000
           }
         ],
@@ -586,7 +610,7 @@ const sampleGroups: GroupsOverview = {
           {
             id: 'task-demo-1',
             runId: 'run-demo',
-            title: '执行 v0.6.0 门禁校验',
+            title: '执行 v0.6.1 门禁校验',
             status: 'dispatched',
             dispatchState: 'ready',
             itemUid: 'item-uid-1'
@@ -594,13 +618,13 @@ const sampleGroups: GroupsOverview = {
         ]
       },
       governance: {
-        totalMembers: 1,
-        localActiveMembers: 1,
+        totalMembers: 3,
+        localActiveMembers: 2,
         localInactiveMembers: 0,
-        remoteReadOnlyMembers: 0,
-        mcpReadyCount: 0,
+        remoteReadOnlyMembers: 1,
+        mcpReadyCount: 1,
         mcpNeedsActionCount: 1,
-        l1MatchedCount: 0,
+        l1MatchedCount: 1,
         disciplineOutdatedCount: 1,
         pendingFixCount: 1,
         sharedMemberBotIds: [],

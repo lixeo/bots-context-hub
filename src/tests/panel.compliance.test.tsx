@@ -179,10 +179,10 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
     })
     shrinkStore.close()
 
-    await view.press({ text: '刷新' })
+    await view.press({ type: 'IconButton', label: '刷新' })
     assert.ok(view.find({ text: /All sections collapsed into one/ }))
 
-    // Restore 2 sections, then verify transient error on section 2 still exposes manual "回退查看全文" button
+    // Restore 2 sections, then verify transient error on section 2 still exposes manual "查看全文" button
     const restoreStore = openStore({ dbPath })
     restoreStore.putEntry({
       scope: 'demo',
@@ -192,24 +192,26 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
       content: '# Section One\nAll sections restored.\n## Section Two\nBody 2\n'
     })
     restoreStore.close()
-    await view.press({ text: '刷新' })
+    await view.press({ type: 'IconButton', label: '刷新' })
 
     forceTransientSectionError = true
     await view.select({ label: '按章节预览' }, '2')
     assert.ok(view.find({ text: /Transient section read error/ }))
-    assert.ok(view.find({ text: '回退查看全文' }))
+    assert.ok(view.find({ text: '查看全文' }))
     forceTransientSectionError = false
-    await view.press({ text: '回退查看全文' })
+    await view.press({ text: '查看全文' })
     assert.ok(view.find({ text: /All sections restored/ }))
 
     await view.select({ label: 'Context Hub 视图' }, 'metrics')
-    assert.ok(view.find({ text: /扫描新鲜，未见近期活动/ }))
     assert.ok(view.find({ text: /快照已超过 48 小时/ }))
+    await view.toggle({ type: 'Collapsible', label: /^Codex/ })
+    assert.ok(view.find({ text: /扫描新鲜，未见近期活动/ }))
+    await view.toggle({ type: 'Collapsible', label: 'L3 省流趋势' })
     assert.ok(view.find({ text: /正文 888/ }))
 
     // Only explicit missing selections can produce commands, even when names collide.
     await view.select({ label: 'Context Hub 视图' }, 'groups')
-    await view.toggle({ type: 'Collapsible', label: /未归组独立 Bot 与单 Bot 高级运维/ })
+    await view.toggle({ type: 'Collapsible', label: /未归组与高级运维/ })
     assert.equal(view.find({ label: 'orca bot tools add 命令' }), null)
     assert.ok(view.find({ text: /其他来源，请人工检查/ }))
     assert.equal(view.find({ text: '选择接入 · other' }), null)
@@ -218,18 +220,18 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
     await view.press({ text: '选择接入 · bot-id-a' })
     assert.equal(commandRequests, 0)
     assert.equal(view.find({ label: 'Worker 只读调用' }), null)
-    assert.equal(view.find({ type: 'Button', text: '查看 Worker 命令（仅用于本机复制）' }), null)
-    await view.toggle({ type: 'Collapsible', label: '子 Worker 只读 CLI' })
-    await view.press({ text: '查看 Worker 命令（仅用于本机复制）' })
+    assert.equal(view.find({ type: 'Button', text: '查看 Worker 命令' }), null)
+    await view.toggle({ type: 'Collapsible', label: '子 Worker CLI' })
+    await view.press({ text: '查看 Worker 命令' })
     assert.ok(view.find({ label: 'Worker 只读调用' }))
-    await view.press({ text: '查看接入命令（仅用于本机复制）' })
+    await view.press({ text: '查看接入命令' })
     const firstCode = view.find({ label: 'orca bot tools add 命令' })
     assert.ok(firstCode && JSON.stringify(firstCode).includes('bot-id-a'))
     assert.ok(!JSON.stringify(firstCode).includes('bot-id-b'))
     await view.press({ text: '选择接入 · bot-id-b' })
     assert.ok(view.find({ text: /增量接入命令 \(2\)/ }))
     assert.equal(view.find({ label: 'orca bot tools add 命令' }), null)
-    await view.press({ text: '查看接入命令（仅用于本机复制）' })
+    await view.press({ text: '查看接入命令' })
     const batch = view.find({ label: 'orca bot tools add 命令' })
     assert.ok(batch)
     const code = (batch.props as { code: string }).code
@@ -243,28 +245,28 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
     }
     await view.press({ text: '取消接入 · bot-id-a' })
     assert.equal(view.find({ label: 'orca bot tools add 命令' }), null)
-    await view.press({ text: '查看接入命令（仅用于本机复制）' })
+    await view.press({ text: '查看接入命令' })
     const secondCode = view.find({ label: 'orca bot tools add 命令' })
     assert.ok(secondCode && JSON.stringify(secondCode).includes('bot-id-b'))
     assert.ok(!JSON.stringify(secondCode).includes('bot-id-a'))
     for (const unavailable of ['node', 'server']) {
       nodeReady = unavailable !== 'node'
       serverReady = unavailable !== 'server'
-      await view.press({ text: '刷新' })
+      await view.press({ type: 'IconButton', label: '刷新' })
       assert.equal(view.find({ text: '选择接入 · bot-id-a' }), null)
-      assert.equal(view.find({ text: '查看接入命令（仅用于本机复制）' }), null)
+      assert.equal(view.find({ text: '查看接入命令' }), null)
       assert.equal(view.find({ label: 'orca bot tools add 命令' }), null)
     }
     assert.equal(commandRequests, 4)
     await view.select({ label: '接入筛选' }, 'l1')
     await view.press({ text: '前往 L1 投影 · bot-id-a' })
-    assert.ok(view.find({ label: '目标活跃 Bot（实时注册表已校验）' }))
+    assert.ok(view.find({ label: '目标活跃 Bot' }))
     assert.equal(applyProjectionCalls, 0)
 
-    // 3. Tab 4: legacy recovery disables "确认应用投影" button
+    // 3. Tab 4: legacy recovery disables "确认投影" button
     await view.select({ label: 'Context Hub 视图' }, 'skills')
-    await view.press({ text: '预览续做投影' })
-    const confirmBtn = view.find({ text: '确认应用投影' })
+    await view.press({ text: '续做投影' })
+    const confirmBtn = view.find({ text: '确认投影' })
     assert.ok(confirmBtn)
     assert.equal((confirmBtn.props as { disabled?: boolean }).disabled, true)
     assert.equal(applyProjectionCalls, 0)

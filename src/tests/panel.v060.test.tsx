@@ -417,12 +417,17 @@ test('v0.6.0 Panel: Groups default first screen, group switching, preview auto-e
     }
   })
 
-  // 1. Default mount opens on 'groups' (群组总控), showing AlphaTeam summary, members, inferred activity, remote badge
+  // 1. Default mount opens on 'groups' (群组), showing compact switcher, KPI grid, and 1-line member rows
   view = await mount(panel, { host })
-  assert.ok(view.find({ type: 'List', label: '群组总览列表' }))
-  assert.ok(view.find({ type: 'Text', text: /共 1\/1 个本地成员待规则对齐/ }))
-  assert.ok(view.find({ type: 'Badge', text: '共用 2 组' }))
-  assert.ok(view.find({ type: 'Badge', text: '远端只读' }))
+  assert.ok(view.find({ type: 'Select', label: '切换群组' }))
+  assert.ok(view.find({ type: 'Button', text: '对齐预览' }))
+  assert.ok(view.find({ type: 'Badge', text: '缺MCP' }))
+  assert.ok(view.find({ type: 'Badge', text: 'L1待更' }))
+  assert.ok(view.find({ type: 'Badge', text: '远端' }))
+  // Detailed member metadata (shared groups, inferred activity) folded by default
+  assert.equal(view.find({ type: 'Text', text: /推断活动.*（推断）/ }), null)
+  await view.toggle({ type: 'Collapsible', label: /成员详情/ })
+  assert.ok(view.find({ type: 'Text', text: /共用 2 组/ }))
   assert.ok(view.find({ type: 'Text', text: /推断活动.*（推断）/ }))
   // Detailed open items & active tasks folded by default
   assert.equal(view.find({ type: 'List', label: '群组未关闭 Items 列表' }), null)
@@ -430,68 +435,73 @@ test('v0.6.0 Panel: Groups default first screen, group switching, preview auto-e
   assert.equal(view.find({ type: 'Text', text: 'SoloBot' }), null)
 
   // Expand work details -> shows open item & active task
-  await view.toggle({ type: 'Collapsible', label: /展开未关闭 Items/ })
+  await view.toggle({ type: 'Collapsible', label: /事项与任务/ })
   assert.ok(view.find({ type: 'ListItem', label: /#88 Review v0\.6\.0 release/ }))
   assert.ok(view.find({ type: 'ListItem', label: /Run v0\.6\.0 verification/ }))
 
   // 2. Whole-group preview auto-expands on planToken and allows manual collapse without lock-in!
-  await view.press({ type: 'Button', text: '整组规则对齐预览' })
+  await view.press({ type: 'Button', text: '对齐预览' })
   assert.deepEqual(previewCalls, ['grp-alpha'])
-  assert.ok(view.find({ type: 'Callout', text: /跨群共享成员提醒/ }))
-  assert.ok(view.find({ type: 'Button', text: '确认整组执行' }))
+  assert.ok(view.find({ type: 'Callout', text: /跨群共享/ }))
+  assert.ok(view.find({ type: 'Button', text: '确认执行' }))
   // Manual collapse must collapse cleanly
-  await view.toggle({ type: 'Collapsible', label: /Dry-Run 整组对齐预览/ })
-  assert.equal(view.find({ type: 'Button', text: '确认整组执行' }), null)
+  await view.toggle({ type: 'Collapsible', label: /整组预览/ })
+  assert.equal(view.find({ type: 'Button', text: '确认执行' }), null)
   // Re-open and confirm
-  await view.toggle({ type: 'Collapsible', label: /Dry-Run 整组对齐预览/ })
-  await view.press({ type: 'Button', text: '确认整组执行' })
+  await view.toggle({ type: 'Collapsible', label: /整组预览/ })
+  await view.press({ type: 'Button', text: '确认执行' })
   assert.deepEqual(confirmCalls, [{ groupId: 'grp-alpha', planToken: 'grp-plan-tok-1' }])
-  assert.ok(view.find({ type: 'Callout', text: /整组执行回执/ }))
+  assert.ok(view.find({ type: 'Callout', text: /执行回执/ }))
 
   // 2b. N2 noop preview collapse -> cancel -> re-preview MUST auto-expand via monotonic sequence!
   returnNoopPreview = true
-  await view.press({ type: 'Button', text: '整组规则对齐预览' })
-  assert.ok(view.find({ type: 'Button', text: '取消预览' }))
-  await view.toggle({ type: 'Collapsible', label: /Dry-Run 整组对齐预览/ })
-  assert.equal(view.find({ type: 'Button', text: '取消预览' }), null)
-  await view.toggle({ type: 'Collapsible', label: /Dry-Run 整组对齐预览/ })
-  await view.press({ type: 'Button', text: '取消预览' })
-  await view.press({ type: 'Button', text: '整组规则对齐预览' })
-  assert.ok(view.find({ type: 'Button', text: '取消预览' }))
-  await view.press({ type: 'Button', text: '取消预览' })
+  await view.press({ type: 'Button', text: '对齐预览' })
+  assert.ok(view.find({ type: 'Button', text: '取消' }))
+  await view.toggle({ type: 'Collapsible', label: /整组预览/ })
+  assert.equal(view.find({ type: 'Button', text: '取消' }), null)
+  await view.toggle({ type: 'Collapsible', label: /整组预览/ })
+  await view.press({ type: 'Button', text: '取消' })
+  await view.press({ type: 'Button', text: '对齐预览' })
+  assert.ok(view.find({ type: 'Button', text: '取消' }))
+  await view.press({ type: 'Button', text: '取消' })
   returnNoopPreview = false
 
   // 2c. N5 cancel revokes active planToken via skills.invalidatePreview
-  await view.press({ type: 'Button', text: '整组规则对齐预览' })
-  await view.press({ type: 'Button', text: '取消预览' })
+  await view.press({ type: 'Button', text: '对齐预览' })
+  await view.press({ type: 'Button', text: '取消' })
   assert.ok(invalidatedTokens.includes('grp-plan-tok-1'))
 
-  // 3. Switch to BetaTeam (all compliant) -> CTA switches to "已合规 · 刷新"
-  await view.press({ type: 'ListItem', label: 'BetaTeam' })
-  assert.ok(view.find({ type: 'Button', text: '已合规 · 刷新' }))
+  // 3. Switch to BetaTeam (all compliant) -> shows 已合规 badge + 刷新 CTA
+  await view.select({ label: '切换群组' }, 'grp-beta')
+  assert.ok(view.find({ type: 'Badge', text: '已合规' }))
+  assert.ok(view.find({ type: 'Button', text: '刷新' }))
   // Switch back to AlphaTeam for Hub scope shortcut check later
-  await view.press({ type: 'ListItem', label: 'AlphaTeam' })
+  await view.select({ label: '切换群组' }, 'grp-alpha')
 
   // 4. Expand bottom ungrouped & single-Bot advanced section -> shows ungrouped SoloBot + ComplianceTab
-  await view.toggle({ type: 'Collapsible', label: /未归组独立 Bot 与单 Bot 高级运维/ })
+  await view.toggle({ type: 'Collapsible', label: /未归组与高级运维/ })
   assert.ok(view.find({ type: 'Text', text: 'SoloBot' }))
-  assert.ok(view.find({ type: 'Card', text: /规范与接入总览/ }))
+  assert.ok(view.find({ type: 'Text', text: '单 Bot 规范总览' }))
 
-  // 5. Switch to MetricsTab -> first screen leads with Group & Bot Token overview + attributionWarnings (N1) + honest blind spot
+  // 5. Switch to MetricsTab -> KPI grid + compact Group & Bot rows + attributionWarnings auto-expanded in 口径与告警
   await view.select({ label: 'Context Hub 视图' }, 'metrics')
-  assert.ok(view.find({ type: 'Callout', text: /归因降级提示/ }))
-  assert.ok(view.find({ type: 'Text', text: /按 Group 汇总/ }))
-  assert.ok(view.find({ type: 'Badge', text: '覆盖 1/2' }))
-  assert.ok(view.find({ type: 'Badge', text: '盲区 1' }))
+  assert.ok(view.find({ type: 'Callout', text: /归因告警/ }))
+  assert.ok(view.find({ type: 'Text', text: '群组用量' }))
+  assert.ok(view.find({ type: 'Badge', text: '1/2' }))
+  assert.ok(view.find({ type: 'Text', text: '53.2k' }))
+  assert.ok(view.find({ type: 'Badge', text: '未上报' }))
+  // Per-Bot detailed breakdown is folded by default and expands on click
+  assert.equal(view.find({ type: 'KeyValue', label: 'DevBot 明细' }), null)
+  await view.press({ type: 'IconButton', label: '明细 DevBot' })
   assert.ok(view.find({ type: 'Badge', text: '会话精确' }))
-  assert.ok(view.find({ type: 'Badge', text: '未上报 Token' }))
-  assert.ok(view.find({ type: 'Text', text: /运行时未上报 Token 用量 · 步数 29/ }))
-  assert.ok(view.find({ type: 'Text', text: /总 53,200 · 输入 50,000 · 输出 3,200 · 缓存读 45,000 · 推理 800/ }))
+  assert.ok(view.find({ type: 'KeyValue', label: 'DevBot 明细' }))
+  await view.press({ type: 'IconButton', label: '明细 AgyLead' })
+  assert.ok(view.find({ type: 'KeyValue', label: 'AgyLead 明细' }))
 
   // 6. Switch to HubTab -> shows quick group-scope filter button for AlphaTeam and filters on click
   await view.select({ label: 'Context Hub 视图' }, 'hub')
-  assert.ok(view.find({ type: 'Button', text: '按当前群组筛选：AlphaTeam' }))
-  await view.press({ type: 'Button', text: '按当前群组筛选：AlphaTeam' })
+  assert.ok(view.find({ type: 'Button', text: '切到群组' }))
+  await view.press({ type: 'Button', text: '切到群组' })
   assert.equal(hubScopesRequested.at(-1), 'AlphaTeam')
 
   assert.deepEqual(view.errors, [])
@@ -501,7 +511,7 @@ test('v0.6.0 Panel: Groups default first screen, group switching, preview auto-e
 
   // 7. Legacy persisted activeTab = 'compliance' (v1) MUST seamlessly migrate to 'groups'!
   view = await mount(panel, { host, persisted: { plugin: { activeTab: stored('compliance', 1) } } })
-  assert.ok(view.find({ type: 'List', label: '群组总览列表' }))
+  assert.ok(view.find({ type: 'Select', label: '切换群组' }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])

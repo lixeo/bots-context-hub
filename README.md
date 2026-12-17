@@ -4,7 +4,7 @@
 
 - **L1（群聊表达纪律）**：面向用户的低噪群聊硬闸门（角色字数硬预算 200/150/80/`NO_REPLY` + 四项发送前自检 + 先落盘后发句柄）、受管投影通用协作 Skill（[SKILL.md](skills/bots-group-context-discipline/SKILL.md)）与可选 `SOUL.md` 条款（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
 - **L2（会话与缓存护航）**：Prompt Cache 护航、`host-idle-compaction`、里程碑 `/compact` 与全局 Skills 瘦身（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
-- **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（8 个固定顺序工具：6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.6.0**（默认「群组总控」首屏 + 整组规则对齐 Dry-Run 预览与逐 Bot 原子落地 + 按 Bot/Group 精确 Token 归因与盲区披露 + 稳定自动升级 Shim + Keep-Warm 状态栏自检），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
+- **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（8 个固定顺序工具：6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.6.1**（面向 280px 窄侧栏重构的紧凑 Box + 2×2 KPI 视觉层次 + 默认「群组」首屏与整组规则对齐 + 按 Bot/Group 精确 Token 归因与盲区披露 + 稳定自动升级 Shim + Keep-Warm 状态栏自检），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
 
 > 实测数据与已知边界见 [实测验证摘要](docs/validation-summary.md)（8 工具 MCP 固定顺序清单、多运行时协作压测与自动化门禁覆盖）。
 
@@ -63,7 +63,7 @@ bots-context-hub/                # 独立公开仓库根（github.com/lixeo/bots
 │   ├── bots-group-l1-l2-playbook.md  # L1+L2 治理手册
 │   └── validation-summary.md         # 去敏实测数据与已知边界
 ├── LICENSE                      # MIT License
-├── orca-plugin.json             # Orca 插件清单（v0.6.0，trusted-worker，capabilities: []，含 hub-status 状态栏条目）
+├── orca-plugin.json             # Orca 插件清单（v0.6.1，trusted-worker，capabilities: []，含 hub-status 状态栏条目）
 └── tsconfig.json
 ```
 
@@ -106,7 +106,7 @@ CLI、Tab 1 和 L3 的 SQLite 只读连接只打开私有临时快照（Windows 
 
 ### 2. 侧边栏面板（`src/panel.tsx`）
 
-- **权限与安全红线**：`orca-plugin.json`（v0.6.0）保持 `execution: "trusted-worker"` 与 `capabilities: []`、零 npm 运行时依赖，包含 1 项轻量状态栏条目 `hub-status` 启用 Keep-Warm 自检（幂等、零轮询）。严格数据隐私边界：只读本地 Orca SQLite 与用量元数据时，绝不读取对话/消息正文（含 `bot_group_sidebar.latest.text`）、`SOUL.md`、`MEMORY.md` 或凭据。四大标签按高频优先重排为「群组总控（默认） / Token 监控 / 技能库 / 上下文」，旧持久化 `compliance` 标签自动兼容映射至 `groups`。
+- **权限与安全红线**：`orca-plugin.json`（v0.6.1）保持 `execution: "trusted-worker"` 与 `capabilities: []`、零 npm 运行时依赖，包含 1 项轻量状态栏条目 `hub-status` 启用 Keep-Warm 自检（幂等、零轮询）。严格数据隐私边界：只读本地 Orca SQLite 与用量元数据时，绝不读取对话/消息正文（含 `bot_group_sidebar.latest.text`）、`SOUL.md`、`MEMORY.md` 或凭据。针对 Orca 280px 默认右侧栏，面板采用紧凑 `Box` + 2×2 KPI 栅格 + 首屏零长文案与单行短徽标排版；四大标签精简为两字短词「群组（默认） / 用量 / 技能 / 知识」，旧持久化 `compliance` 标签自动兼容映射至 `groups`。
 - **Tab 1 · 群组总控（默认首屏）**：只读聚合本地 `orchestration.db`（`bot_groups`、`bot_group_sidebar.sidebar_order`、`tasks`、`worker_dispatches`、`dispatch_contexts`）、`bot-items.sqlite`（严格按 `chat_id` 反查 Group Items 与 `item_links`）与 `agent-session-domain.db`（仅推断活跃时间戳与未完成轮次计数，显式标注 `inferred`）。支持跨群切换、成员状态与多群共用标牌、整组规则对齐 Dry-Run 预览与逐 Bot 原子确认（「单 Bot 原子，跨 Bot 逐项回报」，绝不修改 `SOUL.md` 或远端/未选中 Bot）；底部默认折叠「未归组独立 Bot 与单 Bot 高级运维」，完整保留单 Bot 迁移/回滚/自动开关/Worker CLI/增量接入能力。
 - **Tab 2 · Token 监控**：首屏前置「Group & Bot Token 概览」，通过 `agent-session-domain.db` 的 `providerHandleChain` 将 Claude / Codex / Pi（仅读 `message.usage` 元数据）精确归因至 Bot 与 Group（三档置信度：`exact_session` / `scoped_cwd` / `unattributed`），Antigravity（可选附 `stepCount`）与缺失来源诚实标注盲区绝不虚报；原 Provider 详细卡片、L3 趋势与统计口径脚注保持默认折叠。
 - **Tab 3 · 技能库**（原 Skill 治理）与 **Tab 4 · 上下文**（原 上下文与 SSOT，顶部新增按当前选中群组匹配 Scope 一键筛选入口）：保持渐进披露布局与完整治理能力。

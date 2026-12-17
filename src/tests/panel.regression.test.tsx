@@ -248,39 +248,43 @@ test('v0.4.0 Panel: Tab 2 stale source/coverage/auto-refresh, Tab 3 denoised L1 
   view = await mount(panel, { host, persisted: { plugin: { activeTab: stored('hub', 1) } } })
   const initialUsageCalls = usageRequests
 
-  // Tab 2: stale usage auto-refreshes when switching to metrics, shows source_newer_than_snapshot & coverage blind-spot banner
+  // Tab 2: stale usage auto-refreshes when switching to metrics, shows source_newer_than_snapshot & folded coverage details
   await view.select({ label: 'Context Hub 视图' }, 'metrics')
   assert.equal(usageRequests, initialUsageCalls + 1)
   assert.ok(view.find({ text: /源会话有新活动，快照未刷新/ }))
-  assert.ok(view.find({ text: /Provider 覆盖盲区/ }))
-  assert.ok(view.find({ text: /antigravity 3、pi 1/ }))
   assert.equal(view.find({ type: 'Text', text: /scope=orca/ }), null)
-  await view.toggle({ type: 'Collapsible', label: '统计口径与覆盖说明' })
+  await view.toggle({ type: 'Collapsible', label: /口径与告警/ })
+  assert.ok(view.find({ text: /Provider 覆盖 5\/9/ }))
+  assert.ok(view.find({ text: /antigravity 3、pi 1/ }))
   assert.ok(view.find({ type: 'Text', text: /scope=orca/ }))
 
   // Tab 3 (folded inside Groups): no "SOUL 缺纪律标题" noise, shows runtime_unavailable and stale reattach workflow
   await view.select({ label: 'Context Hub 视图' }, 'groups')
-  await view.toggle({ type: 'Collapsible', label: /未归组独立 Bot 与单 Bot 高级运维/ })
+  await view.toggle({ type: 'Collapsible', label: /未归组与高级运维/ })
   assert.equal(view.find({ text: /SOUL 缺纪律标题/ }), null)
   assert.ok(view.find({ text: /运行时\/CLI 暂不可用/ }))
+  assert.ok(view.find({ type: 'Badge', text: '旧版MCP' }))
+  await view.toggle({ type: 'Collapsible', label: '详情 · bot-lead-1' })
   assert.ok(view.find({ text: /已挂载旧版插件，可升级重挂/ }))
   await view.press({ text: '选择升级重挂 · bot-lead-1' })
-  await view.press({ text: '查看升级重挂命令（仅用于本机复制）' })
+  await view.press({ text: '查看重挂命令' })
   assert.deepEqual(reattachCalls, [['bot-lead-1']])
   assert.ok(view.find({ label: 'orca bot tools rm + add 升级重挂命令' }))
 
   // Tab 4: auto-preselects saved profile ('lead'), shows missing source 'plan' before preview,
   // switching to unassigned bot clears profile instead of defaulting to 'builder',
-  // and batch select excludes referenced skill 'architect' while showing '受引用保护'
+  // and batch select excludes referenced skill 'architect' while showing '受引用'
   await view.select({ label: 'Context Hub 视图' }, 'skills')
-  assert.ok(view.find({ text: /缺失技能源：plan/ }))
-  assert.ok(view.find({ text: '受引用保护' }))
-  await view.press({ text: '全选当前筛选结果' })
-  assert.ok(view.find({ text: /已选择 1 项待归档/ }))
+  assert.ok(view.find({ text: '受引用' }))
+  await view.toggle({ type: 'Collapsible', label: /筛选与批量/ })
+  await view.press({ text: '全选当前' })
+  assert.ok(view.find({ text: /已选 1/ }))
 
-  await view.select({ label: '目标活跃 Bot（实时注册表已校验）' }, 'bot-h-new')
+  await view.toggle({ type: 'Collapsible', label: /Bot 投影管理/ })
+  assert.ok(view.find({ text: /缺失技能源：plan/ }))
+  await view.select({ label: '目标活跃 Bot' }, 'bot-h-new')
   assert.ok(view.find({ text: /尚未预选角色 Profile/ }))
-  assert.equal((view.find({ text: '预览投影 Diff' })?.props as { disabled?: boolean } | undefined)?.disabled, true)
+  assert.equal((view.find({ text: '预览投影' })?.props as { disabled?: boolean } | undefined)?.disabled, true)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
@@ -489,35 +493,35 @@ test('v0.5.0 Panel: Tab 2 OpenCode card, Tab 3 one-click shim migration/rollback
 
   view = await mount(panel, { host, persisted: { plugin: { activeTab: stored('hub', 1) } } })
 
-  // Tab 2: Python-free non-WAL copy and OpenCode usage card
+  // Tab 2: Python-free non-WAL copy and OpenCode usage collapsible
   await view.select({ label: 'Context Hub 视图' }, 'metrics')
   assert.ok(view.find({ text: /内置 node:sqlite 的 Node 24\+ 运行时/ }))
   assert.equal(view.find({ text: /Python/ }), null)
-  assert.ok(view.find({ text: /OpenCode 用量与缓存/ }))
+  assert.ok(view.find({ type: 'Collapsible', label: /^OpenCode/ }))
 
-  // Tab 3 (folded inside Groups): via=shim badge, one-click migrate preview -> confirm -> undo, plus opt-in policy toggle
+  // Tab 3 (folded inside Groups): Shim badge, one-click migrate preview -> confirm -> undo, plus opt-in policy toggle
   await view.select({ label: 'Context Hub 视图' }, 'groups')
-  await view.toggle({ type: 'Collapsible', label: /未归组独立 Bot 与单 Bot 高级运维/ })
-  assert.ok(view.find({ text: /via=shim/ }))
-  assert.ok(view.find({ text: /稳定 Shim 就绪/ }))
-  await view.press({ text: '全选旧版待迁移' })
-  await view.press({ text: '预览一键迁移 / 接入' })
+  await view.toggle({ type: 'Collapsible', label: /未归组与高级运维/ })
+  assert.ok(view.find({ type: 'Badge', text: 'Shim就绪' }))
+  assert.ok(view.find({ type: 'Badge', text: 'MCP ✓' }))
+  await view.press({ text: '选旧版迁移' })
+  await view.press({ text: '预览迁移' })
   assert.deepEqual(migratePreviewCalls, [['bot-a-1']])
   assert.ok(view.find({ text: /BotA: stale → shim/ }))
-  await view.press({ text: '确认执行迁移' })
+  await view.press({ text: '确认迁移' })
   assert.deepEqual(migrateApplyCalls, ['mig-tok-1'])
-  await view.press({ text: '撤销本次迁移' })
+  await view.press({ text: '撤销迁移' })
   assert.deepEqual(rollbackCalls, ['mig-1797000000000-abcdef123456'])
-  assert.equal(view.find({ type: 'Button', text: /插件升级时自动迁移存量旧版挂载/ }), null)
-  await view.toggle({ type: 'Collapsible', label: /迁移策略、自动开关与回滚/ })
-  await view.press({ type: 'Button', text: /插件升级时自动迁移存量旧版挂载/ })
+  assert.equal(view.find({ type: 'Button', text: /自动迁移：/ }), null)
+  await view.toggle({ type: 'Collapsible', label: /迁移策略与回滚/ })
+  await view.press({ type: 'Button', text: /自动迁移：/ })
   assert.deepEqual(policyCalls, [true])
 
-  // Tab 4: discipline skill refresh preview -> confirm
+  // Tab 4: discipline skill refresh preview -> confirm (primary CTA '同步纪律' auto-expands 维护与待恢复)
   await view.select({ label: 'Context Hub 视图' }, 'skills')
-  await view.press({ text: '预览刷新纪律技能' })
+  await view.press({ type: 'Button', text: '同步纪律' })
   assert.ok(view.find({ text: /绝不修改 SOUL\.md/ }))
-  await view.press({ text: '确认刷新纪律技能' })
+  await view.press({ text: '确认同步' })
   assert.equal(disciplineApplyCalls, 1)
 
   assert.deepEqual(view.errors, [])

@@ -1,41 +1,62 @@
-// Compact Group switcher and cross-Group governance overview card.
-import { Badge, Card, List, ListItem } from 'orca'
+// Compact 280px Group switcher, compliance status badge, and single primary CTA.
+import { Badge, Button, read, Row, Select, Text } from 'orca'
 import type { GroupSummary } from '../../protocol'
-import { selectGroup } from '../groups-actions'
+import { loadGroupsOverview, requestGroupApplyPreview, selectGroup } from '../groups-actions'
+import { groupApplyBusy } from '../state'
+import { CompactSection } from './CompactUi'
 
-export function renderGroupSummaryCard(groups: GroupSummary[], selectedGroupId: string) {
+export function renderGroupSummaryCard(groups: GroupSummary[], selectedGroup: GroupSummary) {
+  const busy = read(groupApplyBusy)
+  const { governance } = selectedGroup
+  const badgeTone = governance.allCompliant
+    ? 'success'
+    : governance.localActiveMembers === 0
+      ? 'neutral'
+      : 'warning'
+  const badgeLabel = governance.allCompliant
+    ? '已合规'
+    : governance.localActiveMembers === 0
+      ? '无本地'
+      : '待对齐'
+
   return (
-    <Card
-      title={`群组总览 (${groups.length})`}
-      description="点击群组切换主控视图 · 展示成员数、进行中/待拍板 Items、活跃 Tasks 与合规状态"
-    >
-      <List label="群组总览列表">
-        {groups.map((group) => {
-          const { governance, work } = group
-          const badgeTone = governance.allCompliant
-            ? 'success'
-            : governance.localActiveMembers === 0
-              ? 'neutral'
-              : 'warning'
-          const badgeLabel = governance.allCompliant
-            ? '已合规'
-            : governance.localActiveMembers === 0
-              ? '无活跃本地成员'
-              : `待处理 ${governance.pendingFixCount}`
-          return (
-            <ListItem
-              key={group.id}
-              icon="bot"
-              title={group.name}
-              description={`成员 ${governance.totalMembers} · 进行中 ${work.workingItems} · 待拍板 ${work.needsYouItems} · 活跃任务 ${work.activeTasksCount}`}
-              current={group.id === selectedGroupId}
-              onPress={() => selectGroup(group.id)}
-            >
-              <Badge tone={badgeTone}>{badgeLabel}</Badge>
-            </ListItem>
-          )
-        })}
-      </List>
-    </Card>
+    <CompactSection>
+      <Select
+        label="切换群组"
+        labelHidden
+        value={selectedGroup.id}
+        options={groups.map((g) => ({ value: g.id, label: g.name }))}
+        onChange={(val) => selectGroup(val)}
+      />
+      <Row justify="between" align="center" gap="xs">
+        <Row gap="xs" align="center">
+          <Badge tone={badgeTone}>{badgeLabel}</Badge>
+          {!governance.allCompliant && governance.pendingFixCount > 0 ? (
+            <Text size="xs" muted>{`${governance.pendingFixCount} 项`}</Text>
+          ) : null}
+        </Row>
+        {governance.allCompliant ? (
+          <Button
+            size="xs"
+            variant="outline"
+            tooltip="全部本地活跃成员已对齐，点击刷新状态"
+            disabled={busy}
+            onPress={() => void loadGroupsOverview(true)}
+          >
+            刷新
+          </Button>
+        ) : (
+          <Button
+            size="xs"
+            variant="solid"
+            tooltip="只读预览整组 MCP Shim 与 L1 纪律对齐计划（绝不改 SOUL.md）"
+            disabled={busy || governance.localActiveMembers === 0}
+            onPress={() => void requestGroupApplyPreview(selectedGroup.id)}
+          >
+            对齐预览
+          </Button>
+        )}
+      </Row>
+    </CompactSection>
   )
 }

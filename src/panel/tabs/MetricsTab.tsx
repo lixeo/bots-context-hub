@@ -1,12 +1,13 @@
-// Tab 2: Token & Skill usage metrics with compact summary bar and progressive disclosure.
+// Tab 2: Token & Skill usage metrics redesigned for 280px narrow sidebar.
 import {
   Badge,
+  Box,
   Button,
   Callout,
-  Card,
   Collapsible,
   EmptyState,
   Heading,
+  IconButton,
   KeyValue,
   read,
   RelativeTime,
@@ -14,21 +15,25 @@ import {
   set,
   Spinner,
   Stack,
-  Text
+  Text,
+  type KeyValueItem
 } from 'orca'
 import type {
   AttributionConfidence,
   BotTokenMetrics,
-  GroupTokenMetrics,
   ProviderUsageSummary,
   UsageMetrics
 } from '../../protocol'
+import { CompactRow, CompactSection, KpiGrid } from '../components/CompactUi'
 import {
+  formatCompactNumber,
+  formatCompactPercent,
   formatDurationMinutes,
   formatNumber,
   formatPercent,
   formatScanAge,
-  freshnessLabels
+  freshnessLabels,
+  shortFreshnessLabels
 } from '../format'
 import {
   activeTab,
@@ -72,7 +77,7 @@ function isProviderAlert(summary: ProviderUsageSummary): boolean {
 const CONFIDENCE_LABELS: Record<AttributionConfidence, string> = {
   exact_session: '会话精确',
   scoped_cwd: '范围归因',
-  unattributed: '未上报 Token'
+  unattributed: '未上报'
 }
 
 function confidenceTone(confidence: AttributionConfidence): 'success' | 'warning' | 'neutral' {
@@ -81,103 +86,26 @@ function confidenceTone(confidence: AttributionConfidence): 'success' | 'warning
   return 'neutral'
 }
 
-function formatBotBreakdown(bot: BotTokenMetrics): string {
+function buildBotDetailItems(bot: BotTokenMetrics): KeyValueItem[] {
   if (!bot.tokenDataAvailable) {
-    const stepPart = bot.stepCount !== null ? ` · 步数 ${formatNumber(bot.stepCount)}` : ''
-    return `${bot.blindSpotReason ?? '未上报 Token'}${stepPart}`
+    return [
+      { label: '状态', value: bot.blindSpotReason ?? '未上报 Token' },
+      ...(bot.stepCount !== null ? [{ label: '步数', value: formatNumber(bot.stepCount) }] : []),
+      { label: '会话', value: String(bot.sessionCount) }
+    ]
   }
   const b = bot.breakdown
-  const parts = [
-    `总 ${formatNumber(b.totalTokens)}`,
-    `输入 ${formatNumber(b.inputTokens)}`,
-    `输出 ${formatNumber(b.outputTokens)}`
+  return [
+    { label: '总计', value: formatNumber(b.totalTokens) },
+    { label: '输入', value: formatNumber(b.inputTokens) },
+    { label: '输出', value: formatNumber(b.outputTokens) },
+    ...(b.cacheReadTokens > 0 ? [{ label: '缓存读', value: formatNumber(b.cacheReadTokens) }] : []),
+    ...(b.cacheWriteTokens > 0 ? [{ label: '缓存写', value: formatNumber(b.cacheWriteTokens) }] : []),
+    ...(b.reasoningTokens > 0 ? [{ label: '推理', value: formatNumber(b.reasoningTokens) }] : []),
+    ...(b.costUsd !== null && b.costUsd > 0 ? [{ label: '费用', value: `$${b.costUsd.toFixed(4)}` }] : []),
+    { label: '会话', value: `${bot.matchedSessions}/${bot.sessionCount}` },
+    ...(bot.turnCount > 0 ? [{ label: '轮次', value: formatNumber(bot.turnCount) }] : [])
   ]
-  if (b.cacheReadTokens > 0) parts.push(`缓存读 ${formatNumber(b.cacheReadTokens)}`)
-  if (b.cacheWriteTokens > 0) parts.push(`缓存写 ${formatNumber(b.cacheWriteTokens)}`)
-  if (b.reasoningTokens > 0) parts.push(`推理 ${formatNumber(b.reasoningTokens)}`)
-  if (b.costUsd !== null && b.costUsd > 0) parts.push(`$${b.costUsd.toFixed(4)}`)
-  return parts.join(' · ')
-}
-
-function renderGroupAndBotOverview(
-  groupMetrics: GroupTokenMetrics[],
-  botMetrics: BotTokenMetrics[],
-  attributionWarnings: string[],
-  snapshotAt: number | undefined,
-  isLoading: boolean
-) {
-  if (groupMetrics.length === 0 && botMetrics.length === 0 && attributionWarnings.length === 0) return null
-  return (
-    <Card
-      title="Group & Bot Token 概览"
-      description="按会话精确归因（Claude / Codex / Pi）；Antigravity 与缺失来源诚实标为盲区，绝不虚报"
-    >
-      <Stack gap="sm">
-        {attributionWarnings.length > 0 ? (
-          <Callout tone="warning" title={`归因降级提示 (${attributionWarnings.length})`}>
-            <Stack gap="xs">
-              {attributionWarnings.map((w, idx) => (
-                <Text key={`attr-warn-${idx}`} size="xs">{`• ${w}`}</Text>
-              ))}
-            </Stack>
-          </Callout>
-        ) : null}
-        {groupMetrics.length > 0 ? (
-          <Stack gap="xs">
-            <Text size="xs" weight="semibold" muted>按 Group 汇总</Text>
-            {groupMetrics.map((gm) => (
-              <Row key={gm.groupId} justify="between" align="center" wrap>
-                <Row gap="xs" align="center" wrap>
-                  <Text size="sm" weight="medium">{gm.groupName}</Text>
-                  <Badge tone={gm.blindSpotMembers > 0 ? 'warning' : 'success'}>
-                    {`覆盖 ${gm.attributedMembers}/${gm.totalMembers}`}
-                  </Badge>
-                  {gm.blindSpotMembers > 0 ? (
-                    <Badge tone="neutral">{`盲区 ${gm.blindSpotMembers}`}</Badge>
-                  ) : null}
-                </Row>
-                <Text size="xs" muted>
-                  {`总 Token ${formatNumber(gm.breakdown.totalTokens)} · 输入 ${formatNumber(gm.breakdown.inputTokens)} · 输出 ${formatNumber(gm.breakdown.outputTokens)}`}
-                </Text>
-              </Row>
-            ))}
-          </Stack>
-        ) : null}
-
-        {botMetrics.length > 0 ? (
-          <Stack gap="xs">
-            <Text size="xs" weight="semibold" muted>{`按 Bot 明细 (${botMetrics.length})`}</Text>
-            {botMetrics.map((bot) => (
-              <Stack key={bot.botId} gap="xs">
-                <Row justify="between" align="center" wrap>
-                  <Row gap="xs" align="center" wrap>
-                    <Text size="sm" weight="medium">{bot.botName}</Text>
-                    <Badge tone="neutral">{bot.runtime}</Badge>
-                    <Badge tone={confidenceTone(bot.confidence)}>
-                      {CONFIDENCE_LABELS[bot.confidence]}
-                    </Badge>
-                  </Row>
-                  <Text size="xs" muted>
-                    {bot.tokenDataAvailable
-                      ? `总 Token ${formatNumber(bot.breakdown.totalTokens)}`
-                      : '未上报 Token'}
-                  </Text>
-                </Row>
-                <Text size="xs" muted>{formatBotBreakdown(bot)}</Text>
-              </Stack>
-            ))}
-          </Stack>
-        ) : null}
-
-        <Row justify="between" align="center" wrap>
-          {snapshotAt && snapshotAt > 0 ? <RelativeTime at={snapshotAt} muted /> : <Text size="xs" muted>本地只读快照</Text>}
-          <Button size="xs" variant="outline" disabled={isLoading} onPress={() => void loadUsageMetrics()}>
-            刷新归因快照
-          </Button>
-        </Row>
-      </Stack>
-    </Card>
-  )
 }
 
 function l3StatusMessage(status: UsageMetrics['l3']['status']): string {
@@ -197,10 +125,26 @@ function l3StatusMessage(status: UsageMetrics['l3']['status']): string {
   }
 }
 
+function computeAvgCacheRatio(providers: readonly ProviderUsageSummary[]): number | null {
+  const valid = providers.filter(
+    (p) => p.cacheReadRatio !== null && Number.isFinite(p.cacheReadRatio)
+  )
+  if (valid.length === 0) return null
+  const totalWeight = valid.reduce((sum, p) => sum + Math.max(0, p.totalTokens), 0)
+  if (totalWeight > 0) {
+    return (
+      valid.reduce((sum, p) => sum + (p.cacheReadRatio ?? 0) * Math.max(0, p.totalTokens), 0) /
+      totalWeight
+    )
+  }
+  return valid.reduce((sum, p) => sum + (p.cacheReadRatio ?? 0), 0) / valid.length
+}
+
 function renderProviderCollapsible(summary: ProviderUsageSummary, label: string) {
   const status = summary.freshnessStatus
   const fallback = summary.freshnessSource === 'fileMtimeMs'
   const labelText = providerStatusLabel(summary)
+  const shortStatus = shortFreshnessLabels[status]
   const alert = isProviderAlert(summary)
   const time = (ms: number | null | undefined) => (ms == null ? '—' : new Date(ms).toLocaleString())
   const scanAgeMinutes =
@@ -208,27 +152,25 @@ function renderProviderCollapsible(summary: ProviderUsageSummary, label: string)
     (summary.freshnessAgeMs != null && summary.freshnessAgeMs >= 0
       ? Math.round(summary.freshnessAgeMs / 60000)
       : null)
-  const items = [
-    { label: '扫描开始', value: time(summary.lastScanStartedAt) },
-    { label: '扫描完成', value: time(summary.lastScanCompletedAt) },
+  const items: KeyValueItem[] = [
+    { label: '状态', value: labelText, tone: providerStatusTone(status) },
     { label: '扫描距今', value: formatScanAge(scanAgeMinutes) },
     ...(summary.sourceLatestMtimeMs != null
       ? [
           {
-            label: '源会话最近活动',
+            label: '源会话活动',
             value:
               summary.sourceNewerThanSnapshot && summary.sourceLagMinutes != null
-                ? `${time(summary.sourceLatestMtimeMs)}（领先快照 ${formatDurationMinutes(summary.sourceLagMinutes)}）`
+                ? `${time(summary.sourceLatestMtimeMs)}（领先 ${formatDurationMinutes(summary.sourceLagMinutes)}）`
                 : time(summary.sourceLatestMtimeMs)
           }
         ]
       : []),
-    { label: fallback ? '文件修改时间（回退依据）' : '文件修改时间', value: time(summary.fileMtimeMs) },
+    { label: fallback ? '文件时间(回退)' : '文件时间', value: time(summary.fileMtimeMs) },
     {
-      label: '全部覆盖',
+      label: '覆盖日期',
       value: summary.overallFirstDate ? `${summary.overallFirstDate} 至 ${summary.overallLastDate}` : '—'
     },
-    { label: '近窗有记录日期', value: summary.windowDates.join('、') || '—' },
     { label: '活跃天数', value: `${summary.activeDays} 天` },
     { label: '总 Token', value: formatNumber(summary.totalTokens) },
     { label: '输入 Token', value: formatNumber(summary.inputTokens) },
@@ -237,19 +179,19 @@ function renderProviderCollapsible(summary: ProviderUsageSummary, label: string)
     ...(summary.provider === 'claude'
       ? [
           {
-            label: '缓存写入（含 1h）',
+            label: '缓存写入',
             value:
               summary.cacheWrite1hTokens > 0
-                ? `${formatNumber(summary.cacheWriteTokens)}（1h: ${formatNumber(summary.cacheWrite1hTokens)}）`
+                ? `${formatNumber(summary.cacheWriteTokens)} (1h:${formatNumber(summary.cacheWrite1hTokens)})`
                 : formatNumber(summary.cacheWriteTokens)
           }
         ]
       : []),
     { label: summary.cacheRatioLabel, value: formatPercent(summary.cacheReadRatio) },
     ...(summary.provider === 'claude'
-      ? [{ label: '缓存复用率 (Orca)', value: formatPercent(summary.cacheReuseRatio) }]
+      ? [{ label: '缓存复用率', value: formatPercent(summary.cacheReuseRatio) }]
       : []),
-    { label: '轮次/事件数', value: formatNumber(summary.turnOrEventCount) }
+    { label: '轮次/事件', value: formatNumber(summary.turnOrEventCount) }
   ]
 
   const sectionKey = `metrics.provider.${summary.provider}`
@@ -258,14 +200,13 @@ function renderProviderCollapsible(summary: ProviderUsageSummary, label: string)
     : ''
   return (
     <Collapsible
-      title={label}
-      description={`${labelText} · 近 ${summary.daysWindow} 天 · 总 Token ${formatNumber(summary.totalTokens)}`}
+      title={`${label} · ${shortStatus} · ${formatCompactNumber(summary.totalTokens)}`}
       open={isSectionOpen(sectionKey, triggerKey)}
       onChange={(next) => setSectionOpen(sectionKey, next, triggerKey)}
     >
       <Stack gap="sm">
         <Callout tone={providerStatusTone(status)} title={labelText}>
-          <Text size="xs">{summary.note ?? '仅统计有记录的日期，缺日不补零。'}</Text>
+          <Text size="xs">{summary.note ?? '仅统计有记录日期，缺日不补零。'}</Text>
         </Callout>
         <KeyValue label={`${label} 统计`} items={items} />
       </Stack>
@@ -287,11 +228,42 @@ export function renderMetricsTab() {
           : [])
       ]
     : []
+
+  const groupMetrics = usage?.groupMetrics ?? []
+  const botMetrics = usage?.botMetrics ?? []
+  const attributionWarnings = usage?.attributionWarnings ?? []
+
+  const providerTotalTokens = providers.reduce((sum, p) => sum + p.summary.totalTokens, 0)
+  const botTotalTokens = botMetrics.reduce((sum, b) => sum + b.breakdown.totalTokens, 0)
+  const totalTokens = providerTotalTokens > 0 ? providerTotalTokens : botTotalTokens
+  const avgCache = computeAvgCacheRatio(providers.map((p) => p.summary))
+
+  const attributedBots = botMetrics.filter((b) => b.tokenDataAvailable).length
+  const coverageText =
+    botMetrics.length > 0
+      ? `${attributedBots}/${botMetrics.length}`
+      : usage?.providerCoverage?.available
+        ? `${usage.providerCoverage.coveredBots}/${usage.providerCoverage.totalActiveBots}`
+        : '—'
+  const hasBlindSpot =
+    (botMetrics.length > 0 && attributedBots < botMetrics.length) ||
+    Boolean(usage?.providerCoverage?.available && usage.providerCoverage.uncoveredBots > 0)
+
   const l3HasError = Boolean(usage && usage.l3.status !== 'ok' && usage.l3.status !== 'missing')
   const l3TriggerKey = usage && l3HasError ? usage.l3.status : ''
+  const l3KpiValue = !usage
+    ? '—'
+    : usage.l3.status === 'ok'
+      ? `${formatCompactNumber(usage.l3.savedChars)}字`
+      : usage.l3.status === 'missing'
+        ? '未建库'
+        : '异常'
+
+  const alertsTriggerKey =
+    attributionWarnings.length > 0 ? `attr:${attributionWarnings.join('|')}` : ''
 
   return (
-    <Stack gap="md">
+    <Stack gap="sm">
       {err ? (
         <Callout tone="danger" title="用量加载失败">
           <Stack gap="xs">
@@ -304,102 +276,133 @@ export function renderMetricsTab() {
       ) : null}
 
       {isLoading && !usage ? (
-        <Row gap="sm" align="center">
-          <Spinner label="正在加载用量数据" />
-          <Text muted size="sm">
-            正在聚合近 7 天用量...
-          </Text>
+        <Row gap="xs" align="center">
+          <Spinner label="加载用量" />
+          <Text muted size="xs">加载近 7 天用量...</Text>
         </Row>
       ) : !usage ? (
-        <EmptyState icon="bar-chart-3" title="暂无用量指标" description="点击刷新读取本地 Token 与缓存体检数据。" />
+        <EmptyState icon="bar-chart-3" title="暂无用量" description="点击刷新读取本地快照" />
       ) : (
-        <Stack gap="md">
-          {renderGroupAndBotOverview(
-            usage.groupMetrics ?? [],
-            usage.botMetrics ?? [],
-            usage.attributionWarnings ?? [],
-            usage.attributionSnapshotAt ?? usage.refreshedAt,
-            isLoading
+        <Stack gap="sm">
+          <KpiGrid
+            items={[
+              { label: '总 Token', value: formatCompactNumber(totalTokens) },
+              {
+                label: '平均缓存',
+                value: formatCompactPercent(avgCache),
+                tone: avgCache !== null && avgCache >= 0.7 ? 'success' : undefined
+              },
+              {
+                label: '精确覆盖',
+                value: coverageText,
+                tone: hasBlindSpot ? 'warning' : 'success'
+              },
+              {
+                label: '上下文省流',
+                value: l3KpiValue,
+                tone: l3HasError ? 'warning' : undefined
+              }
+            ]}
+          />
+
+          {groupMetrics.length > 0 ? (
+            <CompactSection title="群组用量">
+              <Stack gap="xs">
+                {groupMetrics.map((gm) => (
+                  <CompactRow
+                    key={gm.groupId}
+                    title={gm.groupName}
+                    right={
+                      <>
+                        <Text size="sm" weight="semibold">
+                          {formatCompactNumber(gm.breakdown.totalTokens)}
+                        </Text>
+                        <Badge tone={gm.blindSpotMembers > 0 ? 'warning' : 'success'}>
+                          {`${gm.attributedMembers}/${gm.totalMembers}`}
+                        </Badge>
+                      </>
+                    }
+                  />
+                ))}
+              </Stack>
+            </CompactSection>
+          ) : null}
+
+          {botMetrics.length > 0 ? (
+            <CompactSection title={`Bot 用量 (${botMetrics.length})`}>
+              <Stack gap="xs">
+                {botMetrics.map((bot) => {
+                  const botKey = `metrics.bot.${bot.botId}`
+                  const expanded = isSectionOpen(botKey)
+                  return (
+                    <Stack key={bot.botId} gap="xs">
+                      <CompactRow
+                        title={bot.botName}
+                        right={
+                          <>
+                            {bot.tokenDataAvailable ? (
+                              <Text size="sm" weight="semibold">
+                                {formatCompactNumber(bot.breakdown.totalTokens)}
+                              </Text>
+                            ) : (
+                              <Badge tone="neutral">未上报</Badge>
+                            )}
+                            <IconButton
+                              icon={expanded ? 'collapse' : 'expand'}
+                              label={`明细 ${bot.botName}`}
+                              tooltip={expanded ? '收起明细' : '查看构成与会话数'}
+                              variant="ghost"
+                              size="xs"
+                              onPress={() => setSectionOpen(botKey, !expanded)}
+                            />
+                          </>
+                        }
+                      />
+                      {expanded ? (
+                        <Box padding="sm" radius="sm" background="muted" gap="xs">
+                          <Row gap="xs" wrap>
+                            <Badge tone="neutral">{bot.runtime}</Badge>
+                            <Badge tone={confidenceTone(bot.confidence)}>
+                              {CONFIDENCE_LABELS[bot.confidence]}
+                            </Badge>
+                          </Row>
+                          <KeyValue label={`${bot.botName} 明细`} items={buildBotDetailItems(bot)} />
+                        </Box>
+                      ) : null}
+                    </Stack>
+                  )
+                })}
+              </Stack>
+            </CompactSection>
+          ) : (
+            <CompactSection title="Provider 概览">
+              <Stack gap="xs">
+                {providers.map(({ key, shortLabel, summary }) => (
+                  <CompactRow
+                    key={key}
+                    title={shortLabel}
+                    right={
+                      <>
+                        <Text size="sm" weight="semibold">
+                          {formatCompactNumber(summary.totalTokens)}
+                        </Text>
+                        <Badge tone={providerStatusTone(summary.freshnessStatus)}>
+                          {shortFreshnessLabels[summary.freshnessStatus]}
+                        </Badge>
+                      </>
+                    }
+                  />
+                ))}
+              </Stack>
+            </CompactSection>
           )}
 
-          <Card title="用量与健康结论" description="近 7 天本地快照摘要；详细指标与统计口径已折叠，异常自动展开">
-            <Stack gap="sm">
-              {providers.map(({ key, shortLabel, summary }) => (
-                <Row key={key} justify="between" align="center" wrap>
-                  <Row gap="xs" align="center" wrap>
-                    <Text size="sm" weight="medium">{shortLabel}</Text>
-                    <Badge tone={providerStatusTone(summary.freshnessStatus)}>
-                      {providerStatusLabel(summary)}
-                    </Badge>
-                  </Row>
-                  <Text size="xs" muted>
-                    {`总 Token ${formatNumber(summary.totalTokens)} · 缓存 ${formatPercent(summary.cacheReadRatio)}`}
-                  </Text>
-                </Row>
-              ))}
-
-              <Row justify="between" align="center" wrap>
-                <Text size="xs">
-                  {`全局 Skills：${usage.globalSkillsCount} · L3：${
-                    usage.l3.status === 'ok'
-                      ? `正文 ${formatNumber(usage.l3.totalChars)} · 指针净省 ${formatNumber(usage.l3.savedChars)} 字符`
-                      : l3StatusMessage(usage.l3.status)
-                  }`}
-                </Text>
-                <Badge tone={usage.globalSkillsWarning ? 'warning' : 'success'}>
-                  {usage.globalSkillsWarning
-                    ? `超出阈值 (>${usage.globalSkillsThreshold})`
-                    : `健康 (≤${usage.globalSkillsThreshold})`}
-                </Badge>
-              </Row>
-
-              <Row justify="between" align="center" wrap>
-                {usage.refreshedAt > 0 ? <RelativeTime at={usage.refreshedAt} muted /> : <Text size="xs" muted>本地只读快照</Text>}
-                {usage.globalSkillsWarning ? (
-                  <Button size="xs" onPress={() => set(activeTab, 'skills')}>
-                    前往 Skill 治理
-                  </Button>
-                ) : (
-                  <Button size="xs" variant="outline" disabled={isLoading} onPress={() => void loadUsageMetrics()}>
-                    刷新本地快照
-                  </Button>
-                )}
-              </Row>
-            </Stack>
-          </Card>
-
-          {usage.globalSkillsWarning ? (
-            <Callout tone="warning" title="建议精简全局 Skills">
-              <Text size="xs">
-                {`全局技能目录超过 ${usage.globalSkillsThreshold} 个会增加系统提示词体积并稀释缓存命中率，建议在「Skill 治理」中归档低频技能至 Vault 并按 Bot 角色投影。`}
-              </Text>
-            </Callout>
-          ) : null}
-
-          {l3HasError ? (
-            <Callout tone="warning" title="L3 只读快照异常">
-              <Text size="xs">{l3StatusMessage(usage.l3.status)}</Text>
-            </Callout>
-          ) : null}
-
-          {usage.providerCoverage?.available && usage.providerCoverage.uncoveredBots > 0 ? (
-            <Callout
-              tone="warning"
-              title={`Provider 覆盖盲区 · 已覆盖 ${usage.providerCoverage.coveredBots}/${usage.providerCoverage.totalActiveBots} 个活跃 Bot`}
-            >
-              <Text size="xs">
-                {`已覆盖：${usage.providerCoverage.coveredByProvider.map((p) => `${p.provider} ${p.count}`).join('、') || '无'}；未覆盖：${usage.providerCoverage.uncoveredByProvider.map((p) => `${p.provider} ${p.count}`).join('、')}（Orca 本地聚合文件不含这些运行时）。`}
-              </Text>
-            </Callout>
-          ) : null}
-
-          {renderProviderCollapsible(usage.claude, 'Claude 用量与缓存')}
-          {renderProviderCollapsible(usage.codex, 'Codex 用量与缓存')}
-          {usage.opencode?.available ? renderProviderCollapsible(usage.opencode, 'OpenCode 用量与缓存') : null}
+          {renderProviderCollapsible(usage.claude, 'Claude')}
+          {renderProviderCollapsible(usage.codex, 'Codex')}
+          {usage.opencode?.available ? renderProviderCollapsible(usage.opencode, 'OpenCode') : null}
 
           <Collapsible
-            title="L3 趋势、作者贡献与 SSOT 明细"
-            description="UTC 日历日 · upsert 现态，每篇仅计首次创建和最后变更（含新建）"
+            title="L3 省流趋势"
             open={isSectionOpen('metrics.l3', l3TriggerKey)}
             onChange={(next) => setSectionOpen('metrics.l3', next, l3TriggerKey)}
           >
@@ -409,11 +412,11 @@ export function renderMetricsTab() {
                   label="近 7 天"
                   items={usage.l3.days.map((d) => ({
                     label: d.day,
-                    value: `新增 ${d.created} · 变更 ${d.updated}`
+                    value: `+${d.created} / 改${d.updated}`
                   }))}
                 />
-                <Text size="sm">
-                  {`正文 ${formatNumber(usage.l3.totalChars)} · 指针净省 ${formatNumber(usage.l3.savedChars)} 字符（JS UTF-16）`}
+                <Text size="xs">
+                  {`正文 ${formatNumber(usage.l3.totalChars)} · 净省 ${formatNumber(usage.l3.savedChars)} 字`}
                 </Text>
                 <KeyValue
                   label="作者贡献"
@@ -425,7 +428,7 @@ export function renderMetricsTab() {
                 <Heading level={3}>当前 SSOT</Heading>
                 {usage.l3.ssots.map((s) => (
                   <Text key={s.scope} size="xs">
-                    {`${s.scope} · v${s.version} · ${new Date(s.updated_at).toISOString()}${s.goalMissing ? ' · 缺 goal' : ''}`}
+                    {`${s.scope} · v${s.version}${s.goalMissing ? ' · 缺 goal' : ''}`}
                   </Text>
                 ))}
               </Stack>
@@ -435,28 +438,70 @@ export function renderMetricsTab() {
           </Collapsible>
 
           <Collapsible
-            title="统计口径与覆盖说明"
-            description="本地聚合文件口径差异、Provider 覆盖范围与采集说明"
-            open={isSectionOpen('metrics.footnote')}
-            onChange={(next) => setSectionOpen('metrics.footnote', next)}
+            title={`口径与告警${attributionWarnings.length > 0 ? ` (${attributionWarnings.length})` : ''}`}
+            open={isSectionOpen('metrics.alerts', alertsTriggerKey)}
+            onChange={(next) => setSectionOpen('metrics.alerts', next, alertsTriggerKey)}
           >
-            <Stack gap="xs">
-              {usage.providerCoverage?.available && usage.providerCoverage.uncoveredBots === 0 ? (
+            <Stack gap="sm">
+              {attributionWarnings.length > 0 ? (
+                <Callout tone="warning" title={`归因告警 (${attributionWarnings.length})`}>
+                  <Stack gap="xs">
+                    {attributionWarnings.map((w, idx) => (
+                      <Text key={`attr-warn-${idx}`} size="xs">{`• ${w}`}</Text>
+                    ))}
+                  </Stack>
+                </Callout>
+              ) : null}
+
+              {usage.globalSkillsWarning ? (
+                <Callout tone="warning" title={`全局技能超阈值 (${usage.globalSkillsCount}/${usage.globalSkillsThreshold})`}>
+                  <Stack gap="xs">
+                    <Text size="xs">全局技能过多会稀释缓存命中率，建议归档低频技能至 Vault。</Text>
+                    <Button size="xs" variant="outline" onPress={() => set(activeTab, 'skills')}>
+                      前往技能
+                    </Button>
+                  </Stack>
+                </Callout>
+              ) : null}
+
+              {usage.providerCoverage?.available ? (
                 <Callout
-                  tone="success"
-                  title={`Provider 覆盖完整 · ${usage.providerCoverage.coveredBots}/${usage.providerCoverage.totalActiveBots} 个活跃 Bot`}
+                  tone={usage.providerCoverage.uncoveredBots > 0 ? 'warning' : 'success'}
+                  title={`Provider 覆盖 ${usage.providerCoverage.coveredBots}/${usage.providerCoverage.totalActiveBots}`}
                 >
                   <Text size="xs">
-                    {`已覆盖活跃运行时：${usage.providerCoverage.coveredByProvider.map((p) => `${p.provider} ${p.count}`).join('、') || '无'}。`}
+                    {`已覆盖：${usage.providerCoverage.coveredByProvider.map((p) => `${p.provider} ${p.count}`).join('、') || '无'}${
+                      usage.providerCoverage.uncoveredBots > 0
+                        ? `；未覆盖：${usage.providerCoverage.uncoveredByProvider.map((p) => `${p.provider} ${p.count}`).join('、')}`
+                        : ''
+                    }。`}
                   </Text>
                 </Callout>
               ) : null}
+
               <Text size="xs" muted>{`全局技能目录：${usage.skillsDir}`}</Text>
               <Text size="xs" muted>
-                Provider 聚合区读取本机全量 Orca 原生聚合文件（Claude / Codex / OpenCode），与 Orca 原生页默认 scope=orca 过滤及 Codex cachedInputTokens 包含口径可能存在差异；上方「Group &amp; Bot Token 概览」额外只读解析 Pi 会话 JSONL 的 message.usage 元数据（不读对话正文），Antigravity 因运行时未上报 Token 仍诚实标注盲区。刷新仅重读本地快照，请从 Orca 原生用量入口触发采集。
+                Provider 区读取全量 Orca 本地聚合文件（可能与原生 scope=orca 口径存在差异）；Bot 明细按会话精确归因并解析 Pi JSONL 用量元数据，Antigravity 未上报 Token 诚实标为盲区。
               </Text>
             </Stack>
           </Collapsible>
+
+          <Row justify="between" align="center" gap="xs">
+            {(usage.attributionSnapshotAt ?? usage.refreshedAt) > 0 ? (
+              <RelativeTime at={usage.attributionSnapshotAt ?? usage.refreshedAt} format="short" muted />
+            ) : (
+              <Text size="xs" muted>本地只读</Text>
+            )}
+            <Button
+              size="xs"
+              variant="outline"
+              tooltip="重新读取本地只读用量快照"
+              disabled={isLoading}
+              onPress={() => void loadUsageMetrics()}
+            >
+              刷新
+            </Button>
+          </Row>
         </Stack>
       )}
     </Stack>

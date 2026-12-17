@@ -1,7 +1,8 @@
-// Pure formatting, label lookup, and preview confirmation guards for panel tabs.
+// Pure formatting, compact narrow-screen labels, and preview confirmation guards for panel tabs.
 import type {
   BotComplianceItem,
   ProviderUsageSummary,
+  SkillCategory,
   SkillClearProjectionPreview,
   SkillProjectionPreview
 } from '../protocol'
@@ -11,9 +12,30 @@ export function formatNumber(n: number): string {
   return Math.round(n).toLocaleString('en-US')
 }
 
+export function formatCompactNumber(n: number): string {
+  if (!Number.isFinite(n)) return '0'
+  const sign = n < 0 ? '-' : ''
+  const abs = Math.abs(n)
+  if (abs >= 1_000_000_000) {
+    return `${sign}${(abs / 1_000_000_000).toFixed(abs >= 100_000_000_000 ? 0 : 1).replace(/\.0$/, '')}B`
+  }
+  if (abs >= 1_000_000) {
+    return `${sign}${(abs / 1_000_000).toFixed(abs >= 100_000_000 ? 0 : 1).replace(/\.0$/, '')}M`
+  }
+  if (abs >= 1_000) {
+    return `${sign}${(abs / 1_000).toFixed(abs >= 100_000 ? 0 : 1).replace(/\.0$/, '')}k`
+  }
+  return `${sign}${Math.round(abs)}`
+}
+
 export function formatPercent(ratio: number | null): string {
   if (ratio === null || !Number.isFinite(ratio)) return 'N/A'
   return `${(ratio * 100).toFixed(1)}%`
+}
+
+export function formatCompactPercent(ratio: number | null): string {
+  if (ratio === null || !Number.isFinite(ratio)) return '—'
+  return `${Math.round(ratio * 100)}%`
 }
 
 export function toErrorMessage(err: unknown): string {
@@ -93,4 +115,53 @@ export const mcpLabels: Record<BotComplianceItem['mcpStatus'], string> = {
 }
 export const l1Labels: Record<BotComplianceItem['l1Status'], string> = {
   matched: '受管且匹配', manual_only: '仅手动安装', drifted: '投影漂移', missing: '缺失', unknown: '未知'
+}
+
+export const shortFreshnessLabels: Record<ProviderUsageSummary['freshnessStatus'], string> = {
+  fresh: '新鲜',
+  source_newer_than_snapshot: '有新活',
+  stale_24h: '>24h',
+  stale_48h: '>48h',
+  scan_error: '扫描错',
+  scan_disabled: '已关闭',
+  missing: '无快照',
+  read_error: '读失败',
+  invalid_format: '格式错',
+  future_timestamp: '时间错',
+  no_recent_activity: '无活动'
+}
+
+export const SHORT_CATEGORY_LABELS: Record<SkillCategory, string> = {
+  'pstack-principle': '原则',
+  'pstack-workflow': '工作流',
+  'orca-bundled': '官方',
+  'bot-discipline': '纪律',
+  custom: '自定义'
+}
+
+export function shortMcpBadge(
+  mcpStatus: BotComplianceItem['mcpStatus'],
+  canMigrateToShim?: boolean
+): { tone: 'success' | 'warning' | 'danger'; label: string } {
+  if (mcpStatus === 'attached_current') {
+    return canMigrateToShim
+      ? { tone: 'warning', label: '待迁移' }
+      : { tone: 'success', label: 'MCP ✓' }
+  }
+  if (mcpStatus === 'attached_stale_version') return { tone: 'warning', label: '旧版MCP' }
+  if (mcpStatus === 'misconfigured') return { tone: 'danger', label: 'MCP异常' }
+  if (mcpStatus === 'missing') return { tone: 'warning', label: '缺MCP' }
+  return { tone: 'warning', label: 'MCP待查' }
+}
+
+export function shortL1Badge(
+  l1Status: BotComplianceItem['l1Status'],
+  disciplineOutdated?: boolean
+): { tone: 'success' | 'warning' | 'neutral'; label: string } {
+  if (l1Status === 'matched' && !disciplineOutdated) return { tone: 'success', label: 'L1 ✓' }
+  if (disciplineOutdated) return { tone: 'warning', label: 'L1待更' }
+  if (l1Status === 'missing') return { tone: 'warning', label: '缺L1' }
+  if (l1Status === 'drifted') return { tone: 'warning', label: 'L1漂移' }
+  if (l1Status === 'manual_only') return { tone: 'warning', label: 'L1手工' }
+  return { tone: 'neutral', label: 'L1未知' }
 }
