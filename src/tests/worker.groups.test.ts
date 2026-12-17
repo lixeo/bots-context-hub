@@ -5,7 +5,12 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { assert, test } from 'orca/testing'
 import { resolveShimPaths } from '../../mcp/shim-runtime.mjs'
-import { DISCIPLINE_SKILL_ID, resolveSkillPaths } from '../../mcp/skills-store.mjs'
+import {
+  applyBotProjection,
+  DISCIPLINE_SKILL_ID,
+  readBotManagedManifest,
+  resolveSkillPaths
+} from '../../mcp/skills-store.mjs'
 import type { ComplianceAudit, SkillGovernanceInventory } from '../protocol'
 import * as worker from '../worker'
 import { createTempRoot } from './helpers'
@@ -480,9 +485,10 @@ test('v0.6.0 Whole-group Dry-Run preview is strictly read-only and confirm appli
   assert.equal(fs.existsSync(path.join(devDir, 'skills', DISCIPLINE_SKILL_ID, 'SKILL.md')), false)
   assert.equal(fs.existsSync(resolveShimPaths(shimOpts).mcpShimPath), false)
 
+  const confirmOpts = { ...shimOpts, orcaAppDataDir: appDataDir, activeLookup }
   // Wrong groupId rejects with PREVIEW_STALE (and consumes/invalidates token -> re-preview for confirm)
   assert.throws(
-    () => worker.confirmGroupApplyAction({ groupId: 'grp-beta', planToken: preview.planToken! }, shimOpts),
+    () => worker.confirmGroupApplyAction({ groupId: 'grp-beta', planToken: preview.planToken! }, confirmOpts),
     (err: unknown) => err instanceof Error && (err as { code?: string }).code === 'PREVIEW_STALE'
   )
 
@@ -502,14 +508,21 @@ test('v0.6.0 Whole-group Dry-Run preview is strictly read-only and confirm appli
   )
   const confirmed = worker.confirmGroupApplyAction(
     { groupId: 'grp-alpha', planToken: preview2.planToken! },
-    shimOpts
+    confirmOpts
   )
 
   assert.equal(confirmed.dryRun, false)
   assert.equal(confirmed.vaultDisciplineUpdated, true)
+  assert.equal(confirmed.vaultErrorCode, null)
   assert.equal(confirmed.succeededCount, 1)
   assert.equal(confirmed.unchangedCount, 1)
   assert.equal(confirmed.failedCount, 0)
+
+  // Replay of already-consumed planToken MUST fail with PREVIEW_STALE
+  assert.throws(
+    () => worker.confirmGroupApplyAction({ groupId: 'grp-alpha', planToken: preview2.planToken! }, confirmOpts),
+    (err: unknown) => err instanceof Error && (err as { code?: string }).code === 'PREVIEW_STALE'
+  )
 
   const devRes = confirmed.results.find((r) => r.botId === 'bot-dev')
   assert.ok(devRes)
@@ -528,4 +541,200 @@ test('v0.6.0 Whole-group Dry-Run preview is strictly read-only and confirm appli
   assert.equal(fs.readFileSync(path.join(sharedDir, 'SOUL.md'), 'utf8'), '# Immutable SOUL bot-shared\n')
   assert.equal(fs.existsSync(path.join(soloDir, '.orca', 'bot-tools.json')), false)
   assert.equal(fs.existsSync(path.join(soloDir, 'skills', DISCIPLINE_SKILL_ID)), false)
+})
+
+test('Stage 2 B1/B2/B3 regressions: WAL zero -shm residue, incremental discipline preserves existing skills, TOCTOU drift block, and pure Vault PREVIEW_STALE error', async () => {
+  const root = createTempRoot()
+  const appDataDir = path.join(root, 'orca-appdata')
+  const botsDir = path.join(root, 'bots')
+  const vaultDir = path.join(root, 'vault')
+  const globalSkillsDir = path.join(root, 'global-skills')
+  const hubHomeDir = path.join(root, 'context-hub-home')
+  fs.mkdirSync(appDataDir, { recursive: true })
+  fs.mkdirSync(vaultDir, { recursive: true })
+  fs.mkdirSync(path.join(globalSkillsDir, 'interrogate'), { recursive: true })
+  fs.writeFileSync(
+    path.join(globalSkillsDir, 'interrogate', 'SKILL.md'),
+    '---\nname: interrogate\ndescription: Adversarial review skill\n---\n# Interrogate\n',
+    'utf8'
+  )
+
+  // B1: Create WAL-mode orchestration.db with uncheckpointed -wal and NO -shm file!
+  const orchPath = path.join(appDataDir, 'orchestration.db')
+  const orch = new DatabaseSync(orchPath)
+  orch.exec('PRAGMA journal_mode = WAL;')
+  orch.exec('CREATE TABLE bot_groups (id TEXT PRIMARY KEY, record TEXT NOT NULL); CREATE TABLE bot_group_sidebar (group_id TEXT PRIMARY KEY, sidebar_order INTEGER, latest TEXT);')
+  orch.prepare('INSERT INTO bot_groups VALUES (?, ?)').run(
+    'grp-wal',
+    JSON.stringify({
+      id: 'grp-wal',
+      name: 'WalGroup',
+      members: [
+        { botId: 'bot-rev', sessionId: 'bgm-wal-rev' },
+        { botId: 'bot-drift', sessionId: 'bgm-wal-drift' }
+      ]
+    })
+  )
+  // Keep WAL file present while closing without -shm (simulate WAL sidecar without -shm)
+  const walBackupPath = path.join(root, 'wal-copy')
+  fs.copyFileSync(`${orchPath}-wal`, walBackupPath)
+  orch.close()
+  fs.copyFileSync(walBackupPath, `${orchPath}-wal`)
+  fs.rmSync(`${orchPath}-shm`, { force: true })
+  assert.equal(fs.existsSync(`${orchPath}-wal`), true)
+  assert.equal(fs.existsSync(`${orchPath}-shm`), false)
+
+  // Seed bot-rev (already has managed 'interrogate' + profile 'reviewer') and bot-drift
+  const revDir = path.join(botsDir, 'rev')
+  const driftDir = path.join(botsDir, 'drift')
+  for (const [dir, id, name] of [
+    [revDir, 'bot-rev', 'RevBot'],
+    [driftDir, 'bot-drift', 'DriftBot']
+  ]) {
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'bot.json'), JSON.stringify({ id, name, agent: 'codex' }), 'utf8')
+    fs.writeFileSync(path.join(dir, 'SOUL.md'), `# Immutable SOUL ${id}\n`, 'utf8')
+  }
+  applyBotProjection('rev', ['interrogate'], 'reviewer', { botsDir, vaultDir, globalSkillsDir, expectedBotId: 'bot-rev' })
+  assert.equal(fs.existsSync(path.join(revDir, 'skills', 'interrogate', 'SKILL.md')), true)
+
+  const activeLookup = worker.queryActiveOrcaBots({
+    env: {
+      BOTS_CONTEXT_HUB_ACTIVE_BOTS: JSON.stringify([
+        { id: 'bot-rev', name: 'RevBot', agent: 'codex' },
+        { id: 'bot-drift', name: 'DriftBot', agent: 'codex' }
+      ])
+    }
+  })
+  const complianceAudit: ComplianceAudit = {
+    botsDirExists: true, activeBotCheckAvailable: true, totalBots: 2, activeBots: 2, compliantBots: 0,
+    bots: [
+      {
+        dirName: 'rev', botName: 'RevBot', botId: 'bot-rev', activeInOrca: true,
+        hasSoulFile: null, hasSoulDiscipline: null, hasSkillFile: false, compliant: false,
+        mcpStatus: 'attached_current', attachmentMode: 'shim', serviceName: 'bots-context-hub',
+        transport: 'stdio', matchesCurrent: true, issue: null, l1Status: 'missing',
+        canGenerateRegisterCommand: false, canMigrateToShim: false
+      },
+      {
+        dirName: 'drift', botName: 'DriftBot', botId: 'bot-drift', activeInOrca: true,
+        hasSoulFile: null, hasSoulDiscipline: null, hasSkillFile: false, compliant: false,
+        mcpStatus: 'missing', attachmentMode: 'none', serviceName: null,
+        transport: null, matchesCurrent: null, issue: null, l1Status: 'missing',
+        canGenerateRegisterCommand: true, canMigrateToShim: true
+      }
+    ],
+    canGenerateRegisterCommand: true, canGenerateWorkerCliCommand: true,
+    serverScriptReadable: true, workerCliReadable: true, nodeVersion: '24.21.0',
+    nodeMeetsRequirement: true, commandShellKind: 'posix', refreshedAt: Date.now()
+  }
+  const skillInventory: SkillGovernanceInventory = {
+    paths: { globalSkillsLabel: 'g', aliasDirLabels: [], vaultLabel: 'v', botsLabel: 'b' },
+    vaultManifestRevision: 0, pendingVaultOperations: [], retainedVaultSkills: [], tokenEstimateNote: '',
+    healthyLimit: 12, warnLimit: 30, healthStatus: 'healthy', globalCount: 1, vaultCount: 0,
+    globalEstimatedTokens: 10, vaultEstimatedTokens: 0, savedEstimatedTokens: 0,
+    categoryCounts: { 'pstack-principle': 0, 'pstack-workflow': 1, 'orca-bundled': 0, 'bot-discipline': 0, custom: 0 },
+    globalSkills: [], vaultSkills: [], profiles: { 'group-common': [DISCIPLINE_SKILL_ID], reviewer: [DISCIPLINE_SKILL_ID, 'interrogate'] },
+    activeBotCheckAvailable: true,
+    bots: [
+      {
+        botHandle: 'bh-rev', botName: 'RevBot', botId: 'bot-rev', dirName: 'rev', displayName: 'RevBot',
+        activeInOrca: true, profile: 'reviewer', expectedSkills: [], missingSources: [], profileStatus: 'complete',
+        pendingAction: null, canExitPending: false, retainedSkills: [], registeredManagedCount: 1,
+        manifestRevision: 1, managedSkills: [], manualSkills: []
+      },
+      {
+        botHandle: 'bh-drift', botName: 'DriftBot', botId: 'bot-drift', dirName: 'drift', displayName: 'DriftBot',
+        activeInOrca: true, profile: null, expectedSkills: [], missingSources: [], profileStatus: 'unassigned',
+        pendingAction: null, canExitPending: false, retainedSkills: [], registeredManagedCount: 0,
+        manifestRevision: 0, managedSkills: [], manualSkills: []
+      }
+    ],
+    refreshedAt: Date.now()
+  }
+
+  // B1 check: read-only preview MUST NOT create -shm in host appDataDir!
+  const shimOpts = { hubHomeDir, orcaUserDataDir: appDataDir }
+  const preview = await worker.previewGroupApplyAction(
+    { groupId: 'grp-wal' },
+    { ...shimOpts, orcaAppDataDir: appDataDir, botsDir, vaultDir, globalSkillsDir, activeLookup, complianceAudit, skillInventory }
+  )
+  assert.equal(fs.existsSync(`${orchPath}-shm`), false)
+  assert.ok(preview.planToken)
+
+  // Expired planToken MUST be rejected with PREVIEW_STALE
+  assert.throws(
+    () => worker.confirmGroupApplyAction(
+      { groupId: 'grp-wal', planToken: preview.planToken! },
+      { ...shimOpts, orcaAppDataDir: appDataDir, activeLookup, now: () => (preview.expiresAt ?? 0) + 1000 }
+    ),
+    (err: unknown) => err instanceof Error && (err as { code?: string }).code === 'PREVIEW_STALE'
+  )
+
+  // Re-preview, then remove bot-drift from orchestration.db BEFORE confirm (B3 TOCTOU!)
+  const preview2 = await worker.previewGroupApplyAction(
+    { groupId: 'grp-wal' },
+    { ...shimOpts, orcaAppDataDir: appDataDir, botsDir, vaultDir, globalSkillsDir, activeLookup, complianceAudit, skillInventory }
+  )
+  const mutateOrch = new DatabaseSync(orchPath)
+  mutateOrch.prepare('UPDATE bot_groups SET record = ? WHERE id = ?').run(
+    JSON.stringify({ id: 'grp-wal', name: 'WalGroup', members: [{ botId: 'bot-rev', sessionId: 'bgm-wal-rev' }] }),
+    'grp-wal'
+  )
+  mutateOrch.close()
+
+  const confirmRes = worker.confirmGroupApplyAction(
+    { groupId: 'grp-wal', planToken: preview2.planToken! },
+    { ...shimOpts, orcaAppDataDir: appDataDir, activeLookup }
+  )
+  // B2 verification: RevBot got discipline skill AND kept 'interrogate' + 'reviewer' profile 100% intact!
+  assert.equal(fs.existsSync(path.join(revDir, 'skills', DISCIPLINE_SKILL_ID, 'SKILL.md')), true)
+  assert.equal(fs.existsSync(path.join(revDir, 'skills', 'interrogate', 'SKILL.md')), true)
+  assert.equal(readBotManagedManifest(revDir).profile, 'reviewer')
+  // B3 TOCTOU verification: DriftBot was removed from group -> ZERO disk writes + explicit PREVIEW_STALE error!
+  assert.equal(fs.existsSync(path.join(driftDir, '.orca', 'bot-tools.json')), false)
+  const driftRes = confirmRes.results.find((r) => r.botId === 'bot-drift')
+  assert.equal(driftRes?.overallStatus, 'failed')
+  assert.equal(driftRes?.errorCode, 'PREVIEW_STALE')
+  assert.equal(confirmRes.succeededCount, 1)
+  assert.equal(confirmRes.failedCount, 1)
+
+  // B3 pure-Vault failure verification: all bots are already compliant (noop), only Vault needs update,
+  // then Vault manifest revision drifts before confirm -> MUST report vaultErrorCode='PREVIEW_STALE' & failedCount=1!
+  const vaultDir2 = path.join(root, 'vault-drift')
+  fs.mkdirSync(vaultDir2, { recursive: true })
+  const allCompliantAudit: ComplianceAudit = {
+    ...complianceAudit,
+    bots: [{ ...complianceAudit.bots[0], l1Status: 'matched' }]
+  }
+  const pureVaultPreview = await worker.previewGroupApplyAction(
+    { groupId: 'grp-wal' },
+    {
+      ...shimOpts,
+      orcaAppDataDir: appDataDir,
+      botsDir,
+      vaultDir: vaultDir2,
+      globalSkillsDir,
+      activeLookup,
+      complianceAudit: allCompliantAudit,
+      skillInventory
+    }
+  )
+  assert.equal(pureVaultPreview.vaultDisciplineNeedsUpdate, true)
+  assert.equal(pureVaultPreview.disciplineActionCount, 0)
+  assert.ok(pureVaultPreview.planToken)
+
+  // Bump vault-manifest.json revision before confirm
+  fs.writeFileSync(
+    path.join(vaultDir2, 'vault-manifest.json'),
+    JSON.stringify({ version: 1, revision: 99, archived: {} }),
+    'utf8'
+  )
+  const pureVaultConfirm = worker.confirmGroupApplyAction(
+    { groupId: 'grp-wal', planToken: pureVaultPreview.planToken! },
+    { ...shimOpts, orcaAppDataDir: appDataDir, activeLookup }
+  )
+  assert.equal(pureVaultConfirm.vaultDisciplineUpdated, false)
+  assert.equal(pureVaultConfirm.vaultErrorCode, 'PREVIEW_STALE')
+  assert.equal(pureVaultConfirm.failedCount, 1)
 })

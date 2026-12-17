@@ -3,7 +3,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { RPC_ACTIONS } from '../rpc-actions'
 import { buildHubOverview, readHubEntryDetail } from './hub-overview'
 import { buildGroupsOverview } from './groups'
-import { confirmGroupApplyAction, previewGroupApplyAction } from './group-apply'
+import { confirmGroupApplyAction, invalidateGroupPlanToken, previewGroupApplyAction } from './group-apply'
 import { buildUsageMetrics } from './usage'
 import { buildComplianceAudit, buildLocalCommands } from './compliance'
 import {
@@ -45,7 +45,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle(RPC_ACTIONS.COMPLIANCE_APPLY_MIGRATE, async (input) => applyMigrationAction(input))
   orca.panels.handle(RPC_ACTIONS.COMPLIANCE_ROLLBACK_MIGRATE, async (input) => rollbackMigrationAction(input))
   orca.panels.handle(RPC_ACTIONS.COMPLIANCE_SET_AUTO_MIGRATE_POLICY, async (input) => setAutoMigratePolicyAction(input))
-  orca.panels.handle(RPC_ACTIONS.SKILLS_INVALIDATE_PREVIEW, async (input) => ({ invalidated: !!takePreview(input?.previewToken) }))
+  orca.panels.handle(RPC_ACTIONS.SKILLS_INVALIDATE_PREVIEW, async (input) => ({
+    invalidated: Boolean(takePreview(input?.previewToken) || invalidateGroupPlanToken(input?.previewToken))
+  }))
   orca.panels.handle(RPC_ACTIONS.SKILLS_INVENTORY, async () => buildSkillGovernanceInventory())
   orca.panels.handle(RPC_ACTIONS.SKILLS_PREVIEW_REFRESH_DISCIPLINE, async () => previewRefreshDisciplineAction())
   orca.panels.handle(RPC_ACTIONS.SKILLS_APPLY_REFRESH_DISCIPLINE, async (input) => applyRefreshDisciplineAction(input))

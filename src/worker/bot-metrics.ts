@@ -11,6 +11,15 @@ import type {
   GroupTokenMetrics,
   TokenBreakdown
 } from '../protocol'
+import {
+  asNonNegNumber,
+  collectPiJsonlFiles,
+  normalizePathKey,
+  parsePiSessionUsageFile,
+  parseTimestampMs,
+  readAgyStepCounts,
+  readUsageSessionsArray
+} from './bot-metrics-sources'
 import { isRecord } from './compliance'
 import {
   openReadonlyOrcaDb,
@@ -21,9 +30,7 @@ import {
 } from './orca-db'
 import { queryActiveOrcaBots } from './orca-cli'
 
-const MAX_PI_FILES = 200
-const MAX_PI_FILE_BYTES = 16 * 1024 * 1024
-const MAX_AGY_DIRS = 32
+export { parsePiSessionUsageFile } from './bot-metrics-sources'
 
 export interface BotMetricsOptions {
   orcaAppDataDir?: string
@@ -32,6 +39,9 @@ export interface BotMetricsOptions {
   agySessionsDir?: string | null
   now?: Date
   activeLookup?: ReturnType<typeof queryActiveOrcaBots>
+  maxPiFiles?: number
+  maxPiFileBytes?: number
+  maxUsageJsonBytes?: number
 }
 
 export interface BotMetricsBundle {
@@ -48,17 +58,11 @@ interface SessionTarget {
   confidence: AttributionConfidence
 }
 
-interface PiFileUsage {
-  inputTokens: number
-  outputTokens: number
-  cacheReadTokens: number
-  cacheWriteTokens: number
-  reasoningTokens: number
-  totalTokens: number
-  costUsd: number | null
-  turnCount: number
-  lastTimestampMs: number | null
+interface PiHandleTarget extends SessionTarget {
+  nativeKey: string
 }
+
+const BLIND_SPOT_RUNTIMES = new Set(['antigravity', 'opencode', 'opencode-go'])
 
 function emptyBreakdown(): TokenBreakdown {
   return {
@@ -84,37 +88,14 @@ function addBreakdown(target: TokenBreakdown, delta: Partial<TokenBreakdown>): v
   }
 }
 
-function asNonNegNumber(val: unknown): number {
-  const n = Number(val)
-  return Number.isFinite(n) && n >= 0 ? n : 0
-}
-
-function parseTimestampMs(val: unknown): number | null {
-  if (typeof val === 'number' && Number.isFinite(val) && val > 0) return Math.trunc(val)
-  if (typeof val === 'string' && val.trim()) {
-    const ms = Date.parse(val)
-    if (Number.isFinite(ms) && ms > 0) return Math.trunc(ms)
-  }
-  return null
-}
-
-function normalizePathKey(raw: string): string {
-  const resolved = path.resolve(raw)
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
-}
-
-function isInsideRoot(rootReal: string, candidateReal: string): boolean {
-  const rel = path.relative(rootReal, candidateReal)
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
-}
-
 interface ProviderHandleIndex {
   claudeToTarget: Map<string, SessionTarget>
   codexToTarget: Map<string, SessionTarget>
-  piPathToTarget: Map<string, SessionTarget>
-  piBaseToTarget: Map<string, SessionTarget>
-  agyIdToTarget: Map<string, SessionTarget>
+  piPathToTarget: Map<string, PiHandleTarget>
+  piBaseCandidates: Map<string, PiHandleTarget[]>
+  agyIdToBotId: Map<string, string>
   botSessionCount: Map<string, number>
+  inferredRuntimeByBotId: Map<string, string>
 }
 
 function buildProviderHandleIndex(
@@ -126,12 +107,12 @@ function buildProviderHandleIndex(
 ): ProviderHandleIndex {
   const claudeToTarget = new Map<string, SessionTarget>()
   const codexToTarget = new Map<string, SessionTarget>()
-  const piPathToTarget = new Map<string, SessionTarget>()
-  const piBaseToTarget = new Map<string, SessionTarget>()
-  const agyIdToTarget = new Map<string, SessionTarget>()
+  const piPathToTarget = new Map<string, PiHandleTarget>()
+  const piBaseCandidates = new Map<string, PiHandleTarget[]>()
+  const agyIdToBotId = new Map<string, string>()
   const botSessionCount = new Map<string, number>()
+  const inferredRuntimeByBotId = new Map<string, string>()
 
-  // Build Orca sessionId -> { botId, groupIds[] }
   const orcaSessionToBot = new Map<string, { botId: string; groupIds: Set<string> }>()
   for (const group of groups) {
     for (const [sid, botId] of group.sessionToBotId.entries()) {
@@ -161,12 +142,19 @@ function buildProviderHandleIndex(
     warnings
   )
   if (!db) {
-    return { claudeToTarget, codexToTarget, piPathToTarget, piBaseToTarget, agyIdToTarget, botSessionCount }
+    return {
+      claudeToTarget,
+      codexToTarget,
+      piPathToTarget,
+      piBaseCandidates,
+      agyIdToBotId,
+      botSessionCount,
+      inferredRuntimeByBotId
+    }
   }
 
   try {
     // Strict privacy: parse ONLY provider, providerHandleChain handle IDs, and launchDirectory.
-    // NEVER read conversationName, providerConversationTitle, or any message/turn payload.
     for (const row of db.prepare('SELECT session_id, record_json FROM agent_session_records').iterate()) {
       const orcaSessionId = typeof row.session_id === 'string' ? row.session_id.trim() : ''
       const rawJson = typeof row.record_json === 'string' ? row.record_json : ''
@@ -194,6 +182,11 @@ function buildProviderHandleIndex(
       }
       if (!mapping) continue
 
+      const provider = typeof parsed.provider === 'string' ? parsed.provider.trim().toLowerCase() : ''
+      if (provider && !inferredRuntimeByBotId.has(mapping.botId)) {
+        inferredRuntimeByBotId.set(mapping.botId, provider)
+      }
+
       botSessionCount.set(mapping.botId, (botSessionCount.get(mapping.botId) ?? 0) + 1)
       const target: SessionTarget = {
         orcaSessionId,
@@ -202,7 +195,6 @@ function buildProviderHandleIndex(
         confidence
       }
 
-      const provider = typeof parsed.provider === 'string' ? parsed.provider.trim().toLowerCase() : ''
       const chain = Array.isArray(parsed.providerHandleChain) ? parsed.providerHandleChain : []
       for (const entry of chain) {
         if (!isRecord(entry) || !isRecord(entry.handle)) continue
@@ -221,10 +213,17 @@ function buildProviderHandleIndex(
           const isPi = provider === 'pi' || hProvider === 'pi' || hAgent === 'pi' || nativeId.endsWith('.jsonl')
           const isAgy = provider === 'antigravity' || hProvider === 'antigravity' || hAgent === 'antigravity'
           if (isPi) {
-            piPathToTarget.set(normalizePathKey(nativeId), target)
-            piBaseToTarget.set(path.basename(nativeId), target)
+            const nativeKey = normalizePathKey(nativeId)
+            const piTarget: PiHandleTarget = { ...target, nativeKey }
+            piPathToTarget.set(nativeKey, piTarget)
+            const base = path.basename(nativeId)
+            const list = piBaseCandidates.get(base) ?? []
+            if (!list.some((item) => item.nativeKey === nativeKey)) {
+              list.push(piTarget)
+              piBaseCandidates.set(base, list)
+            }
           } else if (isAgy) {
-            agyIdToTarget.set(nativeId, target)
+            agyIdToBotId.set(nativeId, target.botId)
           }
         }
       }
@@ -235,186 +234,14 @@ function buildProviderHandleIndex(
     db.close()
   }
 
-  return { claudeToTarget, codexToTarget, piPathToTarget, piBaseToTarget, agyIdToTarget, botSessionCount }
-}
-
-/**
- * Strictly parse ONLY `message.usage` numeric fields and `timestamp` from a Pi JSONL session file.
- * NEVER reads or retains message content, text, prompts, or replies.
- */
-export function parsePiSessionUsageFile(filePath: string): PiFileUsage | null {
-  let stat: fs.Stats
-  try {
-    stat = fs.lstatSync(filePath)
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.size === 0 || stat.size > MAX_PI_FILE_BYTES) {
-      return null
-    }
-  } catch {
-    return null
-  }
-
-  let content: string
-  try {
-    content = fs.readFileSync(filePath, 'utf8')
-  } catch {
-    return null
-  }
-
-  let inputTokens = 0
-  let outputTokens = 0
-  let cacheReadTokens = 0
-  let cacheWriteTokens = 0
-  let reasoningTokens = 0
-  let totalTokens = 0
-  let costUsd: number | null = null
-  let turnCount = 0
-  let lastTimestampMs: number | null = null
-
-  const lines = content.split(/\r?\n/)
-  for (const line of lines) {
-    if (!line || !line.includes('"usage"')) continue
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(line)
-    } catch {
-      continue
-    }
-    if (!isRecord(parsed) || !isRecord(parsed.message) || !isRecord(parsed.message.usage)) continue
-    const usage = parsed.message.usage
-    const inp = asNonNegNumber(usage.input)
-    const out = asNonNegNumber(usage.output)
-    const cRead = asNonNegNumber(usage.cacheRead)
-    const cWrite = asNonNegNumber(usage.cacheWrite)
-    const reas = asNonNegNumber(usage.reasoning)
-    const explicitTotal = asNonNegNumber(usage.totalTokens)
-    const rowTotal = explicitTotal > 0 ? explicitTotal : inp + out + cRead + cWrite + reas
-
-    inputTokens += inp
-    outputTokens += out
-    cacheReadTokens += cRead
-    cacheWriteTokens += cWrite
-    reasoningTokens += reas
-    totalTokens += rowTotal
-    turnCount += 1
-
-    if (isRecord(usage.cost)) {
-      const cTotal = asNonNegNumber(usage.cost.total)
-      if (cTotal > 0) costUsd = (costUsd ?? 0) + cTotal
-    } else if (typeof usage.cost === 'number' && Number.isFinite(usage.cost) && usage.cost >= 0) {
-      costUsd = (costUsd ?? 0) + usage.cost
-    }
-
-    const ts = parseTimestampMs(parsed.timestamp)
-    if (ts !== null && (lastTimestampMs === null || ts > lastTimestampMs)) {
-      lastTimestampMs = ts
-    }
-  }
-
-  if (turnCount === 0 && totalTokens === 0) return null
   return {
-    inputTokens,
-    outputTokens,
-    cacheReadTokens,
-    cacheWriteTokens,
-    reasoningTokens,
-    totalTokens,
-    costUsd,
-    turnCount,
-    lastTimestampMs
-  }
-}
-
-function collectPiJsonlFiles(piSessionsDir: string): string[] {
-  let rootReal: string
-  try {
-    const st = fs.lstatSync(piSessionsDir)
-    if (st.isSymbolicLink() || !st.isDirectory()) return []
-    rootReal = fs.realpathSync(piSessionsDir)
-  } catch {
-    return []
-  }
-
-  const files: string[] = []
-  const visit = (dir: string, depth: number): void => {
-    if (depth > 3 || files.length >= MAX_PI_FILES) return
-    let entries: fs.Dirent[]
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true })
-    } catch {
-      return
-    }
-    for (const entry of entries) {
-      if (files.length >= MAX_PI_FILES) return
-      if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue
-      const full = path.join(dir, entry.name)
-      if (entry.isDirectory()) {
-        visit(full, depth + 1)
-      } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-        try {
-          const real = fs.realpathSync(full)
-          if (isInsideRoot(rootReal, real)) files.push(real)
-        } catch {
-          // Skip unresolvable files.
-        }
-      }
-    }
-  }
-  visit(rootReal, 0)
-  return files
-}
-
-function readAgyStepCounts(
-  agySessionsDir: string | null,
-  agyIdToTarget: Map<string, SessionTarget>,
-  warnings: string[]
-): Map<string, number> {
-  const stepsByBotId = new Map<string, number>()
-  if (!agySessionsDir || agyIdToTarget.size === 0) return stepsByBotId
-  let subdirs: fs.Dirent[]
-  try {
-    subdirs = fs.readdirSync(agySessionsDir, { withFileTypes: true })
-  } catch {
-    return stepsByBotId
-  }
-
-  let visited = 0
-  for (const entry of subdirs) {
-    if (visited >= MAX_AGY_DIRS) break
-    if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith('.')) continue
-    const dbPath = path.join(agySessionsDir, entry.name, 'conversation_summaries.db')
-    const db = openReadonlyOrcaDb(dbPath, 'conversation_summaries.db', warnings)
-    if (!db) continue
-    visited += 1
-    try {
-      // Strict privacy: ONLY read conversation_id and numeric step_count; NEVER title/preview/raw_summary.
-      for (const row of db.prepare('SELECT conversation_id, step_count FROM conversation_summaries').iterate()) {
-        const cid = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : ''
-        if (!cid) continue
-        const target = agyIdToTarget.get(cid)
-        if (!target) continue
-        const steps = asNonNegNumber(row.step_count)
-        if (steps > 0) {
-          stepsByBotId.set(target.botId, (stepsByBotId.get(target.botId) ?? 0) + steps)
-        }
-      }
-    } catch {
-      // Optional table.
-    } finally {
-      db.close()
-    }
-  }
-  return stepsByBotId
-}
-
-function readUsageSessionsArray(filePath: string): Array<Record<string, unknown>> | null {
-  try {
-    const stat = fs.statSync(filePath, { throwIfNoEntry: false })
-    if (!stat || !stat.isFile()) return null
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown
-    if (!isRecord(parsed) || !Array.isArray(parsed.sessions)) return null
-    return parsed.sessions.filter((item): item is Record<string, unknown> => isRecord(item))
-  } catch {
-    return null
+    claudeToTarget,
+    codexToTarget,
+    piPathToTarget,
+    piBaseCandidates,
+    agyIdToBotId,
+    botSessionCount,
+    inferredRuntimeByBotId
   }
 }
 
@@ -438,7 +265,6 @@ export function buildBotAndGroupMetrics(options: BotMetricsOptions = {}): BotMet
   const activeLookup = options.activeLookup ?? queryActiveOrcaBots()
   const diskBots = readDiskBotsMeta(botsDir)
 
-  // Build canonical Bot catalog (active registry + disk bots + group members)
   interface BotAccum {
     botId: string
     botName: string
@@ -499,7 +325,12 @@ export function buildBotAndGroupMetrics(options: BotMetricsOptions = {}): BotMet
   const itemOwners = readItemSessionOwners(orcaAppDataDir, warnings)
   const index = buildProviderHandleIndex(orcaAppDataDir, rawGroups.groups, itemOwners, dirPathToBotId, warnings)
 
-  // Track group breakdowns directly from group-scoped sessions to prevent cross-Group double counting.
+  // N3: Backfill missing runtime from agent_session_records.provider when bot.json.agent & CLI are absent.
+  for (const [botId, provider] of index.inferredRuntimeByBotId.entries()) {
+    const bot = botsById.get(botId)
+    if (bot && bot.runtime === 'unknown') bot.runtime = provider
+  }
+
   const groupBreakdowns = new Map<string, TokenBreakdown>(
     rawGroups.groups.map((g) => [g.id, emptyBreakdown()])
   )
@@ -514,6 +345,9 @@ export function buildBotAndGroupMetrics(options: BotMetricsOptions = {}): BotMet
     lastTs: number | null
   ) => {
     const bot = ensureBot(target.botId)
+    // N3: Never accumulate tokens for blind-spot runtimes into botMetrics OR groupMetrics (consistent ledger).
+    if (BLIND_SPOT_RUNTIMES.has(bot.runtime)) return
+
     addBreakdown(bot.breakdown, delta)
     bot.matchedSessions += 1
     bot.turnCount += turns
@@ -531,7 +365,12 @@ export function buildBotAndGroupMetrics(options: BotMetricsOptions = {}): BotMet
   }
 
   // 1. Claude sessions attribution
-  const claudeSessions = readUsageSessionsArray(path.join(orcaAppDataDir, 'orca-claude-usage.json'))
+  const claudeSessions = readUsageSessionsArray(
+    path.join(orcaAppDataDir, 'orca-claude-usage.json'),
+    'orca-claude-usage.json',
+    warnings,
+    { maxBytes: options.maxUsageJsonBytes }
+  )
   if (claudeSessions) {
     for (const sess of claudeSessions) {
       const sid = typeof sess.sessionId === 'string' ? sess.sessionId.trim() : ''
@@ -548,21 +387,30 @@ export function buildBotAndGroupMetrics(options: BotMetricsOptions = {}): BotMet
       const out = asNonNegNumber(sess.totalOutputTokens)
       const cRead = asNonNegNumber(sess.totalCacheReadTokens)
       const cWrite = asNonNegNumber(sess.totalCacheWriteTokens)
-      const delta: TokenBreakdown = {
-        inputTokens: inp,
-        outputTokens: out,
-        cacheReadTokens: cRead,
-        cacheWriteTokens: cWrite,
-        reasoningTokens: 0,
-        totalTokens: inp + out + cRead + cWrite,
-        costUsd: null
-      }
-      recordSessionAttribution(target, delta, asNonNegNumber(sess.turnCount), parseTimestampMs(sess.lastTimestamp))
+      recordSessionAttribution(
+        target,
+        {
+          inputTokens: inp,
+          outputTokens: out,
+          cacheReadTokens: cRead,
+          cacheWriteTokens: cWrite,
+          reasoningTokens: 0,
+          totalTokens: inp + out + cRead + cWrite,
+          costUsd: null
+        },
+        asNonNegNumber(sess.turnCount),
+        parseTimestampMs(sess.lastTimestamp)
+      )
     }
   }
 
   // 2. Codex sessions attribution
-  const codexSessions = readUsageSessionsArray(path.join(orcaAppDataDir, 'orca-codex-usage.json'))
+  const codexSessions = readUsageSessionsArray(
+    path.join(orcaAppDataDir, 'orca-codex-usage.json'),
+    'orca-codex-usage.json',
+    warnings,
+    { maxBytes: options.maxUsageJsonBytes }
+  )
   if (codexSessions) {
     for (const sess of codexSessions) {
       const sid = typeof sess.sessionId === 'string' ? sess.sessionId.trim() : ''
@@ -574,46 +422,87 @@ export function buildBotAndGroupMetrics(options: BotMetricsOptions = {}): BotMet
       const cRead = asNonNegNumber(sess.totalCachedInputTokens)
       const reas = asNonNegNumber(sess.totalReasoningOutputTokens)
       const explicitTotal = asNonNegNumber(sess.totalTokens)
-      const delta: TokenBreakdown = {
-        inputTokens: inp,
-        outputTokens: out,
-        cacheReadTokens: cRead,
-        cacheWriteTokens: 0,
-        reasoningTokens: reas,
-        totalTokens: explicitTotal > 0 ? explicitTotal : inp + out,
-        costUsd: null
-      }
-      recordSessionAttribution(target, delta, asNonNegNumber(sess.eventCount), parseTimestampMs(sess.lastTimestamp))
+      recordSessionAttribution(
+        target,
+        {
+          inputTokens: inp,
+          outputTokens: out,
+          cacheReadTokens: cRead,
+          cacheWriteTokens: 0,
+          reasoningTokens: reas,
+          totalTokens: explicitTotal > 0 ? explicitTotal : inp + out,
+          costUsd: null
+        },
+        asNonNegNumber(sess.eventCount),
+        parseTimestampMs(sess.lastTimestamp)
+      )
     }
   }
 
-  // 3. Pi JSONL sessions attribution (usage metadata ONLY)
-  if (piSessionsDir && (index.piPathToTarget.size > 0 || index.piBaseToTarget.size > 0)) {
-    const piFiles = collectPiJsonlFiles(piSessionsDir)
+  // 3. Pi JSONL sessions attribution (B4: exact path first, strict unique basename fallback, per-nativeKey dedup)
+  if (piSessionsDir && (index.piPathToTarget.size > 0 || index.piBaseCandidates.size > 0)) {
+    const piFiles = collectPiJsonlFiles(piSessionsDir, warnings, { maxFiles: options.maxPiFiles })
+    const diskBaseCounts = new Map<string, number>()
+    for (const fp of piFiles) {
+      const base = path.basename(fp)
+      diskBaseCounts.set(base, (diskBaseCounts.get(base) ?? 0) + 1)
+    }
+
+    const matchedNativeKeys = new Set<string>()
+    const matchedFiles = new Set<string>()
+    const processPiMatch = (filePath: string, target: PiHandleTarget): void => {
+      if (matchedNativeKeys.has(target.nativeKey)) return
+      matchedNativeKeys.add(target.nativeKey)
+      matchedFiles.add(filePath)
+      const parsed = parsePiSessionUsageFile(filePath, warnings, { maxFileBytes: options.maxPiFileBytes })
+      if (!parsed) return
+      recordSessionAttribution(
+        target,
+        {
+          inputTokens: parsed.inputTokens,
+          outputTokens: parsed.outputTokens,
+          cacheReadTokens: parsed.cacheReadTokens,
+          cacheWriteTokens: parsed.cacheWriteTokens,
+          reasoningTokens: parsed.reasoningTokens,
+          totalTokens: parsed.totalTokens,
+          costUsd: parsed.costUsd
+        },
+        parsed.turnCount,
+        parsed.lastTimestampMs
+      )
+    }
+
+    // Pass 1: exact normalized path match (zero ambiguity, zero cross-directory double-counting).
     for (const filePath of piFiles) {
-      const target =
-        index.piPathToTarget.get(normalizePathKey(filePath)) ??
-        index.piBaseToTarget.get(path.basename(filePath))
-      if (!target) continue
-      const parsed = parsePiSessionUsageFile(filePath)
-      if (!parsed) continue
-      const delta: TokenBreakdown = {
-        inputTokens: parsed.inputTokens,
-        outputTokens: parsed.outputTokens,
-        cacheReadTokens: parsed.cacheReadTokens,
-        cacheWriteTokens: parsed.cacheWriteTokens,
-        reasoningTokens: parsed.reasoningTokens,
-        totalTokens: parsed.totalTokens,
-        costUsd: parsed.costUsd
+      const exact = index.piPathToTarget.get(normalizePathKey(filePath))
+      if (exact) processPiMatch(filePath, exact)
+    }
+
+    // Pass 2: basename fallback ONLY when strictly unique on disk AND strictly unique in handle index
+    // AND not already satisfied by Pass 1.
+    let skippedAmbiguousBase = false
+    for (const filePath of piFiles) {
+      if (matchedFiles.has(filePath)) continue
+      const base = path.basename(filePath)
+      const candidates = index.piBaseCandidates.get(base)
+      if (!candidates || candidates.length === 0) continue
+      const remaining = candidates.filter((c) => !matchedNativeKeys.has(c.nativeKey))
+      if (remaining.length === 0) continue
+      if (candidates.length === 1 && (diskBaseCounts.get(base) ?? 0) === 1) {
+        processPiMatch(filePath, remaining[0])
+      } else {
+        skippedAmbiguousBase = true
       }
-      recordSessionAttribution(target, delta, parsed.turnCount, parsed.lastTimestampMs)
+    }
+    if (skippedAmbiguousBase) {
+      warnings.push('检测到跨目录同名 Pi 会话文件冲突，已按精确路径去重并跳过歧义同名文件。')
     }
   }
 
   // 4. Optional Antigravity step counts (NEVER fabricates token counts)
-  const agyStepCounts = readAgyStepCounts(agySessionsDir, index.agyIdToTarget, warnings)
+  const agyStepCounts = readAgyStepCounts(agySessionsDir, index.agyIdToBotId, warnings)
   const opencodeFileExists = Boolean(
-    fs.statSync(path.join(orcaAppDataDir, 'orca-opencode-usage.json'), { throwIfNoEntry: false })?.isFile()
+    fs.lstatSync(path.join(orcaAppDataDir, 'orca-opencode-usage.json'), { throwIfNoEntry: false })?.isFile()
   )
 
   const botMetrics: BotTokenMetrics[] = [...botsById.values()].map((acc) => {
@@ -700,10 +589,14 @@ export function buildBotAndGroupMetrics(options: BotMetricsOptions = {}): BotMet
 
     for (const m of group.members) {
       const bm = botMetricById.get(m.botId)
-      const isCoveredInGroup = attributedSet.has(m.botId) || Boolean(bm?.tokenDataAvailable)
+      // N3: Symmetric per-Group coverage — count member as covered ONLY if it has attributed sessions in THIS Group.
+      const isCoveredInGroup = attributedSet.has(m.botId)
       if (!isCoveredInGroup) {
         blindSpotBotNames.push(bm?.botName ?? m.botId)
-        if (bm?.blindSpotReason) blindSpotReasonsSet.add(bm.blindSpotReason)
+        const reason =
+          bm?.blindSpotReason ??
+          (bm?.tokenDataAvailable ? '本群暂无已归因会话记录' : '尚未匹配到该 Bot 的本地会话用量')
+        blindSpotReasonsSet.add(reason)
       }
     }
 

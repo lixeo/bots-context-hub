@@ -291,6 +291,7 @@ export function resetOrcaCliCache(): void {
 export interface AuditOptions {
   runTools?: ToolsRunner
   serverPath?: string
+  skipSoulCheck?: boolean
 }
 
 export function readableScript(script: string): boolean {
@@ -477,9 +478,9 @@ export async function buildComplianceAudit(
       const diskHint = (activeInOrca || !activeLookup.available) && mcp.mcpStatus === 'unknown'
         && diskId && diskIdCounts.get(diskId) === 1 && hasPrivateConfig(botRoot, diskId)
       const l1Status = l1.get(JSON.stringify([dirName, diskId])) ?? 'unknown'
-      const soulText = readRegularFileText(path.join(botRoot, 'SOUL.md'))
-      const hasSoulFile = soulText !== null
-      const hasSoulDiscipline = soulText !== null && hasRealDisciplineHeading(soulText)
+      const soulText = options.skipSoulCheck ? null : readRegularFileText(path.join(botRoot, 'SOUL.md'))
+      const hasSoulFile = options.skipSoulCheck ? null : soulText !== null
+      const hasSoulDiscipline = options.skipSoulCheck ? null : (soulText !== null && hasRealDisciplineHeading(soulText))
 
       const skillText = readRegularFileText(
         path.join(botRoot, 'skills', 'bots-group-context-discipline', 'SKILL.md')

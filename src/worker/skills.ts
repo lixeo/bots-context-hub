@@ -55,11 +55,16 @@ import {
   type MaintenanceIntent
 } from './skill-preview'
 
-export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
-  resetActivePreview()
+export function buildSkillGovernanceInventory(options?: {
+  botsDir?: string
+  activeLookup?: ReturnType<typeof queryActiveOrcaBots>
+  preservePreview?: boolean
+}): SkillGovernanceInventory {
+  if (!options?.preservePreview) resetActivePreview()
   return runSanitizedSkillOp(() => {
-    const inv = scanSkillInventory()
-    const activeLookup = queryActiveOrcaBots()
+    const botsDir = options?.botsDir ?? resolveBotsDir()
+    const inv = scanSkillInventory({ botsDir })
+    const activeLookup = options?.activeLookup ?? queryActiveOrcaBots()
 
     // Detect duplicate bot.json ids across disk directories so ambiguous bots are never marked active/selectable
     const idCounts = new Map<string, number>()
@@ -136,7 +141,7 @@ export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
     try {
       const bundleDir = resolveBundledDisciplineDir()
       if (fs.existsSync(path.join(bundleDir, 'SKILL.md'))) {
-        const sync = inspectBundledDisciplineSync(bundleDir, { botsDir: resolveBotsDir() })
+        const sync = inspectBundledDisciplineSync(bundleDir, { botsDir })
         const activeIds = new Set(bots.filter((b) => b.activeInOrca).map((b) => b.botId))
         const activeOutdated = activeLookup.available
           ? sync.outdatedBots.filter((b) => b.botId && activeIds.has(b.botId))

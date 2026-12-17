@@ -475,7 +475,7 @@ export function refreshVaultDisciplineSkill(
 
 export function refreshBotDisciplineSkill(
   botDirName: string,
-  options?: SkillStoreOptions
+  options?: SkillStoreOptions & { allowInitialAdd?: boolean; fallbackProfile?: string | null }
 ): {
   updated: boolean
   botId: string | null
@@ -486,6 +486,11 @@ export function refreshBotDisciplineSkill(
   sha256: string | null
   packageSha256: string | null
 }
+
+export function ensureBotDisciplineSkill(
+  botDirName: string,
+  options?: SkillStoreOptions & { fallbackProfile?: string | null }
+): ReturnType<typeof refreshBotDisciplineSkill>
 
 export function getSkillContent(
   params: {

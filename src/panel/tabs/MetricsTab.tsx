@@ -102,16 +102,26 @@ function formatBotBreakdown(bot: BotTokenMetrics): string {
 function renderGroupAndBotOverview(
   groupMetrics: GroupTokenMetrics[],
   botMetrics: BotTokenMetrics[],
+  attributionWarnings: string[],
   snapshotAt: number | undefined,
   isLoading: boolean
 ) {
-  if (groupMetrics.length === 0 && botMetrics.length === 0) return null
+  if (groupMetrics.length === 0 && botMetrics.length === 0 && attributionWarnings.length === 0) return null
   return (
     <Card
       title="Group & Bot Token 概览"
       description="按会话精确归因（Claude / Codex / Pi）；Antigravity 与缺失来源诚实标为盲区，绝不虚报"
     >
       <Stack gap="sm">
+        {attributionWarnings.length > 0 ? (
+          <Callout tone="warning" title={`归因降级提示 (${attributionWarnings.length})`}>
+            <Stack gap="xs">
+              {attributionWarnings.map((w, idx) => (
+                <Text key={`attr-warn-${idx}`} size="xs">{`• ${w}`}</Text>
+              ))}
+            </Stack>
+          </Callout>
+        ) : null}
         {groupMetrics.length > 0 ? (
           <Stack gap="xs">
             <Text size="xs" weight="semibold" muted>按 Group 汇总</Text>
@@ -307,6 +317,7 @@ export function renderMetricsTab() {
           {renderGroupAndBotOverview(
             usage.groupMetrics ?? [],
             usage.botMetrics ?? [],
+            usage.attributionWarnings ?? [],
             usage.attributionSnapshotAt ?? usage.refreshedAt,
             isLoading
           )}
@@ -442,7 +453,7 @@ export function renderMetricsTab() {
               ) : null}
               <Text size="xs" muted>{`全局技能目录：${usage.skillsDir}`}</Text>
               <Text size="xs" muted>
-                本页读取本机全量本地聚合文件（Claude / Codex / OpenCode），与 Orca 原生页默认 scope=orca 过滤及 Codex cachedInputTokens 包含口径可能存在差异。Pi 1.10.0+ 支持 MCP 但与 Antigravity 均尚未纳入本地用量聚合；刷新仅重读本地快照，请从 Orca 原生用量入口触发采集。
+                Provider 聚合区读取本机全量 Orca 原生聚合文件（Claude / Codex / OpenCode），与 Orca 原生页默认 scope=orca 过滤及 Codex cachedInputTokens 包含口径可能存在差异；上方「Group &amp; Bot Token 概览」额外只读解析 Pi 会话 JSONL 的 message.usage 元数据（不读对话正文），Antigravity 因运行时未上报 Token 仍诚实标注盲区。刷新仅重读本地快照，请从 Orca 原生用量入口触发采集。
               </Text>
             </Stack>
           </Collapsible>

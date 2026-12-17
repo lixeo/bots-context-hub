@@ -5,9 +5,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { resolveShimPaths, type ShimPathOptions } from '../../mcp/shim-runtime.mjs'
 import {
-  applyBotProjection,
-  DISCIPLINE_SKILL_ID,
+  ensureBotDisciplineSkill,
   inspectBundledDisciplineSync,
+  readBotManagedManifest,
   refreshBotDisciplineSkill,
   refreshVaultDisciplineSkill,
   resolveSkillPaths,
@@ -20,6 +20,7 @@ import {
   prepareBotMigrationPlan,
   type MigrationPlan
 } from '../migration'
+import { resolveOrcaAppDataDir } from '../platform'
 import {
   resolveBotsDir,
   resolveBundledDisciplineDir,
@@ -34,6 +35,8 @@ import type {
 } from '../protocol'
 import { clearToolsCache, isRecord, localCommandSupport } from './compliance'
 import { buildGroupsOverview, type GroupsReadOptions } from './groups'
+import { queryActiveOrcaBots } from './orca-cli'
+import { readOrcaGroupsRaw } from './orca-db'
 import { toSanitizedSkillError } from './skill-preview'
 
 const GROUP_PLAN_TTL_MS = 5 * 60 * 1000
@@ -48,6 +51,7 @@ interface PlannedBotExecution {
   mcpAction: GroupApplyMemberPlan['mcpAction']
   disciplineAction: GroupApplyMemberPlan['disciplineAction']
   targetProfile: string | null
+  expectedManifestRevision: number | undefined
 }
 
 interface StoredGroupPlan {
@@ -55,6 +59,7 @@ interface StoredGroupPlan {
   groupId: string
   groupName: string
   expiresAt: number
+  orcaAppDataDir: string
   botsDir: string
   vaultDir?: string
   globalSkillsDir?: string
@@ -105,6 +110,7 @@ export async function previewGroupApplyAction(
     throw toSanitizedSkillError({ code: 'NOT_FOUND' })
   }
 
+  const orcaAppDataDir = options.orcaAppDataDir ?? resolveOrcaAppDataDir()
   const botsDir = options.botsDir ?? resolveBotsDir()
   const bundleDir = options.bundleDir ?? resolveBundledDisciplineDir()
   const skillOpts = buildSkillStoreOptions(options, botsDir)
@@ -133,7 +139,6 @@ export async function previewGroupApplyAction(
     }
   }
 
-  const groupIdByName = new Map(overview.groups.map((g) => [g.name, g.id]))
   const memberPlans: GroupApplyMemberPlan[] = []
   const executions: PlannedBotExecution[] = []
   const sharedMemberWarnings: GroupApplyPreview['sharedMemberWarnings'] = []
@@ -153,24 +158,27 @@ export async function previewGroupApplyAction(
       continue
     }
 
-    const sharedWithGroups = member.sharedGroupNames.map((otherName) => ({
-      groupId: groupIdByName.get(otherName) ?? otherName,
-      groupName: otherName
-    }))
+    const sharedWithGroups =
+      member.sharedGroups ??
+      overview.groups
+        .filter((g) => g.id !== group.id && g.members.some((m) => m.botId === member.botId))
+        .map((g) => ({ groupId: g.id, groupName: g.name }))
     if (sharedWithGroups.length > 0) {
       sharedMemberWarnings.push({
         botId: member.botId,
         botName: member.botName,
-        otherGroupNames: member.sharedGroupNames
+        otherGroupNames: sharedWithGroups.map((g) => g.groupName)
       })
     }
 
     let diskDirName = member.dirName
     let diskBotRoot: string | null = null
+    let expectedManifestRevision: number | undefined
     try {
       const disk = resolveUniqueBotDir(skillPaths, member.botId)
       diskDirName = disk.botDirName
       diskBotRoot = disk.botDir
+      expectedManifestRevision = readBotManagedManifest(disk.botDir).revision
     } catch {
       diskBotRoot = null
     }
@@ -281,7 +289,8 @@ export async function previewGroupApplyAction(
       mcpPlan,
       mcpAction,
       disciplineAction,
-      targetProfile: suggestedProfile
+      targetProfile: suggestedProfile,
+      expectedManifestRevision
     })
   }
 
@@ -298,6 +307,7 @@ export async function previewGroupApplyAction(
       groupId: group.id,
       groupName: group.name,
       expiresAt,
+      orcaAppDataDir,
       botsDir,
       vaultDir: options.vaultDir,
       globalSkillsDir: options.globalSkillsDir,
@@ -330,9 +340,15 @@ export async function previewGroupApplyAction(
   }
 }
 
+export interface GroupConfirmOptions extends ShimPathOptions {
+  now?: () => number
+  orcaAppDataDir?: string
+  activeLookup?: ReturnType<typeof queryActiveOrcaBots>
+}
+
 export function confirmGroupApplyAction(
   input: { groupId: string; planToken: string },
-  options: ShimPathOptions & { now?: () => number } = {}
+  options: GroupConfirmOptions = {}
 ): GroupApplyConfirmResult {
   const groupId = typeof input?.groupId === 'string' ? input.groupId.trim() : ''
   const planToken = typeof input?.planToken === 'string' ? input.planToken.trim() : ''
@@ -345,16 +361,41 @@ export function confirmGroupApplyAction(
   }
   activeGroupPlan = null
 
+  // B3 TOCTOU guard: re-read current orchestration.db group membership & active Bot registry BEFORE any writes.
+  const verifyWarnings: string[] = []
+  const liveGroups = readOrcaGroupsRaw(options.orcaAppDataDir ?? stored.orcaAppDataDir, verifyWarnings)
+  const currentGroup = liveGroups.groups.find((g) => g.id === stored.groupId)
+  if (!liveGroups.available || !currentGroup) {
+    throw toSanitizedSkillError({ code: 'PREVIEW_STALE' })
+  }
+  const currentMemberBotIds = new Set(currentGroup.members.map((m) => m.botId))
+  const liveActiveLookup = options.activeLookup ?? queryActiveOrcaBots()
+
+  const driftErrorByBotId = new Map<string, 'PREVIEW_STALE' | 'BOT_NOT_ACTIVE'>()
+  for (const exec of stored.executions) {
+    const hasPlannedWrite =
+      exec.mcpPlan !== null || exec.disciplineAction === 'refresh' || exec.disciplineAction === 'project'
+    if (!hasPlannedWrite) continue
+    if (!currentMemberBotIds.has(exec.botId)) {
+      driftErrorByBotId.set(exec.botId, 'PREVIEW_STALE')
+    } else if (!liveActiveLookup.available || !liveActiveLookup.byId.has(exec.botId)) {
+      driftErrorByBotId.set(exec.botId, 'BOT_NOT_ACTIVE')
+    }
+  }
+
   const skillOpts: SkillStoreOptions = { botsDir: stored.botsDir }
   if (stored.vaultDir) skillOpts.vaultDir = stored.vaultDir
   if (stored.globalSkillsDir) skillOpts.globalSkillsDir = stored.globalSkillsDir
   const skillPaths = resolveSkillPaths(skillOpts)
 
-  // Step 1: If Vault discipline source needs update, refresh it first via two-phase atomic Vault op.
+  // Step 1: If Vault discipline source needs update (or non-drifted bots need discipline), refresh Vault first.
   let vaultDisciplineUpdated = false
   let vaultErrorCode: string | null = null
   const needsAnyDiscipline =
-    stored.vaultNeedsUpdate || stored.executions.some((ex) => ex.disciplineAction === 'refresh' || ex.disciplineAction === 'project')
+    stored.vaultNeedsUpdate ||
+    stored.executions.some(
+      (ex) => !driftErrorByBotId.has(ex.botId) && (ex.disciplineAction === 'refresh' || ex.disciplineAction === 'project')
+    )
 
   if (needsAnyDiscipline && stored.bundledPackageSha256) {
     try {
@@ -369,8 +410,8 @@ export function confirmGroupApplyAction(
     }
   }
 
-  // Step 2: Materialize shims/pointer once before per-Bot MCP migration if needed.
-  const anyMcpWrites = stored.executions.some((ex) => ex.mcpPlan !== null)
+  // Step 2: Materialize shims/pointer once before per-Bot MCP migration if any non-drifted bot needs MCP writes.
+  const anyMcpWrites = stored.executions.some((ex) => !driftErrorByBotId.has(ex.botId) && ex.mcpPlan !== null)
   let shimErrorCode: string | null = null
   if (anyMcpWrites) {
     try {
@@ -391,6 +432,21 @@ export function confirmGroupApplyAction(
   let anyMcpCommitted = false
 
   for (const exec of stored.executions) {
+    const driftCode = driftErrorByBotId.get(exec.botId)
+    if (driftCode) {
+      failedCount += 1
+      results.push({
+        botId: exec.botId,
+        botName: exec.botName,
+        mcpStatus: 'skipped',
+        mcpTxId: null,
+        disciplineStatus: 'skipped',
+        overallStatus: 'failed',
+        errorCode: driftCode
+      })
+      continue
+    }
+
     let mcpStatus: GroupApplyBotResult['mcpStatus'] = 'unchanged'
     let mcpTxId: string | null = null
     let disciplineStatus: GroupApplyBotResult['disciplineStatus'] = 'unchanged'
@@ -439,13 +495,17 @@ export function confirmGroupApplyAction(
           } else if (exec.disciplineAction === 'refresh') {
             refreshBotDisciplineSkill(disk.botDirName, {
               ...skillOpts,
-              expectedBotId: exec.botId
+              expectedBotId: exec.botId,
+              expectedRevision: exec.expectedManifestRevision
             })
             disciplineStatus = 'refreshed'
           } else {
-            applyBotProjection(disk.botDirName, [DISCIPLINE_SKILL_ID], exec.targetProfile ?? 'group-common', {
+            // B2: incremental discipline addition ONLY — never wipes existing managed skills or profile.
+            ensureBotDisciplineSkill(disk.botDirName, {
               ...skillOpts,
-              expectedBotId: exec.botId
+              expectedBotId: exec.botId,
+              expectedRevision: exec.expectedManifestRevision,
+              fallbackProfile: exec.targetProfile ?? 'group-common'
             })
             disciplineStatus = 'projected'
           }
@@ -483,6 +543,11 @@ export function confirmGroupApplyAction(
     })
   }
 
+  // B3: Never silently swallow a pure Vault discipline refresh failure when no Bot needed discipline writes.
+  if (stored.vaultNeedsUpdate && vaultErrorCode && failedCount === 0) {
+    failedCount += 1
+  }
+
   if (anyMcpCommitted) {
     clearToolsCache()
   }
@@ -493,6 +558,7 @@ export function confirmGroupApplyAction(
     groupName: stored.groupName,
     transactionNotice: GROUP_APPLY_TRANSACTION_NOTICE,
     vaultDisciplineUpdated,
+    vaultErrorCode,
     succeededCount,
     unchangedCount,
     failedCount,

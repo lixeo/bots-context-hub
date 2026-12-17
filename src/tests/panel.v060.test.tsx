@@ -294,20 +294,41 @@ const usageV060: UsageMetrics = {
     }
   ],
   attributionSnapshotAt: 1796895000000,
-  attributionWarnings: [],
+  attributionWarnings: ['Pi 会话日志中检测到损坏 JSONL 行（跳过 1 行），其余记录已正常统计。'],
   refreshedAt: Date.now()
 }
 
 test('v0.6.0 Panel: Groups default first screen, group switching, preview auto-expand + manual collapse, advanced fold, per-Bot Token overview, Hub scope shortcut, and legacy compliance tab migration', async () => {
   const previewCalls: string[] = []
   const confirmCalls: Array<{ groupId: string; planToken: string }> = []
+  const invalidatedTokens: string[] = []
   const hubScopesRequested: Array<string | undefined> = []
+  let returnNoopPreview = false
 
   const host = mockHost({
     requests: {
       'groups.overview': () => groupsFixture,
       'groups.applyPreview': (input: { groupId: string }) => {
         previewCalls.push(input.groupId)
+        if (returnNoopPreview) {
+          return {
+            dryRun: true,
+            groupId: input.groupId,
+            groupName: 'AlphaTeam',
+            planToken: null,
+            expiresAt: null,
+            hasActionableChanges: false,
+            vaultDisciplineNeedsUpdate: false,
+            mcpActionCount: 0,
+            disciplineActionCount: 0,
+            profileHintCount: 1,
+            memberPlans: [],
+            sharedMemberWarnings: [],
+            remoteReadOnlyMembers: [],
+            skippedInactiveMembers: [],
+            transactionNotice: '单 Bot 原子，跨 Bot 逐项回报；绝不修改 SOUL.md。'
+          } satisfies GroupApplyPreview
+        }
         return {
           dryRun: true,
           groupId: input.groupId,
@@ -348,6 +369,7 @@ test('v0.6.0 Panel: Groups default first screen, group switching, preview auto-e
           groupName: 'AlphaTeam',
           transactionNotice: '单 Bot 原子，跨 Bot 逐项回报；绝不修改 SOUL.md。',
           vaultDisciplineUpdated: true,
+          vaultErrorCode: null,
           succeededCount: 1,
           unchangedCount: 0,
           failedCount: 0,
@@ -387,7 +409,11 @@ test('v0.6.0 Panel: Groups default first screen, group switching, preview auto-e
       'hub.entryDetail': (input: { handle: string }) => makeDetail(input.handle),
       'metrics.usage': () => usageV060,
       'compliance.audit': () => complianceFixture,
-      'skills.inventory': () => emptySkillsFixture
+      'skills.inventory': () => emptySkillsFixture,
+      'skills.invalidatePreview': (input: { previewToken: string }) => {
+        invalidatedTokens.push(input.previewToken)
+        return { invalidated: true }
+      }
     }
   })
 
@@ -422,6 +448,24 @@ test('v0.6.0 Panel: Groups default first screen, group switching, preview auto-e
   assert.deepEqual(confirmCalls, [{ groupId: 'grp-alpha', planToken: 'grp-plan-tok-1' }])
   assert.ok(view.find({ type: 'Callout', text: /整组执行回执/ }))
 
+  // 2b. N2 noop preview collapse -> cancel -> re-preview MUST auto-expand via monotonic sequence!
+  returnNoopPreview = true
+  await view.press({ type: 'Button', text: '整组规则对齐预览' })
+  assert.ok(view.find({ type: 'Button', text: '取消预览' }))
+  await view.toggle({ type: 'Collapsible', label: /Dry-Run 整组对齐预览/ })
+  assert.equal(view.find({ type: 'Button', text: '取消预览' }), null)
+  await view.toggle({ type: 'Collapsible', label: /Dry-Run 整组对齐预览/ })
+  await view.press({ type: 'Button', text: '取消预览' })
+  await view.press({ type: 'Button', text: '整组规则对齐预览' })
+  assert.ok(view.find({ type: 'Button', text: '取消预览' }))
+  await view.press({ type: 'Button', text: '取消预览' })
+  returnNoopPreview = false
+
+  // 2c. N5 cancel revokes active planToken via skills.invalidatePreview
+  await view.press({ type: 'Button', text: '整组规则对齐预览' })
+  await view.press({ type: 'Button', text: '取消预览' })
+  assert.ok(invalidatedTokens.includes('grp-plan-tok-1'))
+
   // 3. Switch to BetaTeam (all compliant) -> CTA switches to "已合规 · 刷新"
   await view.press({ type: 'ListItem', label: 'BetaTeam' })
   assert.ok(view.find({ type: 'Button', text: '已合规 · 刷新' }))
@@ -433,8 +477,9 @@ test('v0.6.0 Panel: Groups default first screen, group switching, preview auto-e
   assert.ok(view.find({ type: 'Text', text: 'SoloBot' }))
   assert.ok(view.find({ type: 'Card', text: /规范与接入总览/ }))
 
-  // 5. Switch to MetricsTab -> first screen leads with Group & Bot Token overview + honest Antigravity blind spot
+  // 5. Switch to MetricsTab -> first screen leads with Group & Bot Token overview + attributionWarnings (N1) + honest blind spot
   await view.select({ label: 'Context Hub 视图' }, 'metrics')
+  assert.ok(view.find({ type: 'Callout', text: /归因降级提示/ }))
   assert.ok(view.find({ type: 'Text', text: /按 Group 汇总/ }))
   assert.ok(view.find({ type: 'Badge', text: '覆盖 1/2' }))
   assert.ok(view.find({ type: 'Badge', text: '盲区 1' }))

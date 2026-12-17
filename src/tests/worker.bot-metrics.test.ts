@@ -311,3 +311,100 @@ test('v0.6.0 Bot & Group Token attribution: Claude/Codex/Pi exact attribution, A
   assert.ok(!serialized.includes('private-pi-sessions'))
   assert.ok(!serialized.includes(root))
 })
+
+test('Stage 2 B4 & N3 regressions: Pi same-basename zero double-count, oversized/corrupt/truncated sanitized warnings, symmetric Group coverage, and provider runtime backfill', () => {
+  const root = createTempRoot()
+  const appDataDir = path.join(root, 'secret-appdata')
+  const botsDir = path.join(root, 'secret-bots')
+  const piDir = path.join(root, 'secret-pi')
+  fs.mkdirSync(appDataDir, { recursive: true })
+  fs.mkdirSync(path.join(botsDir, 'pi-only'), { recursive: true })
+  fs.mkdirSync(path.join(piDir, 'dir-a'), { recursive: true })
+  fs.mkdirSync(path.join(piDir, 'dir-b'), { recursive: true })
+
+  // Bot missing `agent` field in bot.json -> runtime must backfill from agent_session_records.provider ('pi')!
+  fs.writeFileSync(path.join(botsDir, 'pi-only', 'bot.json'), JSON.stringify({ id: 'bot-pi-1', name: 'PiNoAgent' }), 'utf8')
+
+  const orch = new DatabaseSync(path.join(appDataDir, 'orchestration.db'))
+  orch.exec('CREATE TABLE bot_groups (id TEXT PRIMARY KEY, record TEXT NOT NULL); CREATE TABLE bot_group_sidebar (group_id TEXT PRIMARY KEY, sidebar_order INTEGER, latest TEXT);')
+  orch.prepare('INSERT INTO bot_groups VALUES (?, ?)').run(
+    'grp-a',
+    JSON.stringify({ id: 'grp-a', name: 'GroupA', members: [{ botId: 'bot-pi-1', sessionId: 'orca-pi-a' }] })
+  )
+  // Shared bot in GroupB has ZERO sessions in GroupB -> N3 requires GroupB attributedMembers === 0!
+  orch.prepare('INSERT INTO bot_groups VALUES (?, ?)').run(
+    'grp-b',
+    JSON.stringify({ id: 'grp-b', name: 'GroupB', members: [{ botId: 'bot-pi-1', sessionId: 'orca-pi-b-idle' }] })
+  )
+  orch.close()
+
+  // Two Pi files with the EXACT same basename in different subdirectories!
+  const realPiFile = path.join(piDir, 'dir-a', 'same-name.jsonl')
+  const duplicateBaseFile = path.join(piDir, 'dir-b', 'same-name.jsonl')
+  const usageLine = JSON.stringify({
+    type: 'message',
+    timestamp: '2026-12-16T02:00:00.000Z',
+    message: { content: 'SECRET_PI_BODY', usage: { input: 100, output: 50, totalTokens: 150 } }
+  })
+  // Include 1 corrupt line in realPiFile to verify corrupt-line warning!
+  fs.writeFileSync(realPiFile, `${usageLine}\n{"message":{"usage":BROKEN\n`, 'utf8')
+  fs.writeFileSync(duplicateBaseFile, `${usageLine}\n`, 'utf8')
+
+  // Corrupt orca-claude-usage.json -> must produce sanitized warning
+  fs.writeFileSync(path.join(appDataDir, 'orca-claude-usage.json'), '{not-valid-json', 'utf8')
+
+  const asd = new DatabaseSync(path.join(appDataDir, 'agent-session-domain.db'))
+  asd.exec('CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL);')
+  asd.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+    'orca-pi-a',
+    JSON.stringify({ provider: 'pi', providerHandleChain: [{ handle: { agent: 'pi', nativeId: realPiFile } }] })
+  )
+  asd.close()
+
+  const emptyActive = worker.queryActiveOrcaBots({ env: { BOTS_CONTEXT_HUB_ACTIVE_BOTS: '[]' } })
+  const bundle = worker.buildBotAndGroupMetrics({
+    orcaAppDataDir: appDataDir,
+    botsDir,
+    piSessionsDir: piDir,
+    agySessionsDir: null,
+    now: new Date('2026-12-16T05:00:00.000Z'),
+    activeLookup: emptyActive
+  })
+
+  // B4: Exact path match ONLY -> 150 tokens (NOT 300!), matchedSessions === 1!
+  const piBot = bundle.botMetrics.find((b) => b.botId === 'bot-pi-1')
+  assert.ok(piBot)
+  assert.equal(piBot.runtime, 'pi') // N3 runtime backfilled from agent_session_records.provider!
+  assert.equal(piBot.matchedSessions, 1)
+  assert.equal(piBot.breakdown.totalTokens, 150)
+
+  // N3: GroupA has 1/1 attributed; GroupB has 0/1 attributed (symmetric!)
+  const grpA = bundle.groupMetrics.find((g) => g.groupId === 'grp-a')
+  const grpB = bundle.groupMetrics.find((g) => g.groupId === 'grp-b')
+  assert.equal(grpA?.attributedMembers, 1)
+  assert.equal(grpA?.breakdown.totalTokens, 150)
+  assert.equal(grpB?.attributedMembers, 0)
+  assert.equal(grpB?.coverageRatio, 0)
+  assert.equal(grpB?.breakdown.totalTokens, 0)
+
+  // B4 warnings: corrupt JSONL line + corrupt usage JSON reported with ZERO private path leaks!
+  assert.ok(bundle.attributionWarnings.some((w) => /损坏 JSONL/.test(w)))
+  assert.ok(bundle.attributionWarnings.some((w) => /orca-claude-usage\.json/.test(w)))
+  assert.ok(!JSON.stringify(bundle).includes(root))
+  assert.ok(!JSON.stringify(bundle).includes('SECRET_'))
+
+  // B4 oversized Pi file & maxPiFiles truncation produce explicit sanitized warnings
+  const bundleLimited = worker.buildBotAndGroupMetrics({
+    orcaAppDataDir: appDataDir,
+    botsDir,
+    piSessionsDir: piDir,
+    agySessionsDir: null,
+    now: new Date('2026-12-16T05:00:00.000Z'),
+    activeLookup: emptyActive,
+    maxPiFiles: 1,
+    maxPiFileBytes: 10
+  })
+  assert.ok(bundleLimited.attributionWarnings.some((w) => /扫描上限/.test(w)))
+  assert.ok(bundleLimited.attributionWarnings.some((w) => /上限/.test(w)))
+  assert.ok(!JSON.stringify(bundleLimited).includes(root))
+})

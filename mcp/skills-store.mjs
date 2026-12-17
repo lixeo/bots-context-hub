@@ -79,6 +79,7 @@ export {
 } from './skills/content.mjs'
 
 export {
+  ensureBotDisciplineSkill,
   inspectBundledDisciplineSync,
   refreshBotDisciplineSkill,
   refreshVaultDisciplineSkill

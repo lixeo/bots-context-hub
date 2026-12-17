@@ -1,7 +1,8 @@
 // Shared read-only Orca SQLite and bot.json metadata readers (zero message text / SOUL / MEMORY / secret reads).
 import fs from 'node:fs'
 import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync } from 'node:sqlite'
+import { openReadonlyDatabase } from '../../mcp/store.mjs'
 import { readRegularFileText } from '../plugin-paths'
 import type { GroupRemoteMemberInfo } from '../protocol'
 import { isRecord } from './compliance'
@@ -46,17 +47,38 @@ export function asFiniteNumber(val: unknown): number | null {
   return null
 }
 
+function formatSnapshotWarning(label: string, err: unknown): string {
+  const code = isRecord(err) && typeof err.code === 'string' ? err.code : ''
+  if (code === 'DB_TOO_LARGE') return `${label} 超出 256 MiB 只读快照预算，已安全降级。`
+  if (code === 'DB_SIDECAR') return `${label} 存在异常 WAL 或侧车文件，已安全降级。`
+  if (code === 'ROLLBACK_JOURNAL_ACTIVE' || code === 'SNAPSHOT_BUSY' || code === 'DB_UNSTABLE') {
+    return `${label} 正在写入或暂不稳定，未取得只读快照，请稍后刷新。`
+  }
+  if (code === 'SNAPSHOT_UNSUPPORTED') return `${label} 非 WAL 快照需要 Node 24+ 内置 node:sqlite，已安全降级。`
+  return `只读快照打开 ${label} 失败（可能损坏、被锁定或权限受限），已安全降级。`
+}
+
 export function openReadonlyOrcaDb(
   dbPath: string,
   label: string,
   warnings: string[]
 ): DatabaseSync | null {
+  let stat: fs.Stats | undefined
   try {
-    const stat = fs.statSync(dbPath, { throwIfNoEntry: false })
-    if (!stat || !stat.isFile()) return null
-    return new DatabaseSync(dbPath, { readOnly: true })
+    stat = fs.lstatSync(dbPath, { throwIfNoEntry: false })
   } catch {
-    warnings.push(`只读打开 ${label} 失败（可能被锁定或权限受限），已安全降级。`)
+    warnings.push(`无法探测 ${label} 文件状态，已安全降级。`)
+    return null
+  }
+  if (!stat) return null
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    warnings.push(`${label} 为符号链接或非普通文件，已跳过只读读取。`)
+    return null
+  }
+  try {
+    return openReadonlyDatabase(dbPath)
+  } catch (err) {
+    warnings.push(formatSnapshotWarning(label, err))
     return null
   }
 }

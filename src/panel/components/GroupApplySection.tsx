@@ -11,6 +11,7 @@ import {
   groupApplyBusy,
   groupApplyError,
   groupApplyNotice,
+  groupPreviewSeqAtom,
   isSectionOpen,
   pendingGroupApplyPreview,
   setSectionOpen
@@ -41,6 +42,7 @@ function formatMemberPlanLine(plan: GroupApplyMemberPlan): string {
 
 export function renderGroupApplySection(group: GroupSummary) {
   const preview = read(pendingGroupApplyPreview)
+  const previewSeq = read(groupPreviewSeqAtom)
   const busy = read(groupApplyBusy)
   const applyErr = read(groupApplyError)
   const notice = read(groupApplyNotice)
@@ -58,7 +60,7 @@ export function renderGroupApplySection(group: GroupSummary) {
   const previewTriggerKey = activePreview
     ? activePreview.planToken
       ? `plan:${activePreview.planToken}`
-      : `noop:${activePreview.groupId}:${activePreview.profileHintCount}`
+      : `noop:${activePreview.groupId}:${previewSeq}`
     : ''
 
   return (
@@ -105,7 +107,7 @@ export function renderGroupApplySection(group: GroupSummary) {
       ) : null}
 
       {notice ? (
-        <Callout tone={notice.warning ? 'warning' : 'success'} title="整组执行回执">
+        <Callout tone={notice.tone} title="整组执行回执">
           <Stack gap="xs">
             <Text size="xs">{notice.message}</Text>
             {notice.details.map((line, idx) => (

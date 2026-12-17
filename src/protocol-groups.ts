@@ -67,6 +67,7 @@ export interface GroupMemberInfo {
   missingSources: string[]
   sharedGroupCount: number
   sharedGroupNames: string[]
+  sharedGroups?: Array<{ groupId: string; groupName: string }>
   activity: GroupMemberActivity
 }
 
@@ -205,6 +206,7 @@ export interface GroupApplyConfirmResult {
   groupName: string
   transactionNotice: string
   vaultDisciplineUpdated: boolean
+  vaultErrorCode: string | null
   succeededCount: number
   unchangedCount: number
   failedCount: number

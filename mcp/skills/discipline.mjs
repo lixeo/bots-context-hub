@@ -260,10 +260,10 @@ export function refreshVaultDisciplineSkill(bundleSkillDir, options = {}) {
 }
 
 /**
- * Atomically refresh ONLY the already-managed bots-group-context-discipline skill on a single Bot.
+ * Atomically refresh (or incrementally add when `allowInitialAdd: true`) ONLY
+ * `bots-group-context-discipline` on a single Bot.
  * Uses the Bot exclusive lock, transaction journal, and commitBotData so that the Bot's existing
- * profile (including profile: null custom projections), all other managed/manual skills, and SOUL.md
- * remain byte-for-byte untouched.
+ * profile, ALL other managed/manual skills, and SOUL.md remain byte-for-byte untouched.
  */
 export function refreshBotDisciplineSkill(botDirName, options = {}) {
   const paths = resolveSkillPaths(options)
@@ -310,7 +310,12 @@ export function refreshBotDisciplineSkill(botDirName, options = {}) {
       }
     }
 
-    if (!hasOwn(manifest.skills, DISCIPLINE_SKILL_ID)) {
+    if (options.expectedRevision !== undefined && manifest.revision !== options.expectedRevision) {
+      throw createStoreError('PREVIEW_STALE', 'Bot managed skill manifest revision changed since preview')
+    }
+
+    const alreadyManaged = hasOwn(manifest.skills, DISCIPLINE_SKILL_ID)
+    if (!alreadyManaged && !options.allowInitialAdd) {
       throw createStoreError('NOT_FOUND', 'Bot does not have a managed discipline skill projection')
     }
 
@@ -325,6 +330,7 @@ export function refreshBotDisciplineSkill(botDirName, options = {}) {
     }
 
     if (
+      alreadyManaged &&
       target.previous &&
       target.previous.fingerprint === resolved.fingerprint &&
       manifest.skills[DISCIPLINE_SKILL_ID].source === resolved.source
@@ -341,10 +347,17 @@ export function refreshBotDisciplineSkill(botDirName, options = {}) {
       }
     }
 
+    const preservedProfile =
+      manifest.profile !== null
+        ? manifest.profile
+        : typeof options.fallbackProfile === 'string' && options.fallbackProfile.trim()
+          ? options.fallbackProfile.trim()
+          : null
+
     const kind = target.previous ? 'update' : 'add'
     assertDirectory(bot.dir, bot.id)
     checkBotStep(bot, skills, DISCIPLINE_SKILL_ID, kind, target.previous, new Set())
-    const plan = { bot, skills, botInfo, paths, preview: { profileName: manifest.profile } }
+    const plan = { bot, skills, botInfo, paths, preview: { profileName: preservedProfile } }
     const step = { kind, skillId: DISCIPLINE_SKILL_ID, previous: target.previous, source: resolved }
     const operation = startBotOperation(plan, step, manifest, 'refresh_discipline', save)
     manifest = commitBotData(plan, operation, manifest, save)
@@ -361,4 +374,12 @@ export function refreshBotDisciplineSkill(botDirName, options = {}) {
       packageSha256: resolved.packageSha256
     }
   })
+}
+
+/**
+ * Incrementally add or update ONLY `bots-group-context-discipline` on a single Bot,
+ * guaranteeing 100% preservation of all other managed/manual skills, existing profile, and SOUL.md.
+ */
+export function ensureBotDisciplineSkill(botDirName, options = {}) {
+  return refreshBotDisciplineSkill(botDirName, { ...options, allowInitialAdd: true })
 }

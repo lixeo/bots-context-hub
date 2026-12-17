@@ -58,11 +58,6 @@ export interface GroupsReadOptions {
   auditOptions?: AuditOptions
 }
 
-interface WorkReadResult {
-  workByGroup: Map<string, GroupWorkSummary>
-  itemChatToOwnerBot: Map<string, string>
-}
-
 function createEmptyWork(): GroupWorkSummary {
   return {
     totalItems: 0,
@@ -81,9 +76,8 @@ function readGroupWorkAndTasks(
   orcaAppDataDir: string,
   groups: ParsedGroupRecord[],
   warnings: string[]
-): WorkReadResult {
+): Map<string, GroupWorkSummary> {
   const workByGroup = new Map<string, GroupWorkSummary>(groups.map((g) => [g.id, createEmptyWork()]))
-  const itemChatToOwnerBot = new Map<string, string>()
 
   const sessionToGroupIds = new Map<string, string[]>()
   for (const group of groups) {
@@ -111,7 +105,6 @@ function readGroupWorkAndTasks(
           const chatId = asNonEmptyString(row.chat_id)
           const rawStatus = asNonEmptyString(row.status)
           if (!uid || !chatId || !ownerBotId) continue
-          if (!itemChatToOwnerBot.has(chatId)) itemChatToOwnerBot.set(chatId, ownerBotId)
 
           const matchedGroups = sessionToGroupIds.get(chatId)
           if (!matchedGroups || matchedGroups.length === 0) continue
@@ -265,7 +258,7 @@ function readGroupWorkAndTasks(
     orchDb.close()
   }
 
-  return { workByGroup, itemChatToOwnerBot }
+  return workByGroup
 }
 
 function readInferredSessionActivity(
@@ -333,7 +326,10 @@ export async function buildGroupsOverview(options: GroupsReadOptions = {}): Prom
   let compliance: ComplianceAudit | null = options.complianceAudit ?? null
   if (!compliance) {
     try {
-      compliance = await buildComplianceAudit(options.refreshCompliance === true, activeLookup, options.auditOptions)
+      compliance = await buildComplianceAudit(options.refreshCompliance === true, activeLookup, {
+        ...options.auditOptions,
+        skipSoulCheck: true
+      })
     } catch {
       warnings.push('合规审计暂不可用，成员 MCP/L1 状态已降级为未知。')
     }
@@ -342,7 +338,7 @@ export async function buildGroupsOverview(options: GroupsReadOptions = {}): Prom
   let skillInv: SkillGovernanceInventory | null = options.skillInventory ?? null
   if (!skillInv) {
     try {
-      skillInv = buildSkillGovernanceInventory()
+      skillInv = buildSkillGovernanceInventory({ botsDir, activeLookup, preservePreview: true })
     } catch {
       warnings.push('技能盘点暂不可用，成员角色 Profile 状态已降级。')
     }
@@ -372,19 +368,19 @@ export async function buildGroupsOverview(options: GroupsReadOptions = {}): Prom
     if (dbBot.botId && !diskByBotId.has(dbBot.botId)) diskByBotId.set(dbBot.botId, dbBot)
   }
 
-  // Track multi-group membership per botId
-  const groupsPerBotId = new Map<string, string[]>()
+  // Track multi-group membership per botId keyed strictly by group.id (never group.name).
+  const groupsPerBotId = new Map<string, Array<{ groupId: string; groupName: string }>>()
   const allMemberSessionIds = new Set<string>()
   for (const group of rawGroups.groups) {
     for (const member of group.members) {
       allMemberSessionIds.add(member.sessionId)
       const list = groupsPerBotId.get(member.botId) ?? []
-      list.push(group.name)
+      list.push({ groupId: group.id, groupName: group.name })
       groupsPerBotId.set(member.botId, list)
     }
   }
 
-  const { workByGroup } = readGroupWorkAndTasks(orcaAppDataDir, rawGroups.groups, warnings)
+  const workByGroup = readGroupWorkAndTasks(orcaAppDataDir, rawGroups.groups, warnings)
   const { lastActivityBySession, activeTurnsBySession } = readInferredSessionActivity(
     orcaAppDataDir,
     allMemberSessionIds,
@@ -408,7 +404,9 @@ export async function buildGroupsOverview(options: GroupsReadOptions = {}): Prom
       const disciplineOutdated =
         outdatedDisciplineBotNames.has(botName) ||
         (skillBot ? outdatedDisciplineBotNames.has(skillBot.botName) : false)
-      const sharedNames = (groupsPerBotId.get(m.botId) ?? []).filter((n) => n !== group.name)
+      const allMemberships = groupsPerBotId.get(m.botId) ?? []
+      const sharedGroups = allMemberships.filter((g) => g.groupId !== group.id)
+      const sharedNames = sharedGroups.map((g) => g.groupName)
 
       return {
         botId: m.botId,
@@ -425,8 +423,9 @@ export async function buildGroupsOverview(options: GroupsReadOptions = {}): Prom
         profile: skillBot?.profile ?? null,
         profileStatus: skillBot?.profileStatus ?? 'unassigned',
         missingSources: skillBot?.missingSources ?? [],
-        sharedGroupCount: (groupsPerBotId.get(m.botId) ?? []).length,
+        sharedGroupCount: allMemberships.length,
         sharedGroupNames: sharedNames,
+        sharedGroups,
         activity: {
           activitySource: 'inferred',
           lastActivityAt: lastActivityBySession.get(m.sessionId) ?? null,
