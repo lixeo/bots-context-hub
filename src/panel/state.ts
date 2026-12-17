@@ -1,5 +1,5 @@
 // Reactive Orca panel state atoms and shared UI constants.
-import { atom, plugin, set } from 'orca'
+import { atom, plugin, read, set } from 'orca'
 import { RPC_ACTIONS } from '../rpc-actions'
 import type {
   ComplianceAudit,
@@ -136,6 +136,20 @@ export const detailAtom = atom<HubEntryDetail | null>(null)
 export const usageAtom = atom<UsageMetrics | null>(null)
 export const complianceAtom = atom<ComplianceAudit | null>(null)
 export const skillsInventoryAtom = atom<SkillGovernanceInventory | null>(null)
+
+export const sectionOpenOverrides = atom<Record<string, boolean>>({})
+
+export function isSectionOpen(key: string, autoOpen = false, forceOpen = false): boolean {
+  if (forceOpen) return true
+  const overrides = read(sectionOpenOverrides)
+  if (Object.hasOwn(overrides, key)) return overrides[key]
+  return autoOpen
+}
+
+export function setSectionOpen(key: string, next: boolean): void {
+  const cur = read(sectionOpenOverrides)
+  set(sectionOpenOverrides, { ...cur, [key]: next })
+}
 
 export const SKILL_BLOCKERS: Record<string, string> = {
   LEGACY_MANIFEST: '缺少可信的历史整树指纹或事务归属证据，原内容已保留',

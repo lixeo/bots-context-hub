@@ -4,6 +4,7 @@ import {
   Button,
   Callout,
   Card,
+  Collapsible,
   EmptyState,
   KeyValue,
   read,
@@ -21,6 +22,7 @@ import {
 import {
   archiveCategory,
   archivePrefix,
+  isSectionOpen,
   pendingArchivePreview,
   pendingClearPreview,
   pendingDisciplineRefresh,
@@ -30,6 +32,7 @@ import {
   selectedArchiveIds,
   selectedProjectionBotHandle,
   selectedProjectionProfile,
+  setSectionOpen,
   skillsActionError,
   skillsActionNotice,
   skillsError,
@@ -170,25 +173,35 @@ export function renderSkillGovernanceTab() {
         <Stack gap="md">
           {renderInventoryNotices(inv, disciplineRefreshPreview, busy)}
 
-          <Card title="三层 Skill 治理总览" description={inv.tokenEstimateNote}>
+          <Card title="三层 Skill 治理总览" description="全局核心列表默认展开；详细指标、Vault 已归档列表与投影明细按需展开">
             <Stack gap="sm">
-              <Row justify="between" align="center">
+              <Row justify="between" align="center" wrap>
                 <Text size="sm" weight="medium">
-                  {`全局活跃：${inv.globalCount} 项 · Vault 归档：${inv.vaultCount} 项`}
+                  {`全局活跃：${inv.globalCount} 项 · Vault 归档：${inv.vaultCount} 项 · 已省 ~${formatNumber(inv.savedEstimatedTokens)} tok`}
                 </Text>
                 <Badge tone={healthBadgeTone}>{healthBadgeText}</Badge>
               </Row>
-              <KeyValue
-                label="技能库存指标"
-                items={[
-                  { label: '全局活跃估算', value: `~${formatNumber(inv.globalEstimatedTokens)} tokens` },
-                  { label: 'Vault 已省估算', value: `~${formatNumber(inv.savedEstimatedTokens)} tokens` },
-                  { label: 'pstack 原则', value: String(inv.categoryCounts['pstack-principle'] ?? 0) },
-                  { label: 'pstack 工作流', value: String(inv.categoryCounts['pstack-workflow'] ?? 0) },
-                  { label: 'Orca 官方', value: String(inv.categoryCounts['orca-bundled'] ?? 0) },
-                  { label: 'Bot 纪律 / 自定义', value: `${inv.categoryCounts['bot-discipline'] ?? 0} / ${inv.categoryCounts.custom ?? 0}` }
-                ]}
-              />
+              <Collapsible
+                title="详细库存指标与估算口径"
+                description={`全局估算 ~${formatNumber(inv.globalEstimatedTokens)} tokens`}
+                open={isSectionOpen('skills.overviewMetrics', false)}
+                onChange={(next) => setSectionOpen('skills.overviewMetrics', next)}
+              >
+                <Stack gap="xs">
+                  <Text size="xs" muted>{inv.tokenEstimateNote}</Text>
+                  <KeyValue
+                    label="技能库存指标"
+                    items={[
+                      { label: '全局活跃估算', value: `~${formatNumber(inv.globalEstimatedTokens)} tokens` },
+                      { label: 'Vault 已省估算', value: `~${formatNumber(inv.savedEstimatedTokens)} tokens` },
+                      { label: 'pstack 原则', value: String(inv.categoryCounts['pstack-principle'] ?? 0) },
+                      { label: 'pstack 工作流', value: String(inv.categoryCounts['pstack-workflow'] ?? 0) },
+                      { label: 'Orca 官方', value: String(inv.categoryCounts['orca-bundled'] ?? 0) },
+                      { label: 'Bot 纪律 / 自定义', value: `${inv.categoryCounts['bot-discipline'] ?? 0} / ${inv.categoryCounts.custom ?? 0}` }
+                    ]}
+                  />
+                </Stack>
+              </Collapsible>
             </Stack>
           </Card>
 

@@ -3,7 +3,7 @@
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
-const help = `bots-context-hub 0.5.0 · read only
+const help = `bots-context-hub 0.5.1 · read only
 get <handle> [--section <int|keyword>] [--offset <int>] [--max-chars <int>]
 index [--scope <scope>] [--limit <int>] [--offset <int>]
 search <query> [--scope <scope>] [--limit <int>] [--offset <int>]

@@ -3,6 +3,7 @@ import {
   Button,
   Callout,
   Card,
+  Collapsible,
   KeyValue,
   Row,
   Select,
@@ -30,9 +31,11 @@ import {
   requestProjectionPreview
 } from '../skills-actions'
 import {
+  isSectionOpen,
   PROFILE_LABELS,
   selectedProjectionBotHandle,
   selectedProjectionProfile,
+  setSectionOpen,
   UNSELECTED_PROFILE
 } from '../state'
 
@@ -140,37 +143,58 @@ export function renderSkillsProjectionSection(props: SkillsProjectionSectionProp
                   ) : null}
 
                   {selectedBotObj ? (
-                    <KeyValue
-                      label="当前 Bot 技能状态"
-                      items={[
-                        { label: '目标 Bot', value: selectedBotObj.botName },
-                        { label: '稳定标识 / 目录', value: `${selectedBotObj.botId} · ${selectedBotObj.dirName}` },
-                        { label: '当前 Profile', value: selectedBotObj.profile ?? '未应用' },
-                        {
-                          label: 'Profile 覆盖与缺口',
-                          value:
-                            botProfileStatus === 'unassigned'
-                              ? '未分配'
-                              : botProfileStatus === 'complete'
-                                ? `完整 (${botExpectedSkills.length}/${botExpectedSkills.length})`
-                                : `缺源 (${botExpectedSkills.length - botMissingSources.length}/${botExpectedSkills.length}，缺失：${botMissingSources.join('、')})`
-                        },
-                        {
-                          label: '受管投影技能',
-                          value:
-                            selectedBotObj.managedSkills.length > 0
-                              ? selectedBotObj.managedSkills.map((s) => s.skillId).join(', ')
-                              : '无'
-                        },
-                        {
-                          label: '手工技能（受保护）',
-                          value:
-                            selectedBotObj.manualSkills.length > 0
-                              ? selectedBotObj.manualSkills.join(', ')
-                              : '无'
-                        }
-                      ]}
-                    />
+                    <Stack gap="xs">
+                      <Text size="xs" muted>
+                        {`当前 Profile：${selectedBotObj.profile ?? '未应用'} · 受管 ${selectedBotObj.managedSkills.length} 项 · 手工 ${selectedBotObj.manualSkills.length} 项`}
+                      </Text>
+                      <Collapsible
+                        title="投影状态明细"
+                        description={`${selectedBotObj.botName} · ${botProfileStatus === 'unassigned' ? '未分配' : botProfileStatus === 'complete' ? '覆盖完整' : '存在缺源'}`}
+                        open={isSectionOpen(
+                          'skills.projectionDetails',
+                          Boolean(selectedBotObj.pendingAction || botProfileStatus === 'partial_missing_sources'),
+                          Boolean(projPreview || clearPreview)
+                        )}
+                        onChange={(next) => setSectionOpen('skills.projectionDetails', next)}
+                      >
+                        <Stack gap="xs">
+                          <KeyValue
+                            label="当前 Bot 技能状态"
+                            items={[
+                              { label: '目标 Bot', value: selectedBotObj.botName },
+                              { label: '稳定标识 / 目录', value: `${selectedBotObj.botId} · ${selectedBotObj.dirName}` },
+                              { label: '当前 Profile', value: selectedBotObj.profile ?? '未应用' },
+                              {
+                                label: 'Profile 覆盖与缺口',
+                                value:
+                                  botProfileStatus === 'unassigned'
+                                    ? '未分配'
+                                    : botProfileStatus === 'complete'
+                                      ? `完整 (${botExpectedSkills.length}/${botExpectedSkills.length})`
+                                      : `缺源 (${botExpectedSkills.length - botMissingSources.length}/${botExpectedSkills.length}，缺失：${botMissingSources.join('、')})`
+                              },
+                              {
+                                label: '受管投影技能',
+                                value:
+                                  selectedBotObj.managedSkills.length > 0
+                                    ? selectedBotObj.managedSkills.map((s) => s.skillId).join(', ')
+                                    : '无'
+                              },
+                              {
+                                label: '手工技能（受保护）',
+                                value:
+                                  selectedBotObj.manualSkills.length > 0
+                                    ? selectedBotObj.manualSkills.join(', ')
+                                    : '无'
+                              }
+                            ]}
+                          />
+                          {selectedBotObj.retainedSkills.length ? (
+                            <Text size="xs" muted>{`保留记录 · ${selectedBotObj.retainedSkills.join('、')}`}</Text>
+                          ) : null}
+                        </Stack>
+                      </Collapsible>
+                    </Stack>
                   ) : null}
 
                   <Row gap="xs" wrap>
@@ -199,7 +223,6 @@ export function renderSkillsProjectionSection(props: SkillsProjectionSectionProp
                     {selectedBotObj?.canExitPending ? <Button size="xs" variant="ghost" disabled={busy}
                       onPress={() => void requestMaintenancePreview({ kind: 'bot_recovery', botHandle: effectiveBotHandle })}>预览退出事务</Button> : null}
                   </Row>
-                  {selectedBotObj?.retainedSkills.length ? <Text size="xs" muted>{`保留记录 · ${selectedBotObj.retainedSkills.join('、')}`}</Text> : null}
 
                   {projPreview ? (
                     <Callout

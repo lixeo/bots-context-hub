@@ -2,9 +2,9 @@
 
 面向 Orca 多 Bot / 多运行时协作的 **L1 + L2 + L3 上下文与 Token 治理套件**：
 
-- **L1（群聊表达纪律）**：≤ 400 字群内微格式、受管投影通用协作 Skill（[SKILL.md](skills/bots-group-context-discipline/SKILL.md)）与可选 `SOUL.md` 条款（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
+- **L1（群聊表达纪律）**：面向用户的低噪群聊硬闸门（角色字数硬预算 200/150/80/`NO_REPLY` + 四项发送前自检 + 先落盘后发句柄）、受管投影通用协作 Skill（[SKILL.md](skills/bots-group-context-discipline/SKILL.md)）与可选 `SOUL.md` 条款（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
 - **L2（会话与缓存护航）**：Prompt Cache 护航、`host-idle-compaction`、里程碑 `/compact` 与全局 Skills 瘦身（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
-- **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（8 个固定顺序工具：6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.5.0**（稳定自动升级 Shim + Keep-Warm 状态栏自检 + Dry-Run 预览确认后写入），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
+- **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（8 个固定顺序工具：6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.5.1**（面向用户渐进式折叠面板 + 稳定自动升级 Shim + Keep-Warm 状态栏自检 + Dry-Run 预览确认后写入），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
 
 > 实测数据与已知边界见 [实测验证摘要](docs/validation-summary.md)（8 工具 MCP 固定顺序清单、多运行时协作压测与自动化门禁覆盖）。
 
@@ -57,12 +57,12 @@ bots-context-hub/                # 独立公开仓库根（github.com/lixeo/bots
 │   └── check-structure.test.mjs # 结构门禁负测与词法边界回归测试
 ├── skills/
 │   └── bots-group-context-discipline/
-│       └── SKILL.md             # L1 通用群聊协作模板（400 字微格式、SSOT 模板、证据落盘与 /compact 指引）
+│       └── SKILL.md             # L1 通用群聊协作模板（角色字数硬预算、发群四项硬闸门、SSOT 模板、证据落盘与 /compact 指引）
 ├── docs/
 │   ├── bots-group-l1-l2-playbook.md  # L1+L2 治理手册
 │   └── validation-summary.md         # 去敏实测数据与已知边界
 ├── LICENSE                      # MIT License
-├── orca-plugin.json             # Orca 插件清单（v0.5.0，trusted-worker，capabilities: []，含 hub-status 状态栏条目）
+├── orca-plugin.json             # Orca 插件清单（v0.5.1，trusted-worker，capabilities: []，含 hub-status 状态栏条目）
 └── tsconfig.json
 ```
 
@@ -105,7 +105,7 @@ CLI、Tab 1 和 L3 的 SQLite 只读连接只打开私有临时快照（Windows 
 
 ### 2. 侧边栏面板（`src/panel.tsx`）
 
-- **权限与安全红线**：`orca-plugin.json`（v0.5.0）保持 `execution: "trusted-worker"` 与 `capabilities: []`、零 npm 运行时依赖，新增 1 项轻量状态栏条目 `hub-status` 启用 Keep-Warm 自检（幂等、零轮询）。批准启用后自动同步 `~/.orca/context-hub/bin/{mcp-shim.mjs,cli-shim.mjs}` 与 `runtime-pointer.json`，并在从旧 `local.bots-context-hub` 切换至 `lixeo.bots-context-hub` 时只读迁移缺失的 `panel-state.json`。所有 Bot 配置迁移与技能归档/还原/投影写操作默认均须先经 Dry-Run 预览并由用户确认，绝不修改 `bot.json`、`SOUL.md` 或未托管手工技能。
+- **权限与安全红线**：`orca-plugin.json`（v0.5.1）保持 `execution: "trusted-worker"` 与 `capabilities: []`、零 npm 运行时依赖，包含 1 项轻量状态栏条目 `hub-status` 启用 Keep-Warm 自检（幂等、零轮询）。四大标签均采用「首屏结论前置 + 唯一主操作 + 诊断/长明细默认折叠 + 异常/告警/Dry-Run 预览受控自动展开」的渐进式披露布局。批准启用后自动同步 `~/.orca/context-hub/bin/{mcp-shim.mjs,cli-shim.mjs}` 与 `runtime-pointer.json`，并在从旧 `local.bots-context-hub` 切换至 `lixeo.bots-context-hub` 时只读迁移缺失的 `panel-state.json`。所有 Bot 配置迁移与技能归档/还原/投影写操作默认均须先经 Dry-Run 预览并由用户确认，绝不修改 `bot.json`、`SOUL.md` 或未托管手工技能。
 - **Tab 1 · 上下文与 SSOT**提示缺 `goal` 的 Scope 和当前筛选内缺 `author_bot` 的文档数。支持 Scope 切换、消失 Scope 自动回退全库、条目列表分批翻页（单 Scope >200 条全部可浏览）、章节预览（章节失效时自动或一键回退全文）、历史偏移栈无漂移翻页、异步乱序防护，以及切换/失败时立即清空旧态防止复制错句柄。
 - **Tab 2 · Token 体检**按本地日历聚合近七天 Claude / Codex / OpenCode（`orca-opencode-usage.json`）快照，尊重 `CLAUDE_CONFIG_DIR` / `CODEX_HOME` 与跨平台 Orca userData 路径（含 macOS `~/Library/Application Support/orca` 与 `ORCA_USER_DATA_PATH`）。提供源会话新鲜度探测（`source_newer_than_snapshot`）与 Provider 覆盖统计（Pi 1.10.0+ 支持 MCP 但与 Antigravity 均尚未纳入本地用量聚合）。
   - L3 独立按 UTC 日历日统计现存条目的首次创建和最近变更（含新建，同一键多次更新只保留最后一次）。总字符和指针净省按 JS UTF-16 计算，每篇扣除句柄、摘要和 32 字符，最低计零。另列作者分布、未标注数及 SSOT 状态。统计上限为 20,000 篇、200 位作者和 200 份 SSOT，超出时间或数量预算会提示，避免把部分结果当成总计。

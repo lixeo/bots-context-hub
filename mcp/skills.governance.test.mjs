@@ -611,4 +611,23 @@ describe('skills governance, projection, multi-runtime roots & B4/B6 regressions
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  test('v0.5.1 bundled discipline SKILL.md enforces low-noise public-screen gates and preserves sections 2-5', () => {
+    const bundleDir = path.resolve(import.meta.dirname, '..', 'skills', 'bots-group-context-discipline')
+    const skillMd = fs.readFileSync(path.join(bundleDir, 'SKILL.md'), 'utf8')
+    assert.match(skillMd, /name:\s*bots-group-context-discipline/)
+    assert.match(skillMd, /## 1\.\s*群内面向用户低噪硬闸门/)
+    assert.match(skillMd, /orca orchestration reply/)
+    assert.match(skillMd, /≤ 200/)
+    assert.match(skillMd, /≤ 150/)
+    assert.match(skillMd, /≤ 80/)
+    assert.match(skillMd, /NO_REPLY/)
+    assert.match(skillMd, /file:line/)
+    assert.match(skillMd, /report\.md/)
+    assert.match(skillMd, /明确豁免/)
+    assert.match(skillMd, /## 2\.\s*真理单/)
+    assert.match(skillMd, /## 3\.\s*证据落盘与按需拉取规则/)
+    assert.match(skillMd, /## 4\.\s*里程碑定向压缩命令模板/)
+    assert.match(skillMd, /## 5\.\s*父 Bot 写，子 Worker 只读/)
+  })
 })

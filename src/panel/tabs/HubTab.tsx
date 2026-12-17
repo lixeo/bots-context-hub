@@ -47,11 +47,13 @@ import {
   handleBoxOpen,
   hubError,
   hubLoading,
+  isSectionOpen,
   overviewAtom,
   pageHistory,
   selectedHandle,
   selectedScopeOption,
-  selectedSection
+  selectedSection,
+  setSectionOpen
 } from '../state'
 
 function renderSsotCard(ssot: HubSsot | undefined, scopeLabel: string) {
@@ -160,6 +162,12 @@ export function renderHubTab() {
 
   const curEntriesOffset = read(entriesOffsetAtom)
   const canStepBackOnError = curEntriesOffset > 0 || entryHist.length > 1
+  const missingGoalScopes = validOverview
+    ? validOverview.ssots.filter((s) => !s.goal.trim()).map((s) => s.scope)
+    : []
+  const primaryEntries = validOverview ? validOverview.entries.slice(0, 6) : []
+  const extraEntries = validOverview ? validOverview.entries.slice(6) : []
+  const selectedInExtra = extraEntries.some((entry) => entry.handle === currentHandle)
 
   return (
     <Stack gap="md">
@@ -203,20 +211,51 @@ export function renderHubTab() {
       ) : (
         <Stack gap="md">
           <Card
-            title="存储总览"
+            title="Context Hub 总览"
             description={validOverview.dbExists ? 'SQLite WAL 已就绪' : '数据库尚未初始化（首次 ctx_put 自动创建）'}
           >
-            <KeyValue
-              label="Context Hub 指标"
-              items={[
-                { label: '已入库条目', value: String(validOverview.totalEntries) },
-                { label: '缺 author_bot 的文档', value: String(validOverview.missingAuthors ?? '—') },
-                { label: '缺 goal 的 SSOT（全部）', value: validOverview.ssots.filter(s => !s.goal.trim()).map(s => s.scope).join('、') || '无' },
-                { label: '累计字符数', value: formatNumber(validOverview.totalChars) },
-                { label: '预估指针节省', value: `${formatNumber(validOverview.estimatedSavedChars)} chars` },
-                { label: 'Phase 1 文件', value: String(validOverview.phase1Files.length) }
-              ]}
-            />
+            <Stack gap="sm">
+              <Row justify="between" align="center" wrap>
+                <Row gap="xs" align="center" wrap>
+                  <Text size="sm" weight="medium">
+                    {`条目 ${validOverview.totalEntries} · Scope ${validOverview.scopes.length} · 净省 ${formatNumber(validOverview.estimatedSavedChars)} chars`}
+                  </Text>
+                  <Badge tone={!validOverview.dbExists || missingGoalScopes.length > 0 ? 'warning' : 'success'}>
+                    {!validOverview.dbExists
+                      ? '待初始化'
+                      : missingGoalScopes.length > 0
+                        ? `缺 goal (${missingGoalScopes.length})`
+                        : 'WAL 就绪'}
+                  </Badge>
+                </Row>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={isLoading}
+                  onPress={() => void loadHubOverview(scopeOpt, curEntriesOffset)}
+                >
+                  刷新上下文
+                </Button>
+              </Row>
+              <Collapsible
+                title="存储诊断指标"
+                description={`累计 ${formatNumber(validOverview.totalChars)} chars · Phase 1 文件 ${validOverview.phase1Files.length}`}
+                open={isSectionOpen('hub.diagnostics', false)}
+                onChange={(next) => setSectionOpen('hub.diagnostics', next)}
+              >
+                <KeyValue
+                  label="Context Hub 指标"
+                  items={[
+                    { label: '已入库条目', value: String(validOverview.totalEntries) },
+                    { label: '缺 author_bot 的文档', value: String(validOverview.missingAuthors ?? '—') },
+                    { label: '缺 goal 的 SSOT（全部）', value: missingGoalScopes.join('、') || '无' },
+                    { label: '累计字符数', value: formatNumber(validOverview.totalChars) },
+                    { label: '预估指针节省', value: `${formatNumber(validOverview.estimatedSavedChars)} chars` },
+                    { label: 'Phase 1 文件', value: String(validOverview.phase1Files.length) }
+                  ]}
+                />
+              </Collapsible>
+            </Stack>
           </Card>
 
           {validOverview.scopes.length > 0 ? (
@@ -260,7 +299,7 @@ export function renderHubTab() {
             ) : (
               <Stack gap="sm">
                 <List label="ctx 条目列表">
-                  {validOverview.entries.map((entry) => (
+                  {primaryEntries.map((entry) => (
                     <ListItem
                       key={entry.handle}
                       icon="file-text"
@@ -271,6 +310,28 @@ export function renderHubTab() {
                     />
                   ))}
                 </List>
+
+                {extraEntries.length > 0 ? (
+                  <Collapsible
+                    title={`更多条目 (${extraEntries.length})`}
+                    description="本批其余条目已默认折叠，展开浏览"
+                    open={isSectionOpen('hub.entriesMore', false, selectedInExtra)}
+                    onChange={(next) => setSectionOpen('hub.entriesMore', next)}
+                  >
+                    <List label="更多 ctx 条目列表">
+                      {extraEntries.map((entry) => (
+                        <ListItem
+                          key={entry.handle}
+                          icon="file-text"
+                          title={entry.title}
+                          description={`${entry.handle} · ${formatNumber(entry.char_count)} chars · ${entry.section_count} 节`}
+                          current={entry.handle === currentHandle}
+                          onPress={() => handleSelectEntry(entry.handle)}
+                        />
+                      ))}
+                    </List>
+                  </Collapsible>
+                ) : null}
 
                 {showEntriesPagination ? (
                   <Row gap="xs" justify="between" align="center">
@@ -350,20 +411,27 @@ export function renderHubTab() {
 
                 {showHandleBox ? <CodeView code={validDetail.handle} label="可复制 Handle" /> : null}
 
-                <KeyValue
-                  label="条目元信息"
-                  items={[
-                    { label: '总字数', value: formatNumber(validDetail.total_chars) },
-                    {
-                      label: '章节数',
-                      value: validDetail.sections_truncated
-                        ? `${validDetail.sections.length} / ${validDetail.total_sections}`
-                        : String(validDetail.total_sections)
-                    },
-                    { label: '作者', value: validDetail.author_bot ?? '-' },
-                    { label: '关联 Item', value: validDetail.item_ref ?? '-' }
-                  ]}
-                />
+                <Collapsible
+                  title="条目元信息"
+                  description={`${formatNumber(validDetail.total_chars)} chars · ${validDetail.total_sections} 节 · 作者 ${validDetail.author_bot ?? '-'}`}
+                  open={isSectionOpen('hub.entryMeta', false)}
+                  onChange={(next) => setSectionOpen('hub.entryMeta', next)}
+                >
+                  <KeyValue
+                    label="条目元信息"
+                    items={[
+                      { label: '总字数', value: formatNumber(validDetail.total_chars) },
+                      {
+                        label: '章节数',
+                        value: validDetail.sections_truncated
+                          ? `${validDetail.sections.length} / ${validDetail.total_sections}`
+                          : String(validDetail.total_sections)
+                      },
+                      { label: '作者', value: validDetail.author_bot ?? '-' },
+                      { label: '关联 Item', value: validDetail.item_ref ?? '-' }
+                    ]}
+                  />
+                </Collapsible>
 
                 {validDetail.sections.length > 1 ? (
                   <Select
@@ -413,9 +481,11 @@ export function renderHubTab() {
             </Card>
           ) : null}
 
-          <Card
+          <Collapsible
             title={`Phase 1 本地上下文文件 (${validOverview.phase1Files.length})`}
             description="只读扫描 ~/.orca/bots/group-orca/context/"
+            open={isSectionOpen('hub.phase1', false)}
+            onChange={(next) => setSectionOpen('hub.phase1', next)}
           >
             {validOverview.phase1Files.length === 0 ? (
               <Text muted size="xs">
@@ -437,7 +507,7 @@ export function renderHubTab() {
                 ))}
               </List>
             )}
-          </Card>
+          </Collapsible>
         </Stack>
       )}
     </Stack>

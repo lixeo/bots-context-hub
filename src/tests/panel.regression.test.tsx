@@ -253,7 +253,9 @@ test('v0.4.0 Panel: Tab 2 stale source/coverage/auto-refresh, Tab 3 denoised L1 
   assert.ok(view.find({ text: /源会话有新活动，快照未刷新/ }))
   assert.ok(view.find({ text: /Provider 覆盖盲区/ }))
   assert.ok(view.find({ text: /antigravity 3、pi 1/ }))
-  assert.ok(view.find({ text: /scope=orca/ }))
+  assert.equal(view.find({ type: 'Text', text: /scope=orca/ }), null)
+  await view.toggle({ type: 'Collapsible', label: '统计口径与覆盖说明' })
+  assert.ok(view.find({ type: 'Text', text: /scope=orca/ }))
 
   // Tab 3: no "SOUL 缺纪律标题" noise, shows runtime_unavailable and stale reattach workflow
   await view.select({ label: 'Context Hub 视图' }, 'compliance')
@@ -502,7 +504,9 @@ test('v0.5.0 Panel: Tab 2 OpenCode card, Tab 3 one-click shim migration/rollback
   assert.deepEqual(migrateApplyCalls, ['mig-tok-1'])
   await view.press({ text: '撤销本次迁移' })
   assert.deepEqual(rollbackCalls, ['mig-1797000000000-abcdef123456'])
-  await view.press({ text: /插件升级时自动迁移存量旧版挂载/ })
+  assert.equal(view.find({ type: 'Button', text: /插件升级时自动迁移存量旧版挂载/ }), null)
+  await view.toggle({ type: 'Collapsible', label: /迁移策略、自动开关与回滚/ })
+  await view.press({ type: 'Button', text: /插件升级时自动迁移存量旧版挂载/ })
   assert.deepEqual(policyCalls, [true])
 
   // Tab 4: discipline skill refresh preview -> confirm

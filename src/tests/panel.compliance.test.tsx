@@ -216,6 +216,8 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
     await view.press({ text: '选择接入 · bot-id-a' })
     assert.equal(commandRequests, 0)
     assert.equal(view.find({ label: 'Worker 只读调用' }), null)
+    assert.equal(view.find({ type: 'Button', text: '查看 Worker 命令（仅用于本机复制）' }), null)
+    await view.toggle({ type: 'Collapsible', label: '子 Worker 只读 CLI' })
     await view.press({ text: '查看 Worker 命令（仅用于本机复制）' })
     assert.ok(view.find({ label: 'Worker 只读调用' }))
     await view.press({ text: '查看接入命令（仅用于本机复制）' })

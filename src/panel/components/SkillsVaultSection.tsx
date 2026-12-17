@@ -4,6 +4,7 @@ import {
   Button,
   Callout,
   Card,
+  Collapsible,
   EmptyState,
   Input,
   List,
@@ -37,7 +38,9 @@ import {
   archiveCategory,
   archivePrefix,
   CATEGORY_LABELS,
-  selectedArchiveIds
+  isSectionOpen,
+  selectedArchiveIds,
+  setSectionOpen
 } from '../state'
 
 export interface SkillsVaultSectionProps {
@@ -209,104 +212,132 @@ export function renderSkillsVaultSection(props: SkillsVaultSectionProps) {
                 </Callout>
               ) : null}
 
-              {inv.pendingVaultOperations.length ? (
-                <Callout tone="warning" title="Vault 有待恢复的操作">
-                  <Stack gap="xs">
-                    {inv.pendingVaultOperations.map(({ skillId, action, phase, canExit }) => (
-                      <Row gap="xs" wrap key={`${action}-${skillId}`}>
-                        {phase === 'legacy' ? <Text size="xs">{`${skillId} 的旧记录待核验。`}</Text> : (
-                          <Button size="xs" variant="outline" disabled={busy}
-                            onPress={() => void (action === 'archive' ? requestArchivePreview([skillId]) : requestRestorePreview([skillId]))}>
-                            {`预览${phase === 'cleanup' ? '清扫私有副本' : action === 'archive' ? '续做归档' : '续做还原'} · ${skillId}`}
-                          </Button>
-                        )}
-                        {canExit ? <Button size="xs" variant="ghost" disabled={busy}
-                          onPress={() => void requestMaintenancePreview({ kind: 'vault_recovery', skillId })}>预览退出事务</Button> : null}
-                      </Row>
-                    ))}
-                  </Stack>
-                </Callout>
-              ) : null}
-              {inv.retainedVaultSkills.length ? <Text size="xs" muted>{`Vault 保留记录 · ${inv.retainedVaultSkills.join('、')}`}</Text> : null}
+              <Collapsible
+                title={`待恢复操作 (${inv.pendingVaultOperations.length})`}
+                description={
+                  inv.pendingVaultOperations.length > 0
+                    ? '检测到未完成 Vault 事务，已自动展开'
+                    : inv.retainedVaultSkills.length > 0
+                      ? `保留记录 ${inv.retainedVaultSkills.length} 项`
+                      : '当前无待恢复事务'
+                }
+                open={isSectionOpen('skills.pendingVault', inv.pendingVaultOperations.length > 0)}
+                onChange={(next) => setSectionOpen('skills.pendingVault', next)}
+              >
+                <Stack gap="xs">
+                  {inv.pendingVaultOperations.length ? (
+                    <Callout tone="warning" title="Vault 有待恢复的操作">
+                      <Stack gap="xs">
+                        {inv.pendingVaultOperations.map(({ skillId, action, phase, canExit }) => (
+                          <Row gap="xs" wrap key={`${action}-${skillId}`}>
+                            {phase === 'legacy' ? <Text size="xs">{`${skillId} 的旧记录待核验。`}</Text> : (
+                              <Button size="xs" variant="outline" disabled={busy}
+                                onPress={() => void (action === 'archive' ? requestArchivePreview([skillId]) : requestRestorePreview([skillId]))}>
+                                {`预览${phase === 'cleanup' ? '清扫私有副本' : action === 'archive' ? '续做归档' : '续做还原'} · ${skillId}`}
+                              </Button>
+                            )}
+                            {canExit ? <Button size="xs" variant="ghost" disabled={busy}
+                              onPress={() => void requestMaintenancePreview({ kind: 'vault_recovery', skillId })}>预览退出事务</Button> : null}
+                          </Row>
+                        ))}
+                      </Stack>
+                    </Callout>
+                  ) : (
+                    <Text size="xs" muted>当前无待恢复的 Vault 事务。</Text>
+                  )}
+                  {inv.retainedVaultSkills.length ? (
+                    <Text size="xs" muted>{`Vault 保留记录 · ${inv.retainedVaultSkills.join('、')}`}</Text>
+                  ) : null}
+                </Stack>
+              </Collapsible>
 
               <Separator />
 
-              <Row justify="between" align="center" wrap>
-                <Text size="sm" weight="medium">
-                  {`Vault 已归档 (${inv.vaultCount})`}
-                </Text>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  disabled={busy || inv.vaultCount === 0}
-                  onPress={() => void requestRestorePreview('all')}
-                >
-                  一键全量还原（预览）
-                </Button>
-              </Row>
-
-              {inv.vaultSkills.length === 0 ? (
-                <Text muted size="xs">
-                  Vault 暂无已归档技能。归档后的技能仍可通过 MCP 工具 skill_search / skill_get 按需加载。
-                </Text>
-              ) : (
-                <List label="Vault 归档技能列表">
-                  {inv.vaultSkills.map((skill) => (
-                    <ListItem
-                      key={skill.skillId}
-                      icon="file-text"
-                      title={skill.skillId}
-                      description={`${CATEGORY_LABELS[skill.category]} · ~${skill.estimatedMetadataTokens} tok · 记录 ${skill.recordedAliasCount} 个别名链接${skill.manifestState === 'legacy' || skill.manifestState === 'retained_recovery' ? ' · 历史指纹待核对' : ''}`}
-                    >
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        disabled={busy}
-                        onPress={() => void requestRestorePreview([skill.skillId])}
-                      >
-                        预览还原
-                      </Button>
-                      {skill.manifestState === 'legacy' || skill.manifestState === 'retained_recovery' ? (
-                        <Button size="xs" variant="ghost" disabled={busy}
-                          onPress={() => void requestMaintenancePreview({ kind: 'migration', skillId: skill.skillId })}>预览指纹迁移</Button>
-                      ) : null}
-                    </ListItem>
-                  ))}
-                </List>
-              )}
-
-              {restorePreview ? (
-                <Callout tone="warning" title={`Dry-Run 还原预览（${restorePreview.toRestore.length} 项）`}>
-                  <Stack gap="xs">
-                    <Text size="xs">
-                      {`将按登记的文件内容与目录树还原 ${restorePreview.toRestore.filter((i) => !i.cleanupOnly).length} 项，并重建 ${restorePreview.aliasLinksToRestore.length} 个别名链接。`}
+              <Collapsible
+                title={`Vault 已归档 (${inv.vaultCount})`}
+                description="归档技能仍可通过 MCP skill_search / skill_get 按需加载"
+                open={isSectionOpen('skills.vaultList', false, Boolean(restorePreview))}
+                onChange={(next) => setSectionOpen('skills.vaultList', next)}
+              >
+                <Stack gap="sm">
+                  <Row justify="between" align="center" wrap>
+                    <Text size="xs" muted>
+                      {inv.vaultCount > 0 ? `共 ${inv.vaultCount} 项已归档，支持单项或全量 Dry-Run 还原` : '暂无已归档技能'}
                     </Text>
-                    {restorePreview.toRestore.length > 0 ? (
-                      <Text size="xs">
-                        {restorePreview.toRestore.map((i) => `${i.skillId}${i.cleanupOnly ? '（只清扫私有副本）' : ''}`).join('、')}
-                      </Text>
-                    ) : null}
-                    {restorePreview.conflicts.length > 0 ? (
-                      <Text size="xs">
-                        {`冲突跳过 (${restorePreview.conflicts.length})：${restorePreview.conflicts.map((c) => `${c.skillId}（${describeSkillBlocker(c.reason)}）`).join('、')}`}
-                      </Text>
-                    ) : null}
-                    <Row gap="xs" wrap>
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        disabled={busy || restorePreview.toRestore.length === 0}
-                        onPress={() => void confirmRestore()}
-                      >
-                        确认还原
-                      </Button>
-                      <Button size="xs" variant="ghost" disabled={busy} onPress={invalidatePendingSkillPreviews}>
-                        取消
-                      </Button>
-                    </Row>
-                  </Stack>
-                </Callout>
-              ) : null}
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busy || inv.vaultCount === 0}
+                      onPress={() => void requestRestorePreview('all')}
+                    >
+                      一键全量还原（预览）
+                    </Button>
+                  </Row>
+
+                  {inv.vaultSkills.length === 0 ? (
+                    <Text muted size="xs">
+                      Vault 暂无已归档技能。归档后的技能仍可通过 MCP 工具 skill_search / skill_get 按需加载。
+                    </Text>
+                  ) : (
+                    <List label="Vault 归档技能列表">
+                      {inv.vaultSkills.map((skill) => (
+                        <ListItem
+                          key={skill.skillId}
+                          icon="file-text"
+                          title={skill.skillId}
+                          description={`${CATEGORY_LABELS[skill.category]} · ~${skill.estimatedMetadataTokens} tok · 记录 ${skill.recordedAliasCount} 个别名链接${skill.manifestState === 'legacy' || skill.manifestState === 'retained_recovery' ? ' · 历史指纹待核对' : ''}`}
+                        >
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={busy}
+                            onPress={() => void requestRestorePreview([skill.skillId])}
+                          >
+                            预览还原
+                          </Button>
+                          {skill.manifestState === 'legacy' || skill.manifestState === 'retained_recovery' ? (
+                            <Button size="xs" variant="ghost" disabled={busy}
+                              onPress={() => void requestMaintenancePreview({ kind: 'migration', skillId: skill.skillId })}>预览指纹迁移</Button>
+                          ) : null}
+                        </ListItem>
+                      ))}
+                    </List>
+                  )}
+
+                  {restorePreview ? (
+                    <Callout tone="warning" title={`Dry-Run 还原预览（${restorePreview.toRestore.length} 项）`}>
+                      <Stack gap="xs">
+                        <Text size="xs">
+                          {`将按登记的文件内容与目录树还原 ${restorePreview.toRestore.filter((i) => !i.cleanupOnly).length} 项，并重建 ${restorePreview.aliasLinksToRestore.length} 个别名链接。`}
+                        </Text>
+                        {restorePreview.toRestore.length > 0 ? (
+                          <Text size="xs">
+                            {restorePreview.toRestore.map((i) => `${i.skillId}${i.cleanupOnly ? '（只清扫私有副本）' : ''}`).join('、')}
+                          </Text>
+                        ) : null}
+                        {restorePreview.conflicts.length > 0 ? (
+                          <Text size="xs">
+                            {`冲突跳过 (${restorePreview.conflicts.length})：${restorePreview.conflicts.map((c) => `${c.skillId}（${describeSkillBlocker(c.reason)}）`).join('、')}`}
+                          </Text>
+                        ) : null}
+                        <Row gap="xs" wrap>
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={busy || restorePreview.toRestore.length === 0}
+                            onPress={() => void confirmRestore()}
+                          >
+                            确认还原
+                          </Button>
+                          <Button size="xs" variant="ghost" disabled={busy} onPress={invalidatePendingSkillPreviews}>
+                            取消
+                          </Button>
+                        </Row>
+                      </Stack>
+                    </Callout>
+                  ) : null}
+                </Stack>
+              </Collapsible>
             </Stack>
           </Card>
   )
