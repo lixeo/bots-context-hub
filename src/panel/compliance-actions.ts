@@ -1,11 +1,7 @@
 // Tab 3 Bot MCP compliance audit, local command, and one-click atomic migration actions.
 import { plugin, read, set } from 'orca'
 import type {
-  ComplianceAudit,
-  ComplianceAutoMigratePolicy,
-  ComplianceMigrationApply,
   ComplianceMigrationPreview,
-  ComplianceMigrationRollback,
   LocalCommandRequest
 } from '../protocol'
 import { RPC_ACTIONS } from '../rpc-actions'

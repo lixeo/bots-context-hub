@@ -13,8 +13,7 @@ import type {
   ComplianceAutoMigratePolicy,
   ComplianceMigrationApply,
   ComplianceMigrationPreview,
-  ComplianceMigrationRollback,
-  McpAudit
+  ComplianceMigrationRollback
 } from '../protocol'
 import {
   botIdPattern,

@@ -8,6 +8,13 @@ export {
 } from './platform'
 
 export {
+  ensureShimsAndPointer,
+  maybeMigrateLegacyPanelState,
+  readMigrationPolicy,
+  writeMigrationPolicy
+} from './migration'
+
+export {
   resetMcpNodeRuntimeCache,
   resolveMcpNodeRuntime
 } from './worker/runtime'

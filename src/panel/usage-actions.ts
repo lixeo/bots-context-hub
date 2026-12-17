@@ -1,6 +1,5 @@
 // Tab 2 Usage Metrics RPC action.
 import { plugin, set } from 'orca'
-import type { UsageMetrics } from '../protocol'
 import { RPC_ACTIONS } from '../rpc-actions'
 import { toErrorMessage } from './format'
 import { usageAtom, usageError, usageLoading } from './state'

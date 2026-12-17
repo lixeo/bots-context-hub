@@ -24,28 +24,37 @@
 ```text
 bots-context-hub/                # 独立公开仓库根（github.com/lixeo/bots-context-hub）
 ├── mcp/
-│   ├── store.mjs                # 共享纯 ESM SQLite 存储层（WAL + FTS5/字面混合检索 + 去 Python Node 24 VACUUM INTO 回滚快照）
-│   ├── store.d.mts              # 供 src/worker.ts 复用的 ESM TypeScript 类型声明
+│   ├── store.mjs                # 共享纯 ESM SQLite 存储层薄门面（委托 mcp/store/）
+│   ├── store/                   # constants / errors / text / snapshot / entries / search / ssot / client
+│   ├── store.d.mts              # 供 src/ 复用的 ESM TypeScript 类型声明
 │   ├── shim-runtime.mjs         # 稳定 Shim 生成器、runtime-pointer.json 校验与平台 userData 解析
 │   ├── shim-runtime.d.mts       # shim-runtime.mjs 类型声明
-│   ├── shim.test.mjs            # 稳定 Shim 边界、fail-closed 与升级/卸载回归测试
-│   ├── skills-store.mjs         # 三层 Skill 治理存储层（对齐 Orca 1.4.311 多运行时技能根、mkdir 锁、Vault 归档/回滚与纪律刷新）
+│   ├── skills-store.mjs         # 三层 Skill 治理存储层薄门面（委托 mcp/skills/）
+│   ├── skills/                  # constants / args / locks / paths / metadata / package / catalog / manifest / inventory / vault-ops / bot-projection / maintenance / content / discipline
 │   ├── skills-store.d.mts       # skills-store.mjs 的 ESM TypeScript 类型声明
 │   ├── skill-publish.mjs        # 跨平台同卷独占目录移动原语
 │   ├── cli.mjs                  # 子 Worker 六个只读命令（支持直接执行与 shim 同进程 import）
-│   ├── cli.test.mjs             # 洁净环境、活跃 WAL、全平台无 Python 回滚快照与 Vault 验证
 │   ├── read-tools.mjs           # CLI 与 MCP 共用的只读分发
-│   ├── server.mjs               # 纯标准库 JSON-RPC 2.0 Stdio MCP Server（v0.5.0，8 个固定顺序工具）
-│   └── server.test.mjs          # store.mjs + skills-store.mjs + server.mjs 端到端全隔离测试
+│   ├── server.mjs               # 纯标准库 JSON-RPC 2.0 Stdio MCP Server 薄入口门面（委托 mcp/server/，8 个固定顺序工具）
+│   ├── server/                  # definitions / errors / dispatch / response-fit / jsonrpc / framing / stdio
+│   ├── tests/helpers.mjs        # MCP 测试共享辅助（非 .test. 文件）
+│   └── *.test.mjs               # store / server / server.stdio / skills.vault / skills.governance / cli / shim 测试
 ├── src/
 │   ├── protocol.ts              # Panel <-> Worker 请求类型契约（含一键原子迁移/回滚与纪律技能刷新）
+│   ├── plugin-paths.ts          # 全局单点插件根目录与运行时路径解析
+│   ├── rpc-actions.ts           # 23 个 Panel <-> Worker RPC 线协议名称常量单一真源
 │   ├── platform.ts              # 跨平台路径、Node 24+ sqlite/FTS5 能力探针、Electron 回退与 Windows .cmd 包装
-│   ├── migration.ts             # Shim/指针同步、panel-state 安全迁移与 bot-tools.json 原子迁移/回滚引擎
-│   ├── worker.ts                # trusted-worker（Keep-Warm 自检、状态栏更新、默认只读、确认后写入）
-│   ├── panel.tsx                # 4 标签 Orca components 侧边栏面板（零构建步骤）
+│   ├── migration.ts             # Shim/指针同步与 bot-tools.json 原子迁移/回滚薄门面（委托 src/migration/）
+│   ├── migration/               # shim-sync / bot-tools
+│   ├── worker.ts                # trusted-worker 兼容薄门面（委托 src/worker/）
+│   ├── worker/                  # runtime / orca-cli / commands / hub-overview / usage / soul / compliance / skill-preview / skills / migration-actions / keep-warm / register
+│   ├── panel.tsx                # 4 标签 Orca components 侧边栏面板薄入口门面（委托 src/panel/）
+│   ├── panel/                   # state / format / *-actions / setup / Panel / tabs/* / components/*
 │   ├── panel.check.ts           # orca plugin check 场景（loaded / empty / error）
-│   ├── worker.test.ts           # Worker 跨平台、Keep-Warm、迁移/回滚与 Tab 4 单元测试
-│   └── panel.test.tsx           # Panel 分页、一键迁移/回滚、OpenCode 与纪律刷新交互测试
+│   └── tests/                   # helpers / panel-helpers 与 worker.*.test.ts / panel.*.test.tsx
+├── scripts/
+│   ├── check-structure.mjs      # 零依赖结构门禁（单文件 ≤ 800 行、0 循环依赖、严格单向分层）
+│   └── check-structure.test.mjs # 结构门禁负测与词法边界回归测试
 ├── skills/
 │   └── bots-group-context-discipline/
 │       └── SKILL.md             # L1 通用群聊协作模板（400 字微格式、SSOT 模板、证据落盘与 /compact 指引）

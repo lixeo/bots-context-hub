@@ -51,14 +51,32 @@ function countLines(content) {
   return content.charCodeAt(content.length - 1) === 10 ? count : count + 1
 }
 
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete',
+  'new', 'else', 'do', 'yield', 'await', 'export', 'default'
+])
+const REGEX_PRECEDING_CHARS = new Set([
+  '', '(', '[', '{', ',', ';', ':', '?', '=', '!', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>'
+])
+
+function canStartRegexLiteral(lastSigChar, lastWord, prevRawChar) {
+  if (prevRawChar === '<') return false
+  if (lastWord && REGEX_PRECEDING_KEYWORDS.has(lastWord)) return true
+  return REGEX_PRECEDING_CHARS.has(lastSigChar)
+}
+
 /**
- * Strip JS/TS single-line and block comments while preserving string/template literals
- * so import/require regexes never match commented-out code.
+ * Strip JS/TS single-line and block comments, mask template literals, and skip regex
+ * literals (including `[...]` character classes and `\/` escapes) so quotes inside regexes
+ * or comments never flip string scanning state or trigger false import matches.
  */
-function stripComments(source) {
+export function stripComments(source) {
   let out = ''
   let i = 0
   const n = source.length
+  let lastSigChar = ''
+  let lastWord = ''
+
   while (i < n) {
     const ch = source[i]
     const next = source[i + 1]
@@ -76,6 +94,37 @@ function stripComments(source) {
       i += 2
       continue
     }
+    if (ch === '/' && next !== '/' && next !== '*' && canStartRegexLiteral(lastSigChar, lastWord, source[i - 1])) {
+      // Scan regex literal /.../flags while respecting character classes [...] and \ escapes.
+      let j = i + 1
+      let inCharClass = false
+      let closed = false
+      while (j < n && source[j] !== '\n' && source[j] !== '\r') {
+        const rc = source[j]
+        if (rc === '\\' && j + 1 < n && source[j + 1] !== '\n' && source[j + 1] !== '\r') {
+          j += 2
+          continue
+        }
+        if (rc === '[') {
+          inCharClass = true
+        } else if (rc === ']' && inCharClass) {
+          inCharClass = false
+        } else if (rc === '/' && !inCharClass) {
+          closed = true
+          j += 1
+          while (j < n && /[a-zA-Z]/.test(source[j])) j += 1
+          break
+        }
+        j += 1
+      }
+      if (closed) {
+        out += '/ /'
+        i = j
+        lastSigChar = '/'
+        lastWord = ''
+        continue
+      }
+    }
     if (ch === "'" || ch === '"') {
       const quote = ch
       out += ch
@@ -91,6 +140,8 @@ function stripComments(source) {
           break
         }
       }
+      lastSigChar = quote
+      lastWord = ''
       continue
     }
     if (ch === '`') {
@@ -123,7 +174,23 @@ function stripComments(source) {
         if (c === '\n') out += '\n'
         i += 1
       }
+      lastSigChar = '`'
+      lastWord = ''
       continue
+    }
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      let j = i + 1
+      while (j < n && /[A-Za-z0-9_$]/.test(source[j])) j += 1
+      const word = source.slice(i, j)
+      out += word
+      lastWord = word
+      lastSigChar = word[word.length - 1]
+      i = j
+      continue
+    }
+    if (!/\s/.test(ch)) {
+      lastSigChar = ch
+      lastWord = ''
     }
     out += ch
     i += 1
@@ -131,11 +198,15 @@ function stripComments(source) {
   return out
 }
 
-function extractSpecifiers(source) {
+export function extractSpecifiers(source) {
   const cleaned = stripComments(source)
   const specs = new Set()
   const patterns = [
-    /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"\r\n]+)['"]/g,
+    // 1. Side-effect static imports (anchored to statement boundary).
+    /(?:^|[;\n])\s*import\s+['"]([^'"\r\n]+)['"]/g,
+    // 2. Static import/re-export with `from` (never crosses `;`, `=`, or declaration bodies).
+    /(?:^|[;\n])\s*(?:import|export)\s+(?:type\s+)?(?:\*(?:\s+as\s+[A-Za-z0-9_$]+)?|\{[^};=]*\}|[A-Za-z0-9_$]+(?:\s*,\s*(?:\*\s+as\s+[A-Za-z0-9_$]+|\{[^};=]*\}))?)\s+from\s+['"]([^'"\r\n]+)['"]/g,
+    // 3. Dynamic import() and CommonJS require() calls.
     /\bimport\s*\(\s*['"]([^'"\r\n]+)['"]\s*\)/g,
     /\brequire\s*\(\s*['"]([^'"\r\n]+)['"]\s*\)/g
   ]
