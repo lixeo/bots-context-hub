@@ -159,8 +159,8 @@ export function shortL1Badge(
   disciplineOutdated?: boolean
 ): { tone: 'success' | 'warning' | 'neutral'; label: string } {
   if (l1Status === 'matched' && !disciplineOutdated) return { tone: 'success', label: 'L1 ✓' }
-  if (disciplineOutdated) return { tone: 'warning', label: 'L1待更' }
   if (l1Status === 'missing') return { tone: 'warning', label: '缺L1' }
+  if (disciplineOutdated) return { tone: 'warning', label: 'L1待更' }
   if (l1Status === 'drifted') return { tone: 'warning', label: 'L1漂移' }
   if (l1Status === 'manual_only') return { tone: 'warning', label: 'L1手工' }
   return { tone: 'neutral', label: 'L1未知' }

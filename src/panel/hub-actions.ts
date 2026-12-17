@@ -13,6 +13,7 @@ import {
   entriesOffsetAtom,
   ENTRIES_PAGE_SIZE,
   entryOffsetStack,
+  entrySelectSeqAtom,
   handleBoxOpen,
   hubError,
   hubLoading,
@@ -98,6 +99,7 @@ export async function loadHubOverview(scopeOptionValue: string, entriesOffset = 
       set(selectedScopeOption, ALL_SCOPES_VALUE)
       set(entryOffsetStack, [0])
       set(selectedHandle, null)
+      set(entrySelectSeqAtom, 0)
       set(selectedSection, 'all')
       set(pageHistory, [0])
       set(detailAtom, null)
@@ -122,6 +124,7 @@ export async function loadHubOverview(scopeOptionValue: string, entriesOffset = 
       await loadEntryDetail(firstHandle, 'all', 0, scopeOptionValue)
     } else {
       set(selectedHandle, null)
+      set(entrySelectSeqAtom, 0)
       set(selectedSection, 'all')
       set(pageHistory, [0])
       set(detailAtom, null)
@@ -130,6 +133,7 @@ export async function loadHubOverview(scopeOptionValue: string, entriesOffset = 
     if (seq !== overviewSeq) return
     set(overviewAtom, null)
     set(selectedHandle, null)
+    set(entrySelectSeqAtom, 0)
     set(detailAtom, null)
     set(handleBoxOpen, false)
     set(hubError, toErrorMessage(err))
@@ -146,6 +150,7 @@ export function handleScopeChange(nextScopeOption: string): void {
   set(entryOffsetStack, [0])
   set(overviewAtom, null)
   set(selectedHandle, null)
+  set(entrySelectSeqAtom, 0)
   set(selectedSection, 'all')
   set(pageHistory, [0])
   set(handleBoxOpen, false)
@@ -160,6 +165,7 @@ export function handleEntriesNextPage(overview: HubOverview): void {
   const stack = read(entryOffsetStack)
   set(entryOffsetStack, [...stack, nextOffset])
   set(selectedHandle, null)
+  set(entrySelectSeqAtom, 0)
   set(selectedSection, 'all')
   set(pageHistory, [0])
   set(handleBoxOpen, false)
@@ -174,6 +180,7 @@ export function handleEntriesPrevPage(): void {
   const prevOffset = nextStack[nextStack.length - 1] ?? 0
   set(entryOffsetStack, nextStack)
   set(selectedHandle, null)
+  set(entrySelectSeqAtom, 0)
   set(selectedSection, 'all')
   set(pageHistory, [0])
   set(handleBoxOpen, false)
@@ -184,6 +191,7 @@ export function handleEntriesPrevPage(): void {
 
 export function handleSelectEntry(handle: string): void {
   set(selectedHandle, handle)
+  set(entrySelectSeqAtom, read(entrySelectSeqAtom) + 1)
   set(selectedSection, 'all')
   set(pageHistory, [0])
   set(handleBoxOpen, false)

@@ -1,5 +1,6 @@
 // Tab 3: Three-layer Skill Governance redesigned for 280px narrow sidebar.
 import {
+  Box,
   Button,
   Callout,
   Collapsible,
@@ -204,32 +205,36 @@ export function renderSkillGovernanceTab() {
           />
 
           <Row justify="between" align="center" gap="xs">
-            <Text size="xs" muted truncate>
-              {selectedIds.length > 0
-                ? `已选 ${selectedIds.length} · 省 ~${formatCompactNumber(savings)}`
-                : `Vault 已省 ~${formatCompactNumber(inv.savedEstimatedTokens)} tok`}
-            </Text>
-            {disciplineNeedsRefresh ? (
-              <Button
-                size="xs"
-                variant="solid"
-                tooltip="预览同步内置群聊纪律技能（绝不改 SOUL.md）"
-                disabled={busy}
-                onPress={() => void requestDisciplineRefreshPreview()}
-              >
-                同步纪律
-              </Button>
-            ) : (
-              <Button
-                size="xs"
-                variant="solid"
-                tooltip="预览归档已选全局技能至 Vault"
-                disabled={busy || selectedIds.length === 0}
-                onPress={() => void requestArchivePreview()}
-              >
-                预览归档
-              </Button>
-            )}
+            <Box grow minWidth={0}>
+              <Text size="xs" muted truncate>
+                {selectedIds.length > 0
+                  ? `已选 ${selectedIds.length} · 省 ~${formatCompactNumber(savings)}`
+                  : `Vault 已省 ~${formatCompactNumber(inv.savedEstimatedTokens)} tok`}
+              </Text>
+            </Box>
+            <Box shrink={false}>
+              {disciplineNeedsRefresh ? (
+                <Button
+                  size="xs"
+                  variant="solid"
+                  tooltip="预览同步内置群聊纪律技能（绝不改 SOUL.md）"
+                  disabled={busy}
+                  onPress={() => void requestDisciplineRefreshPreview()}
+                >
+                  同步纪律
+                </Button>
+              ) : (
+                <Button
+                  size="xs"
+                  variant="solid"
+                  tooltip="预览归档已选全局技能至 Vault"
+                  disabled={busy || selectedIds.length === 0}
+                  onPress={() => void requestArchivePreview()}
+                >
+                  预览归档
+                </Button>
+              )}
+            </Box>
           </Row>
 
           {renderSkillsGlobalSection({

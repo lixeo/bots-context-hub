@@ -55,22 +55,24 @@ export default function Panel() {
     <Stack gap="sm">
       <Row justify="between" align="center" gap="xs">
         <Box grow minWidth={0}>
+          <Text size="sm" weight="semibold" truncate>
+            Context Hub
+          </Text>
+        </Box>
+        <Box shrink={false}>
           <Row gap="xs" align="center">
-            <Text size="sm" weight="semibold" truncate>
-              Context Hub
-            </Text>
             <Badge tone={statusTone}>{statusLabel}</Badge>
+            <IconButton
+              icon="refresh"
+              label="刷新"
+              tooltip="刷新全部视图"
+              variant="ghost"
+              size="xs"
+              disabled={anyLoading}
+              onPress={() => refreshAll()}
+            />
           </Row>
         </Box>
-        <IconButton
-          icon="refresh"
-          label="刷新"
-          tooltip="刷新全部视图"
-          variant="ghost"
-          size="xs"
-          disabled={anyLoading}
-          onPress={() => refreshAll()}
-        />
       </Row>
 
       <Tabs

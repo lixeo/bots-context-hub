@@ -378,6 +378,8 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
   })
 
   view = await mount(panel, { host: faultHost, persisted: { plugin: { activeTab: stored('hub', 1) } } })
+  assert.ok(view.find({ type: 'ListItem', label: 'Healthy Tab 1 Entry' }))
+  await view.press({ type: 'ListItem', label: 'Healthy Tab 1 Entry' })
   assert.ok(view.find({ text: 'ctx://demo/item-1' }))
   await view.unmount()
 

@@ -144,6 +144,7 @@ test('P1-10: byte-trimmed 9-entry scope shows next page, irregular offset stack 
   // 1. Select literal scope named "__all__" -> must query worker with { scope: '__all__' } (not confused with ALL!)
   await view.select({ label: 'Scope 切换' }, 'scope:__all__')
   assert.equal(requestedOverviews[requestedOverviews.length - 1].scope, '__all__')
+  await view.press({ type: 'ListItem', label: 'Doc in __all__' })
   assert.ok(view.find({ text: 'ctx://__all__/doc' }))
 
   // 2. Select byte-trimmed 9-entry scope (totalEntries 9 < entriesLimit 50) -> pagination MUST appear and return exact offset 3 -> 0!
@@ -161,6 +162,7 @@ test('P1-10: byte-trimmed 9-entry scope shows next page, irregular offset stack 
   assert.ok(view.find({ text: /Broken scope boom/ }))
   await view.press({ text: '切回全部' })
   assert.equal(requestedOverviews[requestedOverviews.length - 1].scope, undefined)
+  await view.press({ type: 'ListItem', label: 'Doc in long9' })
   assert.ok(view.find({ text: 'ctx://long9/doc' }))
 
   // 4. P1-01: Compliance section inside Groups when CLI unavailable MUST hide concrete disk bot command and show warning + retry!
@@ -285,6 +287,7 @@ test('Round-4: persisted selectedScope v2 migration (all / scope:long9 / __all__
   assert.ok(view.find({ text: '回到首批' }))
   assert.ok(view.find({ text: '上一批' }))
   await view.press({ text: '回到首批' })
+  await view.press({ type: 'ListItem', label: 'Item 0' })
   assert.ok(view.find({ text: 'ctx://all/item-0' }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

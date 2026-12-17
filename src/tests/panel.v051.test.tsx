@@ -375,6 +375,8 @@ test('v0.5.1 Panel: progressive disclosure, live healthy->alert/pending auto-exp
   await view.toggle({ type: 'Collapsible', label: /存储诊断与 Phase 1/ })
   assert.ok(view.find({ type: 'KeyValue', label: 'Context Hub 指标' }))
   assert.ok(view.find({ type: 'List', label: 'Phase 1 文件列表' }))
+  assert.equal(view.find({ type: 'Button', text: '复制句柄' }), null)
+  await view.press({ type: 'ListItem', label: 'Doc 1' })
   await view.toggle({ type: 'Collapsible', label: '条目元信息' })
   assert.ok(view.find({ type: 'KeyValue', label: '条目元信息' }))
 

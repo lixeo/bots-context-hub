@@ -1,6 +1,7 @@
 // Tab 4: Shared Context Hub redesigned for 280px narrow sidebar.
 import {
   Badge,
+  Box,
   Button,
   Callout,
   Code,
@@ -41,6 +42,7 @@ import {
   encodeScopeOption,
   entriesOffsetAtom,
   entryOffsetStack,
+  entrySelectSeqAtom,
   groupsOverviewAtom,
   handleBoxOpen,
   hubError,
@@ -55,9 +57,9 @@ import {
   setSectionOpen
 } from '../state'
 
-function truncateGoal(goal: string, maxChars = 72): string {
-  const clean = goal.replace(/\s+/g, ' ').trim()
-  if (!clean) return '（缺 goal）'
+function truncateText(text: string, maxChars = 72, emptyFallback = ''): string {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  if (!clean) return emptyFallback
   return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean
 }
 
@@ -121,10 +123,11 @@ export function renderHubTab() {
     ? validOverview.ssots.find((s) => s.scope === ssotScope)
     : undefined
 
+  const selectSeq = read(entrySelectSeqAtom)
   const detailTriggerKey = detErr
     ? `err:${detErr}`
-    : validDetail
-      ? `detail:${validDetail.handle}`
+    : selectSeq > 0 && validDetail
+      ? `detail:${validDetail.handle}:${selectSeq}`
       : ''
 
   return (
@@ -180,15 +183,19 @@ export function renderHubTab() {
               />
               {matchedGroupScope && scopeName !== matchedGroupScope ? (
                 <Row justify="between" align="center" gap="xs">
-                  <Text size="xs" muted truncate>{`群组：${matchedGroupScope}`}</Text>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    tooltip={`按当前群组筛选 Scope：${matchedGroupScope}`}
-                    onPress={() => handleScopeChange(encodeScopeOption(matchedGroupScope))}
-                  >
-                    切到群组
-                  </Button>
+                  <Box grow minWidth={0}>
+                    <Text size="xs" muted truncate>{`群组：${matchedGroupScope}`}</Text>
+                  </Box>
+                  <Box shrink={false}>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      tooltip={`按当前群组筛选 Scope：${matchedGroupScope}`}
+                      onPress={() => handleScopeChange(encodeScopeOption(matchedGroupScope))}
+                    >
+                      切到群组
+                    </Button>
+                  </Box>
                 </Row>
               ) : null}
             </CompactSection>
@@ -218,7 +225,7 @@ export function renderHubTab() {
             }
           >
             <Text size="xs" weight={currentSsot?.exists ? 'medium' : 'regular'} muted={!currentSsot?.exists}>
-              {currentSsot?.exists ? truncateGoal(currentSsot.goal) : '尚未初始化，可通过 ctx_ssot_patch 写入。'}
+              {currentSsot?.exists ? truncateText(currentSsot.goal, 72, '（缺 goal）') : '尚未初始化，可通过 ctx_ssot_patch 写入。'}
             </Text>
           </CompactSection>
 
@@ -399,7 +406,7 @@ export function renderHubTab() {
                     {showHandleBox ? <CodeView code={validDetail.handle} label="可复制 Handle" /> : null}
 
                     {validDetail.summary ? (
-                      <Text size="xs" muted>{validDetail.summary}</Text>
+                      <Text size="xs" muted>{truncateText(validDetail.summary, 80)}</Text>
                     ) : null}
 
                     {validDetail.sections.length > 1 ? (

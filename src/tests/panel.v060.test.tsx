@@ -422,7 +422,7 @@ test('v0.6.0 Panel: Groups default first screen, group switching, preview auto-e
   assert.ok(view.find({ type: 'Select', label: '切换群组' }))
   assert.ok(view.find({ type: 'Button', text: '对齐预览' }))
   assert.ok(view.find({ type: 'Badge', text: '缺MCP' }))
-  assert.ok(view.find({ type: 'Badge', text: 'L1待更' }))
+  assert.ok(view.find({ type: 'Badge', text: '缺L1' }))
   assert.ok(view.find({ type: 'Badge', text: '远端' }))
   // Detailed member metadata (shared groups, inferred activity) folded by default
   assert.equal(view.find({ type: 'Text', text: /推断活动.*（推断）/ }), null)

@@ -137,8 +137,12 @@ test('v0.6.1 280px narrow-sidebar layout: 2-char tabs, zero Cards, 2x2 KPI grids
   }
 
   let hasAttrWarning = false
+  let hasGlobalSkillsWarning = false
   const buildUsage = (): UsageMetrics => ({
     ...usageFixture,
+    globalSkillsCount: hasGlobalSkillsWarning ? 35 : 10,
+    globalSkillsThreshold: 30,
+    globalSkillsWarning: hasGlobalSkillsWarning,
     claude: { ...usageFixture.claude, available: true, freshnessStatus: 'fresh', totalTokens: 400_000_000, cacheReadRatio: 0.92 },
     codex: { ...usageFixture.codex, available: true, freshnessStatus: 'fresh', totalTokens: 1_000_000_000, cacheReadRatio: 0.99 },
     l3: { status: 'ok', days: [{ day: '2026-12-17', created: 1, updated: 2 }], totalChars: 12000, savedChars: 11200, missingAuthors: 0, authors: [], ssots: [] },
@@ -322,6 +326,11 @@ test('v0.6.1 280px narrow-sidebar layout: 2-char tabs, zero Cards, 2x2 KPI grids
       0,
       `${tabName} should not use high-padding Card`
     )
+    assert.equal(
+      nodes.filter((n) => n.type === 'Collapsible' && n.props?.open === true).length,
+      0,
+      `${tabName} should have 0 default-expanded Collapsibles on first screen`
+    )
     const grids = nodes.filter((n) => n.type === 'Grid' && n.props?.columns === 2)
     assert.ok(grids.length >= 1, `${tabName} should render a 2-column KPI Grid`)
     for (const badge of nodes.filter((n) => n.type === 'Badge')) {
@@ -345,6 +354,8 @@ test('v0.6.1 280px narrow-sidebar layout: 2-char tabs, zero Cards, 2x2 KPI grids
   assert.ok(view.find({ type: 'Badge', text: 'MCP ✓' }))
   assert.ok(view.find({ type: 'Badge', text: 'L1 ✓' }))
   assert.ok(view.find({ type: 'Badge', text: '缺MCP' }))
+  // N3: missing L1 takes priority over disciplineOutdated -> shows 缺L1
+  assert.ok(view.find({ type: 'Badge', text: '缺L1' }))
 
   // Tab 2: 用量
   await view.select({ label: 'Context Hub 视图' }, 'metrics')
@@ -360,13 +371,19 @@ test('v0.6.1 280px narrow-sidebar layout: 2-char tabs, zero Cards, 2x2 KPI grids
   await view.press({ type: 'IconButton', label: '明细 Builder-Codex' })
   assert.ok(view.find({ type: 'KeyValue', label: 'Builder-Codex 明细' }))
   assert.equal(view.find({ type: 'KeyValue', label: 'Architect-Gemini-Long-Name 明细' }), null)
-  // 口径与告警 stays collapsed when warnings empty, auto-expands on live warning via triggerKey, and allows manual collapse
+  // 口径与告警 stays collapsed when warnings empty, auto-expands on live attributionWarnings OR globalSkillsWarning (N5), and allows manual collapse
   assert.equal(view.find({ type: 'Callout', text: /归因告警/ }), null)
   hasAttrWarning = true
   await view.press({ type: 'Button', text: '刷新' })
   assert.ok(view.find({ type: 'Callout', text: /归因告警/ }))
   await view.toggle({ type: 'Collapsible', label: /口径与告警/ })
   assert.equal(view.find({ type: 'Callout', text: /归因告警/ }), null)
+  hasAttrWarning = false
+  hasGlobalSkillsWarning = true
+  await view.press({ type: 'Button', text: '刷新' })
+  assert.ok(view.find({ type: 'Callout', text: /全局技能超阈值/ }))
+  await view.toggle({ type: 'Collapsible', label: /口径与告警/ })
+  assert.equal(view.find({ type: 'Callout', text: /全局技能超阈值/ }), null)
 
   // Tab 3: 技能
   await view.select({ label: 'Context Hub 视图' }, 'skills')
@@ -380,18 +397,23 @@ test('v0.6.1 280px narrow-sidebar layout: 2-char tabs, zero Cards, 2x2 KPI grids
   await view.toggle({ type: 'Collapsible', label: /筛选与批量/ })
   assert.ok(view.find({ type: 'Button', text: '低频官方' }))
 
-  // Tab 4: 知识
+  // Tab 4: 知识 (N1: entry detail stays collapsed on initial load; expands only on explicit entry click!)
   await view.select({ label: 'Context Hub 视图' }, 'hub')
   assertNarrowBudget('知识')
   assert.ok(view.find({ type: 'Text', text: '8.4k字' }))
   assert.ok(view.find({ type: 'ListItem', label: '设计文档 6' }))
   assert.equal(view.find({ type: 'ListItem', label: '设计文档 7' }), null)
-  // Entry detail is expanded via triggerKey for selected entry and allows manual collapse without lock-in
+  assert.equal(view.find({ type: 'Button', text: '复制句柄' }), null)
+  // Clicking an entry explicitly expands 条目详情 via triggerKey, and manual collapse never locks!
+  await view.press({ type: 'ListItem', label: '设计文档 1' })
   assert.ok(view.find({ type: 'Button', text: '复制句柄' }))
   await view.press({ type: 'Button', text: '复制句柄' })
   assert.ok(view.find({ label: '可复制 Handle' }))
   await view.toggle({ type: 'Collapsible', label: /条目详情/ })
   assert.equal(view.find({ type: 'Button', text: '隐藏句柄' }), null)
+  // Clicking the same entry again re-expands cleanly via entrySelectSeqAtom
+  await view.press({ type: 'ListItem', label: '设计文档 1' })
+  assert.ok(view.find({ type: 'Button', text: '复制句柄' }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

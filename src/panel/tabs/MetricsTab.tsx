@@ -259,8 +259,14 @@ export function renderMetricsTab() {
         ? '未建库'
         : '异常'
 
-  const alertsTriggerKey =
-    attributionWarnings.length > 0 ? `attr:${attributionWarnings.join('|')}` : ''
+  const alertTriggerParts: string[] = []
+  if (attributionWarnings.length > 0) {
+    alertTriggerParts.push(`attr:${attributionWarnings.join('|')}`)
+  }
+  if (usage?.globalSkillsWarning) {
+    alertTriggerParts.push(`skills:${usage.globalSkillsCount}/${usage.globalSkillsThreshold}`)
+  }
+  const alertsTriggerKey = alertTriggerParts.join('|')
 
   return (
     <Stack gap="sm">

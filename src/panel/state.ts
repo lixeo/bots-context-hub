@@ -11,7 +11,6 @@ import type {
   HubOverview,
   LocalCommandRequest,
   SkillArchivePreview,
-  SkillCategory,
   SkillClearProjectionPreview,
   SkillGovernanceInventory,
   SkillMaintenancePreview,
@@ -31,14 +30,6 @@ export const LOW_FREQ_ORCA_SKILL_IDS = new Set([
   'jira-tickets',
   'linear-tickets'
 ])
-
-export const CATEGORY_LABELS: Record<SkillCategory, string> = {
-  'pstack-principle': 'pstack 原则',
-  'pstack-workflow': 'pstack 工作流',
-  'orca-bundled': 'Orca 官方',
-  'bot-discipline': 'Bot 纪律',
-  custom: '自定义'
-}
 
 export const PROFILE_LABELS: Record<string, string> = {
   'group-common': 'group-common（群聊公共基线）',
@@ -97,6 +88,7 @@ export const selectedScopeOption = atom<string>('selectedScope', ALL_SCOPES_VALU
 export const entriesOffsetAtom = atom<number>(0)
 export const entryOffsetStack = atom<number[]>([0])
 export const selectedHandle = atom<string | null>(null)
+export const entrySelectSeqAtom = atom<number>(0)
 export const selectedSection = atom<string>('all')
 export const pageHistory = atom<number[]>([0])
 export const handleBoxOpen = atom<boolean>(false)

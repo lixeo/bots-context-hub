@@ -164,8 +164,9 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
 
     view = await mount(panel, { host, persisted: { plugin: { activeTab: stored('hub', 2) } } })
 
-    // 1. End-to-end store.mjs -> worker.ts -> panel.tsx: select section 2, shrink doc in SQLite so real
+    // 1. End-to-end store.mjs -> worker.ts -> panel.tsx: click entry to expand detail, select section 2, shrink doc in SQLite so real
     // store.getEntry throws Section 2 not found (err.code = SECTION_NOT_FOUND), refresh -> auto-falls back to full doc!
+    await view.press({ type: 'ListItem', label: 'Multi-Section Doc' })
     await view.select({ label: '按章节预览' }, '2')
     assert.ok(view.find({ text: /Body 2/ }))
 
