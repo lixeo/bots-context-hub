@@ -1,11 +1,20 @@
 // Shared read-only Orca SQLite and bot.json metadata readers (zero message text / SOUL / MEMORY / secret reads).
 import fs from 'node:fs'
 import path from 'node:path'
-import type { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 import { openReadonlyDatabase } from '../../mcp/store.mjs'
 import { readRegularFileText } from '../plugin-paths'
 import type { GroupRemoteMemberInfo } from '../protocol'
 import { isRecord } from './compliance'
+
+export const DEFAULT_SNAPSHOT_MAX_BYTES = 128 * 1024 * 1024
+export const LARGE_DB_MAX_BYTES = 4 * 1024 * 1024 * 1024
+
+export interface OpenReadonlyOrcaDbOptions {
+  maxSnapshotBytes?: number
+  maxLargeDbBytes?: number
+}
 
 export interface ParsedGroupMemberRef {
   botId: string
@@ -58,10 +67,41 @@ function formatSnapshotWarning(label: string, err: unknown): string {
   return `只读快照打开 ${label} 失败（可能损坏、被锁定或权限受限），已安全降级。`
 }
 
+function inspectOptionalRegularSidecar(
+  filePath: string
+): { exists: boolean; valid: boolean; size: number } {
+  try {
+    const st = fs.lstatSync(filePath, { throwIfNoEntry: false })
+    if (!st) return { exists: false, valid: true, size: 0 }
+    if (st.isSymbolicLink() || !st.isFile()) return { exists: true, valid: false, size: 0 }
+    return { exists: true, valid: true, size: st.size }
+  } catch {
+    return { exists: true, valid: false, size: 0 }
+  }
+}
+
+function openDirectReadonly(target: string, label: string, warnings: string[]): DatabaseSync | null {
+  let db: DatabaseSync | null = null
+  try {
+    db = new DatabaseSync(target, { readOnly: true, timeout: 1500 })
+    db.exec('PRAGMA query_only = ON')
+    return db
+  } catch {
+    try {
+      db?.close()
+    } catch {
+      // Ignore close error on failed open.
+    }
+    warnings.push(`${label} 零拷贝只读打开失败（可能被锁定、损坏或权限受限），已安全降级。`)
+    return null
+  }
+}
+
 export function openReadonlyOrcaDb(
   dbPath: string,
   label: string,
-  warnings: string[]
+  warnings: string[],
+  options?: OpenReadonlyOrcaDbOptions
 ): DatabaseSync | null {
   let stat: fs.Stats | undefined
   try {
@@ -75,12 +115,49 @@ export function openReadonlyOrcaDb(
     warnings.push(`${label} 为符号链接或非普通文件，已跳过只读读取。`)
     return null
   }
-  try {
-    return openReadonlyDatabase(dbPath)
-  } catch (err) {
-    warnings.push(formatSnapshotWarning(label, err))
+
+  const walSidecar = inspectOptionalRegularSidecar(`${dbPath}-wal`)
+  const shmSidecar = inspectOptionalRegularSidecar(`${dbPath}-shm`)
+  const journalSidecar = inspectOptionalRegularSidecar(`${dbPath}-journal`)
+  if (!walSidecar.valid || !shmSidecar.valid || !journalSidecar.valid) {
+    warnings.push(`${label} 存在异常侧车文件（符号链接或非普通文件），已跳过只读读取。`)
     return null
   }
+
+  const maxSnapshotBytes = options?.maxSnapshotBytes ?? DEFAULT_SNAPSHOT_MAX_BYTES
+  const maxLargeDbBytes = options?.maxLargeDbBytes ?? LARGE_DB_MAX_BYTES
+  const totalBytes = stat.size + walSidecar.size
+
+  // 1. Small/normal databases (<= 128 MiB): always use isolated temp snapshot (zero host touches).
+  if (totalBytes <= maxSnapshotBytes) {
+    try {
+      return openReadonlyDatabase(dbPath)
+    } catch (err) {
+      warnings.push(formatSnapshotWarning(label, err))
+      return null
+    }
+  }
+
+  // 2. Large host databases (> 128 MiB): enforce hard ceiling and zero-new-shm invariant.
+  if (totalBytes > maxLargeDbBytes) {
+    warnings.push(`${label} 体积超过 4 GiB 安全上限，已安全降级。`)
+    return null
+  }
+
+  // 2a. Active host WAL with pre-existing regular -shm: zero-copy read-only open (never creates new -shm).
+  if (shmSidecar.exists) {
+    return openDirectReadonly(dbPath, label, warnings)
+  }
+
+  // 2b. Clean non-WAL large DB (no -wal, no -shm, no -journal): immutable URI read-only open.
+  if (!walSidecar.exists && !journalSidecar.exists) {
+    const uri = `${pathToFileURL(path.resolve(dbPath)).href}?mode=ro&immutable=1`
+    return openDirectReadonly(uri, label, warnings)
+  }
+
+  // 2c. Cold WAL (-wal exists without -shm) or active rollback journal: refuse direct open to uphold B1 zero-shm redline.
+  warnings.push(`${label} 超出只读快照上限且处于冷态 WAL/日志状态（缺少 -shm），为避免修改宿主目录已安全降级。`)
+  return null
 }
 
 function addFormerSessions(
