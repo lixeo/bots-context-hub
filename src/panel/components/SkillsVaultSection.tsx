@@ -94,12 +94,7 @@ export function renderSkillsVaultSection(props: SkillsVaultSectionProps) {
                     .filter(s => s.category === group && !getGlobalSkillReferences(inv, s).referenced)
                     .map(s => s.skillId)
                   const all = ids.length > 0 && ids.every(id => selected.has(id))
-                  const pendingVaultTriggerKey =
-    inv.pendingVaultOperations.length > 0
-      ? inv.pendingVaultOperations.map((op) => `${op.action}:${op.skillId}:${op.phase}`).join(',')
-      : ''
-  const vaultListTriggerKey = restorePreview ? `restore:${restorePreview.previewToken}` : ''
-  return (
+                  return (
                     <Button key={group} size="xs" variant="outline" disabled={busy || !ids.length}
                       onPress={() => selectArchiveGroup(ids, !all)}>
                       {`${all ? '取消' : '全选'} ${group}`}
@@ -152,12 +147,7 @@ export function renderSkillsVaultSection(props: SkillsVaultSectionProps) {
                       refs.bots.length ? `活跃 Bot 投影：${refs.bots.join('、')}` : '',
                       refs.profiles.length ? `Profile 引用：${refs.profiles.join('、')}` : ''
                     ].filter(Boolean)
-                    const pendingVaultTriggerKey =
-    inv.pendingVaultOperations.length > 0
-      ? inv.pendingVaultOperations.map((op) => `${op.action}:${op.skillId}:${op.phase}`).join(',')
-      : ''
-  const vaultListTriggerKey = restorePreview ? `restore:${restorePreview.previewToken}` : ''
-  return (
+                    return (
                       <ListItem
                         key={skill.skillId}
                         icon="file-text"
