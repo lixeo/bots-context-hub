@@ -183,13 +183,16 @@ export function resolvePluginTargetScript(targetRelPath, options = {}) {
   if (dirExists(path.join(pluginsDir, preferredKey))) {
     // Target plugin directory exists: lock to this key and fail closed on any corruption.
     activeKey = preferredKey
+  } else if (preferredKey === LEGACY_PLUGIN_KEY && dirExists(path.join(pluginsDir, PRIMARY_PLUGIN_KEY))) {
+    // Pointer references uninstalled local.bots-context-hub, while lixeo.bots-context-hub is installed.
+    activeKey = PRIMARY_PLUGIN_KEY
   } else if (preferredKey !== LEGACY_PLUGIN_KEY && dirExists(path.join(pluginsDir, LEGACY_PLUGIN_KEY))) {
     // Fall back to local.bots-context-hub ONLY when the preferred plugin directory is absent/uninstalled.
     activeKey = LEGACY_PLUGIN_KEY
   } else {
     throw shimError(
       'SHIM_PLUGIN_NOT_INSTALLED',
-      `Bots Context Hub plugin is not installed (checked ${preferredKey}${preferredKey !== LEGACY_PLUGIN_KEY ? ` and ${LEGACY_PLUGIN_KEY}` : ''}). Install it with: orca plugin install lixeo/bots-context-hub`
+      `Bots Context Hub plugin is not installed (checked ${preferredKey}${preferredKey !== LEGACY_PLUGIN_KEY ? ` and ${LEGACY_PLUGIN_KEY}` : ` and ${PRIMARY_PLUGIN_KEY}`}). Install it with: orca plugin install lixeo/bots-context-hub`
     )
   }
 
@@ -214,10 +217,12 @@ export function resolvePluginTargetScript(targetRelPath, options = {}) {
   const versionDir = path.join(keyDir, contentHash)
   const targetPath = path.join(versionDir, ...targetRelPath.split('/'))
 
+  let pluginsReal
   let keyReal
   let versionReal
   let targetReal
   try {
+    pluginsReal = fs.realpathSync(pluginsDir)
     keyReal = fs.realpathSync(keyDir)
     versionReal = fs.realpathSync(versionDir)
     targetReal = fs.realpathSync(targetPath)
@@ -228,7 +233,11 @@ export function resolvePluginTargetScript(targetRelPath, options = {}) {
     )
   }
 
-  if (!isStrictlyInsideDir(keyReal, versionReal, platform) || !isStrictlyInsideDir(versionReal, targetReal, platform)) {
+  if (
+    !isStrictlyInsideDir(pluginsReal, keyReal, platform) ||
+    !isStrictlyInsideDir(keyReal, versionReal, platform) ||
+    !isStrictlyInsideDir(versionReal, targetReal, platform)
+  ) {
     throw shimError(
       'SHIM_PATH_ESCAPE',
       `Refusing to load "${targetRelPath}" outside plugin "${activeKey}" install root.`
@@ -328,7 +337,10 @@ function isStrictlyInsideDir(parentDir, childPath) {
 
 function resolveHubHome() {
   const envHome = typeof process.env.BOTS_CONTEXT_HUB_HOME === 'string' ? process.env.BOTS_CONTEXT_HUB_HOME.trim() : ''
-  return envHome ? path.resolve(envHome) : path.join(os.homedir(), '.orca', 'context-hub')
+  if (envHome) return path.resolve(envHome)
+  const envDb = typeof process.env.BOTS_CONTEXT_HUB_DB === 'string' ? process.env.BOTS_CONTEXT_HUB_DB.trim() : ''
+  if (envDb) return path.dirname(path.resolve(envDb))
+  return path.join(os.homedir(), '.orca', 'context-hub')
 }
 
 function resolveOrcaUserDataDir() {
@@ -387,6 +399,8 @@ function resolveTarget() {
   let activeKey
   if (dirExists(path.join(pluginsDir, preferredKey))) {
     activeKey = preferredKey
+  } else if (preferredKey === LEGACY_PLUGIN_KEY && dirExists(path.join(pluginsDir, PRIMARY_PLUGIN_KEY))) {
+    activeKey = PRIMARY_PLUGIN_KEY
   } else if (preferredKey !== LEGACY_PLUGIN_KEY && dirExists(path.join(pluginsDir, LEGACY_PLUGIN_KEY))) {
     activeKey = LEGACY_PLUGIN_KEY
   } else {
@@ -406,10 +420,12 @@ function resolveTarget() {
 
   const versionDir = path.join(keyDir, contentHash)
   const targetPath = path.join(versionDir, ...TARGET_REL_PATH.split('/'))
+  let pluginsReal
   let keyReal
   let versionReal
   let targetReal
   try {
+    pluginsReal = fs.realpathSync(pluginsDir)
     keyReal = fs.realpathSync(keyDir)
     versionReal = fs.realpathSync(versionDir)
     targetReal = fs.realpathSync(targetPath)
@@ -417,7 +433,11 @@ function resolveTarget() {
     fail('SHIM_TARGET_MISSING', \`Plugin "\${activeKey}" is missing "\${TARGET_REL_PATH}". Reinstall or update the plugin.\`)
   }
 
-  if (!isStrictlyInsideDir(keyReal, versionReal) || !isStrictlyInsideDir(versionReal, targetReal)) {
+  if (
+    !isStrictlyInsideDir(pluginsReal, keyReal) ||
+    !isStrictlyInsideDir(keyReal, versionReal) ||
+    !isStrictlyInsideDir(versionReal, targetReal)
+  ) {
     fail('SHIM_PATH_ESCAPE', \`Refusing to load "\${TARGET_REL_PATH}" outside plugin "\${activeKey}".\`)
   }
   return targetReal

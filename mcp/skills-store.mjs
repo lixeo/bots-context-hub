@@ -407,21 +407,24 @@ function readLockOwner(lockPath) {
   if (entry.stat.isDirectory()) {
     const ownerFile = path.join(lockPath, LOCK_OWNER_FILENAME)
     const ownerEntry = diskEntry(ownerFile)
+    const uninitialized = (mtimeMs) => ({
+      kind: 'dir',
+      id: entry.id,
+      pid: null,
+      token: null,
+      parentId: null,
+      lockName: path.basename(lockPath),
+      uninitializedStale: Date.now() - mtimeMs >= UNINITIALIZED_LOCK_GRACE_MS
+    })
     if (!ownerEntry?.stat.isFile()) {
-      const ageMs = Date.now() - Number(entry.stat.mtimeMs)
-      return {
-        kind: 'dir',
-        id: entry.id,
-        pid: null,
-        token: null,
-        parentId: null,
-        lockName: path.basename(lockPath),
-        uninitializedStale: ageMs >= UNINITIALIZED_LOCK_GRACE_MS
-      }
+      return uninitialized(Number(entry.stat.mtimeMs))
     }
+    const ownerMtime = Math.max(Number(entry.stat.mtimeMs), Number(ownerEntry.stat.mtimeMs))
     try {
       const data = JSON.parse(readRegularFile(ownerFile, ownerEntry.id, { allowHardlinks: true }).toString('utf8'))
-      if (!Number.isSafeInteger(data?.pid) || data.pid <= 0 || typeof data.ownerToken !== 'string') return null
+      if (!Number.isSafeInteger(data?.pid) || data.pid <= 0 || typeof data.ownerToken !== 'string') {
+        return uninitialized(ownerMtime)
+      }
       return {
         kind: 'dir',
         id: entry.id,
@@ -432,13 +435,25 @@ function readLockOwner(lockPath) {
         uninitializedStale: false
       }
     } catch {
-      return null
+      return uninitialized(ownerMtime)
     }
   }
   if (entry.stat.isFile()) {
+    const ageMs = Date.now() - Number(entry.stat.mtimeMs)
+    const uninitializedFile = () => ({
+      kind: 'file',
+      id: entry.id,
+      pid: null,
+      token: null,
+      parentId: null,
+      lockName: path.basename(lockPath),
+      uninitializedStale: ageMs >= UNINITIALIZED_LOCK_GRACE_MS
+    })
     try {
       const data = JSON.parse(readRegularFile(lockPath, entry.id, { allowHardlinks: true }).toString('utf8'))
-      if (!Number.isSafeInteger(data?.pid) || data.pid <= 0 || typeof data.ownerToken !== 'string') return null
+      if (!Number.isSafeInteger(data?.pid) || data.pid <= 0 || typeof data.ownerToken !== 'string') {
+        return uninitializedFile()
+      }
       return {
         kind: 'file',
         id: entry.id,
@@ -449,13 +464,14 @@ function readLockOwner(lockPath) {
         uninitializedStale: false
       }
     } catch {
-      return null
+      return uninitializedFile()
     }
   }
   return null
 }
 
 function removeOwnedLockEntry(lockPath, owner) {
+  if (diskEntry(lockPath)?.id !== owner.id) return
   if (owner.kind === 'dir') {
     const ownerFile = path.join(lockPath, LOCK_OWNER_FILENAME)
     try { fs.unlinkSync(ownerFile) } catch (err) { if (err?.code !== 'ENOENT') throw err }
@@ -468,11 +484,17 @@ function removeOwnedLockEntry(lockPath, owner) {
 function withLock(lockPath, parent, deadline, fn) {
   const token = crypto.randomBytes(16).toString('hex')
   let acquired = false
+  let lockDirId = null
   try {
     while (!acquired) {
       assertDirectory(parent.dir, parent.id)
       try {
         fs.mkdirSync(lockPath, { mode: 0o700 })
+        const created = diskEntry(lockPath)
+        if (!created?.stat.isDirectory()) {
+          throw createStoreError('LOCK_ERROR', 'Unable to verify published lock directory')
+        }
+        lockDirId = created.id
         acquired = true
       } catch (err) {
         if (err?.code !== 'EEXIST') throw createStoreError('LOCK_ERROR', 'Unable to publish exclusive lock')
@@ -497,6 +519,7 @@ function withLock(lockPath, parent, deadline, fn) {
         }
       }
     }
+    assertDirectory(lockPath, lockDirId)
     const ownerFile = path.join(lockPath, LOCK_OWNER_FILENAME)
     fs.writeFileSync(
       ownerFile,
@@ -507,9 +530,14 @@ function withLock(lockPath, parent, deadline, fn) {
   } finally {
     try {
       assertDirectory(parent.dir, parent.id)
-      if (acquired) {
+      if (acquired && lockDirId) {
         const current = readLockOwner(lockPath)
-        if (current && current.kind === 'dir' && (current.token === token || current.token === null)) {
+        if (
+          current &&
+          current.kind === 'dir' &&
+          current.id === lockDirId &&
+          (current.token === token || current.token === null)
+        ) {
           removeOwnedLockEntry(lockPath, current)
         }
       }
@@ -2505,7 +2533,7 @@ function readBotTransaction(botDir) {
   } catch {
     throw createStoreError('MANIFEST_CORRUPT', 'Bot transaction could not be read')
   }
-  if (!isPlainObject(operation) || !['projection', 'clear_projection'].includes(operation.action) ||
+  if (!isPlainObject(operation) || !['projection', 'clear_projection', 'refresh_discipline'].includes(operation.action) ||
       !['add', 'update', 'remove'].includes(operation.kind) ||
       typeof operation.skillId !== 'string' || !SKILL_ID_RE.test(operation.skillId) ||
       !SHA256_RE.test(operation.botIdentity) || !SHA256_RE.test(operation.baseHash) ||
@@ -3751,6 +3779,14 @@ export function refreshVaultDisciplineSkill(bundleSkillDir, options = {}) {
       throw createStoreError('PREVIEW_STALE', 'Bundled discipline skill changed since preview')
     }
 
+    const prevRecord = hasOwn(manifest.archived, DISCIPLINE_SKILL_ID) ? manifest.archived[DISCIPLINE_SKILL_ID] : null
+    if (
+      prevRecord?.operation ||
+      (prevRecord?.state && prevRecord.state !== 'committed' && prevRecord.state !== 'retained_recovery')
+    ) {
+      throw createStoreError('RECOVERY_PENDING', 'Vault discipline skill has a pending transaction that must be recovered first')
+    }
+
     const destDir = path.join(vaultSkills.dir, DISCIPLINE_SKILL_ID)
     const existing = inspectSkillPackageStrict(DISCIPLINE_SKILL_ID, vaultSkills.dir, 'vault', new Set(), { includePackageHash: true })
     if (existing && existing.packageSha256 === bundleManifest.packageSha256) {
@@ -3770,6 +3806,8 @@ export function refreshVaultDisciplineSkill(bundleSkillDir, options = {}) {
     let stagedCreated = false
     let backupCreated = false
     let movedOldToBackup = false
+    let movedNewToDest = false
+    let manifestCommitted = false
 
     try {
       fs.mkdirSync(stagingDir, { mode: 0o700 })
@@ -3789,8 +3827,8 @@ export function refreshVaultDisciplineSkill(bundleSkillDir, options = {}) {
 
       moveDirectoryNoReplace(stagingDir, destDir)
       stagedCreated = false
+      movedNewToDest = true
 
-      const prevRecord = hasOwn(manifest.archived, DISCIPLINE_SKILL_ID) ? manifest.archived[DISCIPLINE_SKILL_ID] : null
       const globalRootId = prevRecord?.originalGlobalRootId ?? regularDirectory(paths.globalSkillsDir)?.id
       manifest.archived[DISCIPLINE_SKILL_ID] = {
         skillId: DISCIPLINE_SKILL_ID,
@@ -3806,6 +3844,7 @@ export function refreshVaultDisciplineSkill(bundleSkillDir, options = {}) {
       }
       manifest.revision += 1
       atomicWriteJson(path.join(vaultRoot.dir, VAULT_MANIFEST_FILENAME), manifest)
+      manifestCommitted = true
 
       if (backupCreated) {
         makeWritableTree(backupDir)
@@ -3821,16 +3860,140 @@ export function refreshVaultDisciplineSkill(bundleSkillDir, options = {}) {
         newPackageSha256: bundleManifest.packageSha256
       }
     } catch (err) {
-      if (movedOldToBackup && !diskEntry(destDir)) {
-        try { moveDirectoryNoReplace(path.join(backupDir, 'old'), destDir) } catch {}
-      }
-      if (stagedCreated) {
-        try { makeWritableTree(stagingDir); fs.rmSync(stagingDir, { recursive: true, force: true }) } catch {}
-      }
-      if (backupCreated && !movedOldToBackup) {
-        try { makeWritableTree(backupDir); fs.rmSync(backupDir, { recursive: true, force: true }) } catch {}
+      if (!manifestCommitted) {
+        if (movedNewToDest) {
+          let vacated = false
+          try {
+            moveDirectoryNoReplace(destDir, stagingDir)
+            stagedCreated = true
+            vacated = true
+          } catch {
+            try {
+              makeWritableTree(destDir)
+              fs.rmSync(destDir, { recursive: true, force: true })
+              vacated = !diskEntry(destDir)
+            } catch {}
+          }
+          if (vacated) movedNewToDest = false
+        }
+        if (movedOldToBackup && !diskEntry(destDir)) {
+          try {
+            moveDirectoryNoReplace(path.join(backupDir, 'old'), destDir)
+            movedOldToBackup = false
+          } catch {}
+        }
+        if (stagedCreated) {
+          try { makeWritableTree(stagingDir); fs.rmSync(stagingDir, { recursive: true, force: true }) } catch {}
+        }
+        if (backupCreated && !movedOldToBackup) {
+          try { makeWritableTree(backupDir); fs.rmSync(backupDir, { recursive: true, force: true }) } catch {}
+        }
       }
       throw err
+    }
+  })
+}
+
+/**
+ * Atomically refresh ONLY the already-managed bots-group-context-discipline skill on a single Bot.
+ * Uses the Bot exclusive lock, transaction journal, and commitBotData so that the Bot's existing
+ * profile (including profile: null custom projections), all other managed/manual skills, and SOUL.md
+ * remain byte-for-byte untouched.
+ */
+export function refreshBotDisciplineSkill(botDirName, options = {}) {
+  const paths = resolveSkillPaths(options)
+  const beforeLock = verifyBotSelection(botDirName, paths, options.expectedBotId)
+  return withExclusiveLock(path.join(beforeLock.botDir, BOT_MANAGED_LOCK_FILENAME), () => {
+    const botInfo = verifyBotSelection(botDirName, paths, options.expectedBotId)
+    if (botInfo.identity !== beforeLock.identity) {
+      throw createStoreError('BOT_IDENTITY_MISMATCH', 'Bot directory changed before lock')
+    }
+    const bot = { dir: botInfo.botDir, id: botInfo.dirId }
+    const pending = readBotTransaction(bot.dir)
+    const { skills, manifest: initialManifest } = readBotPlanState(bot.dir, pending)
+    let manifest = initialManifest
+    const journalPath = path.join(bot.dir, BOT_TRANSACTION_FILENAME)
+    const save = (operation) => {
+      assertDirectory(bot.dir, bot.id)
+      atomicWriteJson(journalPath, operation)
+    }
+
+    if (pending) {
+      if (
+        pending.action !== 'refresh_discipline' ||
+        pending.skillId !== DISCIPLINE_SKILL_ID ||
+        pending.version === undefined
+      ) {
+        throw createStoreError('RECOVERY_PENDING', 'A Bot skill transaction must be retried first')
+      }
+      const plan = { bot, skills, botInfo, paths, preview: { profileName: manifest.profile } }
+      if (!isBotCleanup(pending, manifest)) {
+        resolveApprovedBotSource(pending, paths)
+        manifest = commitBotData(plan, pending, manifest, save)
+      }
+      cleanBotOperation(bot, pending, manifest, journalPath, save)
+      const rec = manifest.skills[DISCIPLINE_SKILL_ID]
+      return {
+        updated: true,
+        botId: botInfo.botId,
+        botName: botInfo.botName,
+        botDirName: botInfo.botDirName,
+        profileName: manifest.profile,
+        manifestRevision: manifest.revision,
+        sha256: rec?.sha256 ?? null,
+        packageSha256: rec?.packageSha256 ?? null
+      }
+    }
+
+    if (!hasOwn(manifest.skills, DISCIPLINE_SKILL_ID)) {
+      throw createStoreError('NOT_FOUND', 'Bot does not have a managed discipline skill projection')
+    }
+
+    const resolved = resolveSkillSourceForProjection(DISCIPLINE_SKILL_ID, paths)
+    if (!resolved) {
+      throw createStoreError('SKILL_NOT_FOUND', 'Discipline skill source is missing from Vault and Global')
+    }
+
+    const target = verifyManagedSkillTarget(skills.dir, DISCIPLINE_SKILL_ID, manifest)
+    if (!target.ok) {
+      throw createStoreError(target.reason, 'Managed discipline skill target cannot be overwritten safely')
+    }
+
+    if (
+      target.previous &&
+      target.previous.fingerprint === resolved.fingerprint &&
+      manifest.skills[DISCIPLINE_SKILL_ID].source === resolved.source
+    ) {
+      return {
+        updated: false,
+        botId: botInfo.botId,
+        botName: botInfo.botName,
+        botDirName: botInfo.botDirName,
+        profileName: manifest.profile,
+        manifestRevision: manifest.revision,
+        sha256: resolved.sha256,
+        packageSha256: resolved.packageSha256
+      }
+    }
+
+    const kind = target.previous ? 'update' : 'add'
+    assertDirectory(bot.dir, bot.id)
+    checkBotStep(bot, skills, DISCIPLINE_SKILL_ID, kind, target.previous, new Set())
+    const plan = { bot, skills, botInfo, paths, preview: { profileName: manifest.profile } }
+    const step = { kind, skillId: DISCIPLINE_SKILL_ID, previous: target.previous, source: resolved }
+    const operation = startBotOperation(plan, step, manifest, 'refresh_discipline', save)
+    manifest = commitBotData(plan, operation, manifest, save)
+    cleanBotOperation(bot, operation, manifest, journalPath, save)
+
+    return {
+      updated: true,
+      botId: botInfo.botId,
+      botName: botInfo.botName,
+      botDirName: botInfo.botDirName,
+      profileName: manifest.profile,
+      manifestRevision: manifest.revision,
+      sha256: resolved.sha256,
+      packageSha256: resolved.packageSha256
     }
   })
 }

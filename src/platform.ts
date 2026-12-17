@@ -81,28 +81,143 @@ export function isWindowsBatchFile(filePath: string): boolean {
   return /\.(?:cmd|bat)$/i.test(filePath.trim())
 }
 
-function escapeWinCmdArg(arg: string): string {
+const UNSAFE_WIN_CMD_CHAR_RE = /[\r\n\0%!"]/
+
+function assertSafeWinCmdToken(value: string, label: string): void {
+  if (typeof value !== 'string' || UNSAFE_WIN_CMD_CHAR_RE.test(value)) {
+    throw Object.assign(
+      new Error(`Refusing unsafe Windows cmd.exe character in ${label}.`),
+      { code: 'UNSAFE_WIN_CMD_ARG' }
+    )
+  }
+}
+
+function escapeWinCmdArg(arg: string, label: string): string {
+  assertSafeWinCmdToken(arg, label)
   if (!arg) return '""'
   if (/^[A-Za-z0-9_./:=+-]+$/.test(arg)) return arg
-  return `"${arg.replace(/"/g, '""')}"`
+  // Double trailing backslashes so CommandLineToArgvW does not escape the closing quote.
+  return `"${arg.replace(/(\\+)$/, '$1$1')}"`
+}
+
+export interface PlatformExecInvocation {
+  command: string
+  args: string[]
+  windowsVerbatimArguments: boolean
+}
+
+export interface PlatformExecOptions {
+  fileExists?: (candidate: string) => boolean
+  readBatchFile?: (batchPath: string) => string | null
+}
+
+function defaultFileExists(candidate: string): boolean {
+  try {
+    return fs.statSync(candidate).isFile()
+  } catch {
+    return false
+  }
+}
+
+function defaultReadBatchFile(batchPath: string): string | null {
+  try {
+    const stat = fs.lstatSync(batchPath)
+    if (!stat.isFile() || stat.size > 16 * 1024) return null
+    return fs.readFileSync(batchPath, 'utf8')
+  } catch {
+    return null
+  }
+}
+
+function expandBatchDirRef(rawPath: string, batchDir: string): string {
+  const withTrailingSep = batchDir.endsWith('\\') ? batchDir : `${batchDir}\\`
+  const expanded = rawPath
+    .replace(/%~dp0/gi, withTrailingSep)
+    .replace(/%dp0%/gi, withTrailingSep)
+  return path.win32.normalize(expanded)
+}
+
+function resolveWindowsBatchTarget(
+  cliPath: string,
+  options: PlatformExecOptions = {}
+): { command: string; prefixArgs: string[] } | null {
+  const fileExists = options.fileExists ?? defaultFileExists
+  const readBatchFile = options.readBatchFile ?? defaultReadBatchFile
+  const batchDir = path.win32.dirname(cliPath)
+
+  // 1. Prefer a direct sibling .exe (e.g. orca.cmd -> orca.exe) to bypass cmd.exe completely.
+  const siblingExe = cliPath.replace(/\.(?:cmd|bat)$/i, '.exe')
+  if (siblingExe !== cliPath && isStrictAbsolutePath(siblingExe, 'win32') && fileExists(siblingExe)) {
+    return { command: siblingExe, prefixArgs: [] }
+  }
+
+  // 2. Inspect simple .cmd/.bat shim wrappers for direct Node script or .exe delegation.
+  const content = readBatchFile(cliPath)
+  if (!content) return null
+  const lines = content.split(/\r?\n/)
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (!line || /^@?echo\b/i.test(line) || /^rem\b/i.test(line) || line.startsWith('::')) continue
+    // Pattern A: "<node.exe>" "<script.(m|c)?js>" %*
+    const nodeMatch = /^@?"([^"]+?node\.exe)"\s+"([^"]+?\.(?:mjs|cjs|js))"\s+%\*\s*$/i.exec(line)
+    if (nodeMatch) {
+      const nodeBin = expandBatchDirRef(nodeMatch[1], batchDir)
+      const scriptPath = expandBatchDirRef(nodeMatch[2], batchDir)
+      if (
+        isStrictAbsolutePath(nodeBin, 'win32') &&
+        isStrictAbsolutePath(scriptPath, 'win32') &&
+        fileExists(nodeBin) &&
+        fileExists(scriptPath)
+      ) {
+        return { command: nodeBin, prefixArgs: [scriptPath] }
+      }
+    }
+    // Pattern B: "<target.exe>" %*
+    const exeMatch = /^@?"([^"]+?\.exe)"\s+%\*\s*$/i.exec(line)
+    if (exeMatch) {
+      const exePath = expandBatchDirRef(exeMatch[1], batchDir)
+      if (isStrictAbsolutePath(exePath, 'win32') && fileExists(exePath)) {
+        return { command: exePath, prefixArgs: [] }
+      }
+    }
+  }
+  return null
 }
 
 /**
  * Node's execFile/execFileSync on Windows cannot directly invoke .cmd/.bat shims.
- * Wrap .cmd/.bat candidates through ComSpec (`cmd.exe /d /s /c`).
+ * Prefer resolving the underlying .exe or Node entry script directly; otherwise fall back
+ * to ComSpec (`cmd.exe /d /s /c`) with strict fail-closed character validation and
+ * `windowsVerbatimArguments: true`.
  */
 export function buildPlatformExecInvocation(
   cliPath: string,
   args: string[],
   platform: NodeJS.Platform = process.platform,
-  env: NodeJS.ProcessEnv = process.env
-): { command: string; args: string[] } {
+  env: NodeJS.ProcessEnv = process.env,
+  options: PlatformExecOptions = {}
+): PlatformExecInvocation {
   if (platform === 'win32' && isWindowsBatchFile(cliPath)) {
+    const direct = resolveWindowsBatchTarget(cliPath, options)
+    if (direct) {
+      return {
+        command: direct.command,
+        args: [...direct.prefixArgs, ...args],
+        windowsVerbatimArguments: false
+      }
+    }
+    assertSafeWinCmdToken(cliPath, 'cliPath')
     const comspec = (env.ComSpec || env.COMSPEC || 'cmd.exe').trim() || 'cmd.exe'
-    const cmdLine = `"${escapeWinCmdArg(cliPath)} ${args.map(escapeWinCmdArg).join(' ')}"`
-    return { command: comspec, args: ['/d', '/s', '/c', cmdLine] }
+    const quotedCli = `"${cliPath.replace(/(\\+)$/, '$1$1')}"`
+    const quotedArgs = args.map((arg, idx) => escapeWinCmdArg(arg, `args[${idx}]`))
+    const cmdLine = `"${quotedCli}${quotedArgs.length > 0 ? ` ${quotedArgs.join(' ')}` : ''}"`
+    return {
+      command: comspec,
+      args: ['/d', '/s', '/c', cmdLine],
+      windowsVerbatimArguments: true
+    }
   }
-  return { command: cliPath, args }
+  return { command: cliPath, args, windowsVerbatimArguments: false }
 }
 
 export function defaultIsExecutable(candidate: string): boolean {

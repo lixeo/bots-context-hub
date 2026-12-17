@@ -2089,11 +2089,67 @@ test('v0.5.0 Pillar 2: platform paths, Electron fallback, Windows .cmd wrapper, 
   assert.equal(electronFallback.source, 'electron-fallback')
   assert.deepEqual(electronFallback.env, { ELECTRON_RUN_AS_NODE: '1' })
 
-  // Windows .cmd wrapper via ComSpec
-  const cmdWrapped = buildPlatformExecInvocation('C:\\Tools\\orca.cmd', ['bot', 'list', '--json'], 'win32', { ComSpec: 'C:\\Windows\\System32\\cmd.exe' })
+  // B5: Windows .cmd direct .exe / Node shim resolution, ComSpec fallback with windowsVerbatimArguments: true, and injection rejection
+  const directSiblingExe = buildPlatformExecInvocation(
+    'C:\\Tools\\orca.cmd',
+    ['bot', 'list', '--json'],
+    'win32',
+    { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    { fileExists: (p) => p === 'C:\\Tools\\orca.exe', readBatchFile: () => null }
+  )
+  assert.equal(directSiblingExe.command, 'C:\\Tools\\orca.exe')
+  assert.deepEqual(directSiblingExe.args, ['bot', 'list', '--json'])
+  assert.equal(directSiblingExe.windowsVerbatimArguments, false)
+
+  const directNodeShim = buildPlatformExecInvocation(
+    'C:\\Tools\\orca.cmd',
+    ['bot', 'list', '--json'],
+    'win32',
+    { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    {
+      fileExists: (p) => p === 'C:\\Tools\\node.exe' || p === 'C:\\Tools\\cli.mjs',
+      readBatchFile: () => '@ECHO off\r\n"%~dp0\\node.exe" "%~dp0\\cli.mjs" %*\r\n'
+    }
+  )
+  assert.equal(directNodeShim.command, 'C:\\Tools\\node.exe')
+  assert.deepEqual(directNodeShim.args, ['C:\\Tools\\cli.mjs', 'bot', 'list', '--json'])
+  assert.equal(directNodeShim.windowsVerbatimArguments, false)
+
+  const cmdWrapped = buildPlatformExecInvocation(
+    'C:\\Tools\\orca.cmd',
+    ['bot', 'list', 'C:\\Program Files\\trail\\'],
+    'win32',
+    { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    { fileExists: () => false, readBatchFile: () => null }
+  )
   assert.equal(cmdWrapped.command, 'C:\\Windows\\System32\\cmd.exe')
+  assert.equal(cmdWrapped.windowsVerbatimArguments, true)
   assert.deepEqual(cmdWrapped.args.slice(0, 3), ['/d', '/s', '/c'])
   assert.match(cmdWrapped.args[3], /orca\.cmd/)
+  assert.ok(cmdWrapped.args[3].includes('"C:\\Program Files\\trail\\\\"'))
+
+  for (const badArg of ['%COMSPEC%&calc', 'a\ncalc', 'a\rcalc', 'foo!BAR!', 'foo" & calc', 'bad\0arg']) {
+    assert.throws(
+      () => buildPlatformExecInvocation(
+        'C:\\Tools\\orca.cmd',
+        ['bot', badArg],
+        'win32',
+        { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+        { fileExists: () => false, readBatchFile: () => null }
+      ),
+      (err: unknown) => err instanceof Error && 'code' in err && (err as { code?: string }).code === 'UNSAFE_WIN_CMD_ARG'
+    )
+  }
+  assert.throws(
+    () => buildPlatformExecInvocation(
+      'C:\\Tools\\%EVIL%\\orca.cmd',
+      ['bot', 'list'],
+      'win32',
+      { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+      { fileExists: () => false, readBatchFile: () => null }
+    ),
+    (err: unknown) => err instanceof Error && 'code' in err && (err as { code?: string }).code === 'UNSAFE_WIN_CMD_ARG'
+  )
 
   // formatWorkerCli applies escapePsNativeArg on Windows args (embedded quote & trailing backslash with space) and Electron env
   const psEscaped = main.formatWorkerCli('C:\\Orca\\Orca.exe', 'C:\\dir "q"\\cli-shim.mjs', 'win32', { ELECTRON_RUN_AS_NODE: '1' })
@@ -2217,10 +2273,16 @@ test('v0.5.0 Pillar 1: generalized publisher stale detection, shim classificatio
   assert.equal(main.isStaleHubServerPath(lixeoOldServer, lixeoCurrentServer), true)
   assert.equal(main.isStaleHubServerPath(localOldServer, lixeoCurrentServer), true)
 
-  // 2. Keep-warm bootstrap: writes shims + pointer idempotently, migrates panel-state, updates status bar, does NOT auto-migrate by default
-  const statusUpdates: Array<{ id: string; patch: Record<string, unknown> }> = []
+  // 2. Keep-warm bootstrap: writes shims + pointer idempotently, migrates panel-state, updates status bar via official host.call, does NOT auto-migrate by default
+  const statusUpdates: Array<{ method: string; params: Record<string, unknown> }> = []
   const fakeOrca = {
-    statusBar: { update: (id: string, patch: Record<string, unknown>) => { statusUpdates.push({ id, patch }) } }
+    host: {
+      has: (method: string) => method === 'statusBar.update',
+      call: async (method: string, params: Record<string, unknown>) => {
+        statusUpdates.push({ method, params })
+        return { ok: true as const }
+      }
+    }
   }
   const kw1 = await main.runKeepWarmBootstrap(fakeOrca as never, {
     hubHome,
@@ -2235,7 +2297,27 @@ test('v0.5.0 Pillar 1: generalized publisher stale detection, shim classificatio
   assert.equal(kw1.panelStateMigrated, true)
   assert.equal(kw1.autoMigratedCount, 0)
   assert.match(kw1.statusBarText ?? '', /待迁移 \(1\)/)
-  assert.equal(statusUpdates.at(-1)?.id, 'hub-status')
+  assert.equal(statusUpdates.at(-1)?.method, 'statusBar.update')
+  assert.equal(statusUpdates.at(-1)?.params.id, 'hub-status')
+  assert.equal(statusUpdates.at(-1)?.params.tone, 'warning')
+  assert.match(String(statusUpdates.at(-1)?.params.text ?? ''), /待迁移 \(1\)/)
+
+  // When host.has('statusBar.update') returns false, host.call must not be invoked
+  let suppressedCalls = 0
+  await main.runKeepWarmBootstrap({
+    host: {
+      has: () => false,
+      call: async () => { suppressedCalls += 1; return { ok: true as const } }
+    }
+  } as never, {
+    hubHome,
+    orcaUserDataDir: orcaUserData,
+    pluginRootDir: lixeoPluginRoot,
+    serverPath: lixeoCurrentServer,
+    runTools: readBotToolsForRunTools,
+    activeLookup: lookup
+  })
+  assert.equal(suppressedCalls, 0)
   assert.equal(
     fs.readFileSync(path.join(orcaUserData, 'plugins-data', 'lixeo.bots-context-hub', 'panel-state.json'), 'utf8'),
     legacyStateJson
@@ -2350,4 +2432,259 @@ test('v0.5.0 Pillar 1: generalized publisher stale detection, shim classificatio
     /New body/
   )
   assert.equal(fs.readFileSync(path.join(botsDir, 'bot-stale', 'SOUL.md'), 'utf8'), '# StaleBot\n## 群聊上下文与 Token 纪律\nOriginal SOUL')
+})
+
+test('Stage 2 regressions (B2, B3, N1-N5): activate resilience, single-skill discipline refresh, preview purity, custom env, dangling symlink, and rollback identity', async () => {
+  const root = createTempRoot()
+  const botsDir = path.join(root, 'bots')
+  const vaultDir = path.join(root, 'vault')
+  const globalSkillsDir = path.join(root, 'global-skills')
+  const orcaUserData = path.join(root, 'orca-userdata')
+  fs.mkdirSync(botsDir, { recursive: true })
+  fs.mkdirSync(globalSkillsDir, { recursive: true })
+  fs.mkdirSync(orcaUserData, { recursive: true })
+
+  process.env.BOTS_CONTEXT_HUB_BOTS_DIR = botsDir
+  process.env.BOTS_CONTEXT_HUB_SKILL_VAULT = vaultDir
+  process.env.BOTS_CONTEXT_HUB_GLOBAL_SKILLS_DIR = globalSkillsDir
+  process.env.BOTS_CONTEXT_HUB_ORCA_APPDATA = orcaUserData
+  process.env.BOTS_CONTEXT_HUB_ALIAS_DIRS = '[]'
+  process.env.BOTS_CONTEXT_HUB_NODE_PATH = process.execPath
+
+  // B2: Unwritable / file-occupied hubHome never rejects runKeepWarmBootstrap or activate()
+  const blockedHubHome = path.join(root, 'occupied-file')
+  fs.writeFileSync(blockedHubHome, 'not-a-directory')
+  const kwBlocked = await main.runKeepWarmBootstrap(null, {
+    hubHome: blockedHubHome,
+    orcaUserDataDir: orcaUserData,
+    activeLookup: { available: false, byId: new Map(), cliPath: null, bots: [], error: 'disabled' } as never
+  })
+  assert.equal(kwBlocked.shimsUpdated, false)
+  assert.equal(kwBlocked.pointerUpdated, false)
+  assert.equal(kwBlocked.panelStateMigrated, false)
+
+  // Verify activate() itself attaches .catch() and causes zero unhandled rejections under forced keep-warm with blocked hubHome
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  process.env.BOTS_CONTEXT_HUB_HOME = blockedHubHome
+  process.env.BOTS_CONTEXT_HUB_FORCE_KEEP_WARM = '1'
+  try {
+    await mountWorker(main)
+    await new Promise((r) => setTimeout(r, 30))
+  } finally {
+    delete process.env.BOTS_CONTEXT_HUB_FORCE_KEEP_WARM
+    process.off('unhandledRejection', onUnhandled)
+  }
+  assert.deepEqual(unhandled, [])
+
+  // Reset hubHome to a clean isolated directory (do NOT create it yet so we can test N5 read-only preview)
+  const freshHubHome = path.join(root, 'fresh-hub-home')
+  process.env.BOTS_CONTEXT_HUB_HOME = freshHubHome
+
+  // B3: Single-skill discipline refresh preserves profile: null custom projections AND never mutates unrelated role skills (tdd)
+  const mkSkill = (dir: string, name: string, body: string) => {
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: ${name}\n---\n# ${name}\n${body}\n`)
+  }
+  const bundleV1 = path.join(root, 'disc-v1')
+  const bundleV2 = path.join(root, 'disc-v2')
+  mkSkill(bundleV1, 'bots-group-context-discipline', 'Discipline V1')
+  mkSkill(bundleV2, 'bots-group-context-discipline', 'Discipline V2')
+  mkSkill(path.join(globalSkillsDir, 'tdd'), 'tdd', 'TDD ORIGINAL')
+  mkSkill(path.join(globalSkillsDir, 'my-custom-skill'), 'my-custom-skill', 'CUSTOM ORIGINAL')
+
+  const mkBot = (dirName: string, id: string, name: string, tools: unknown | null, soul: string) => {
+    const dir = path.join(botsDir, dirName)
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'bot.json'), JSON.stringify({ id, name }))
+    fs.writeFileSync(path.join(dir, 'SOUL.md'), soul)
+    if (tools !== null) {
+      fs.mkdirSync(path.join(dir, '.orca'), { recursive: true })
+      fs.writeFileSync(path.join(dir, '.orca', 'bot-tools.json'), JSON.stringify(tools, null, 2))
+    }
+  }
+  const oldHash = 'a'.repeat(64)
+  const newHash = 'b'.repeat(64)
+  const oldServer = path.join(orcaUserData, 'plugins', 'lixeo.bots-context-hub', oldHash, 'mcp', 'server.mjs')
+  const curServer = path.join(orcaUserData, 'plugins', 'lixeo.bots-context-hub', newHash, 'mcp', 'server.mjs')
+  fs.mkdirSync(path.dirname(curServer), { recursive: true })
+  fs.writeFileSync(curServer, '')
+
+  mkBot('builder-bot', 'bot-builder-1', 'BuilderBot', {
+    servers: [{
+      name: 'bots-context-hub',
+      command: process.execPath,
+      args: [oldServer],
+      id: 'builder-hub-id',
+      env: { BOTS_CONTEXT_HUB_DB: '/custom/db.sqlite', ELECTRON_RUN_AS_NODE: '1', CUSTOM_FLAG: 'keep' }
+    }]
+  }, '# Builder SOUL')
+  mkBot('custom-bot', 'bot-custom-1', 'CustomBot', null, '# Custom SOUL')
+  // Inactive residual bot on disk (NOT in active registry) for N4 verification
+  mkBot('inactive-bot', 'bot-inactive-1', 'InactiveBot', null, '# Inactive SOUL')
+
+  const activeRegistry = [
+    { id: 'bot-builder-1', name: 'BuilderBot', agent: 'claude' },
+    { id: 'bot-custom-1', name: 'CustomBot', agent: 'codex' }
+  ]
+  process.env.BOTS_CONTEXT_HUB_ACTIVE_BOTS = JSON.stringify(activeRegistry)
+
+  // Seed v1 discipline into Vault
+  const seedPrev = main.previewRefreshDisciplineAction({ bundleDir: bundleV1 })
+  main.applyRefreshDisciplineAction({ previewToken: seedPrev.previewToken! })
+
+  // Project builder profile onto BuilderBot (includes discipline + tdd) and custom skillIds (profile: null) onto CustomBot
+  const inv1 = main.buildSkillGovernanceInventory()
+  const builderBot = inv1.bots.find((b) => b.botId === 'bot-builder-1')!
+  const customBot = inv1.bots.find((b) => b.botId === 'bot-custom-1')!
+  const pBuilder = main.previewProjectionAction({ botHandle: builderBot.botHandle, profileName: 'builder' })
+  main.applyProjectionAction({ previewToken: pBuilder.previewToken })
+  const pCustom = main.previewProjectionAction({
+    botHandle: customBot.botHandle,
+    skillIds: ['bots-group-context-discipline', 'my-custom-skill']
+  })
+  main.applyProjectionAction({ previewToken: pCustom.previewToken })
+
+  // Mutate global tdd/SKILL.md AFTER projection! Refreshing discipline MUST NOT touch BuilderBot's tdd/SKILL.md!
+  mkSkill(path.join(globalSkillsDir, 'tdd'), 'tdd', 'TDD MUTATED IN GLOBAL')
+
+  const refreshPrev = main.previewRefreshDisciplineAction({ bundleDir: bundleV2 })
+  assert.equal(refreshPrev.affectedBots.length, 2)
+  const refreshApply = main.applyRefreshDisciplineAction({ previewToken: refreshPrev.previewToken! })
+  assert.deepEqual(refreshApply.failedBots, [])
+  assert.deepEqual(refreshApply.updatedBots.sort(), ['BuilderBot', 'CustomBot'])
+
+  // Verify BuilderBot: discipline updated to V2, tdd untouched (still TDD ORIGINAL), profile still 'builder', SOUL untouched
+  assert.match(fs.readFileSync(path.join(botsDir, 'builder-bot', 'skills', 'bots-group-context-discipline', 'SKILL.md'), 'utf8'), /Discipline V2/)
+  assert.match(fs.readFileSync(path.join(botsDir, 'builder-bot', 'skills', 'tdd', 'SKILL.md'), 'utf8'), /TDD ORIGINAL/)
+  const builderManifest = JSON.parse(fs.readFileSync(path.join(botsDir, 'builder-bot', 'skills', '.orca-skill-managed.json'), 'utf8'))
+  assert.equal(builderManifest.profile, 'builder')
+  assert.equal(fs.readFileSync(path.join(botsDir, 'builder-bot', 'SOUL.md'), 'utf8'), '# Builder SOUL')
+
+  // Verify CustomBot: discipline updated to V2, my-custom-skill untouched, profile stays null, SOUL untouched
+  assert.match(fs.readFileSync(path.join(botsDir, 'custom-bot', 'skills', 'bots-group-context-discipline', 'SKILL.md'), 'utf8'), /Discipline V2/)
+  assert.match(fs.readFileSync(path.join(botsDir, 'custom-bot', 'skills', 'my-custom-skill', 'SKILL.md'), 'utf8'), /CUSTOM ORIGINAL/)
+  const customManifest = JSON.parse(fs.readFileSync(path.join(botsDir, 'custom-bot', 'skills', '.orca-skill-managed.json'), 'utf8'))
+  assert.equal(customManifest.profile, null)
+  assert.equal(fs.readFileSync(path.join(botsDir, 'custom-bot', 'SOUL.md'), 'utf8'), '# Custom SOUL')
+
+  // N1: previewMigrationAction rejects missing active.cliPath and rejects missing probe result (defaults to 'unknown', not 'missing')
+  const lookupNoCli = {
+    ...main.queryActiveOrcaBots({ env: { BOTS_CONTEXT_HUB_ACTIVE_BOTS: JSON.stringify(activeRegistry) } }),
+    cliPath: undefined
+  }
+  await assert.rejects(
+    () => main.previewMigrationAction({ botIds: ['bot-builder-1'] }, { hubHome: freshHubHome, serverPath: curServer }, lookupNoCli),
+    (err: unknown) => err instanceof Error && 'code' in err && (err as { code?: string }).code === 'ORCA_CLI_UNAVAILABLE'
+  )
+
+  const lookupWithCli = {
+    ...lookupNoCli,
+    cliPath: path.join(root, 'orca-ide')
+  }
+  // N5: previewMigrationAction MUST NOT create freshHubHome / shims / pointer on disk!
+  const migPreview = await main.previewMigrationAction(
+    { botIds: ['bot-builder-1'] },
+    {
+      hubHome: freshHubHome,
+      orcaUserDataDir: orcaUserData,
+      serverPath: curServer,
+      runTools: async () => JSON.stringify({
+        ok: true,
+        result: { own: [{ name: 'bots-context-hub', remote: false, detail: `${process.execPath} ${oldServer}` }], inherited: [], problems: {} }
+      })
+    },
+    lookupWithCli
+  )
+  assert.equal(migPreview.usesShim, true)
+  assert.equal(fs.existsSync(freshHubHome), false)
+
+  // N1b: When runTools returns malformed JSON (audit unknown), preview rejects with UNSUPPORTED_MCP_STATE
+  await assert.rejects(
+    () => main.previewMigrationAction(
+      { botIds: ['bot-builder-1'] },
+      { hubHome: freshHubHome, serverPath: curServer, runTools: async () => '{}' },
+      lookupWithCli
+    ),
+    (err: unknown) => err instanceof Error && 'code' in err && (err as { code?: string }).code === 'UNSUPPORTED_MCP_STATE'
+  )
+
+  // N2 & N5: applyMigrationAction materializes shims, preserves custom env (BOTS_CONTEXT_HUB_DB, CUSTOM_FLAG), and strips stale ELECTRON_RUN_AS_NODE on standalone Node 24
+  const migApplied = main.applyMigrationAction({ previewToken: migPreview.previewToken }, { hubHome: freshHubHome, orcaUserDataDir: orcaUserData })
+  assert.equal(migApplied.status, 'committed')
+  assert.equal(fs.existsSync(resolveShimPaths({ hubHome: freshHubHome }).mcpShimPath), true)
+  const migratedTools = JSON.parse(fs.readFileSync(path.join(botsDir, 'builder-bot', '.orca', 'bot-tools.json'), 'utf8'))
+  const migratedHub = migratedTools.servers.find((s: { name: string }) => s.name === 'bots-context-hub')
+  assert.deepEqual(migratedHub.env, { BOTS_CONTEXT_HUB_DB: '/custom/db.sqlite', CUSTOM_FLAG: 'keep' })
+
+  // N3: rollback verifies bot.json identity before touching bot-tools.json; dangling symlink in plugins-data is not overwritten
+  fs.writeFileSync(path.join(botsDir, 'builder-bot', 'bot.json'), JSON.stringify({ id: 'different-bot-id', name: 'Swapped' }))
+  assert.throws(
+    () => main.rollbackMigrationAction({ txId: migApplied.txId }, { hubHome: freshHubHome }),
+    (err: unknown) => err instanceof Error && 'code' in err && (err as { code?: string }).code === 'BOT_IDENTITY_MISMATCH'
+  )
+  // Restore bot.json and verify rollback succeeds cleanly
+  fs.writeFileSync(path.join(botsDir, 'builder-bot', 'bot.json'), JSON.stringify({ id: 'bot-builder-1', name: 'BuilderBot' }))
+  const rb = main.rollbackMigrationAction({ txId: migApplied.txId }, { hubHome: freshHubHome })
+  assert.equal(rb.restoredCount, 1)
+
+  if (process.platform !== 'win32') {
+    const legacyDir = path.join(orcaUserData, 'plugins-data', 'local.bots-context-hub')
+    const targetDir = path.join(orcaUserData, 'plugins-data', 'lixeo.bots-context-hub')
+    fs.mkdirSync(legacyDir, { recursive: true })
+    fs.mkdirSync(targetDir, { recursive: true })
+    fs.writeFileSync(path.join(legacyDir, 'panel-state.json'), '{"ok":true}')
+    const danglingTarget = path.join(targetDir, 'panel-state.json')
+    fs.symlinkSync(path.join(root, 'does-not-exist.json'), danglingTarget)
+    const kwDangling = await main.runKeepWarmBootstrap(null, {
+      hubHome: freshHubHome,
+      orcaUserDataDir: orcaUserData,
+      pluginRootDir: path.join(orcaUserData, 'plugins', 'lixeo.bots-context-hub', newHash),
+      activeLookup: lookupWithCli,
+      runTools: async () => JSON.stringify({ ok: true, result: { own: [], inherited: [], problems: {} } })
+    })
+    assert.equal(kwDangling.panelStateMigrated, false)
+    assert.equal(fs.lstatSync(danglingTarget).isSymbolicLink(), true)
+  }
+
+  // N4: Inactive residual bot with stale discipline skill does NOT trigger status bar 'Hub · 纪律待刷新'
+  const realBundleDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'skills', 'bots-group-context-discipline')
+  const syncRealPrev = main.previewRefreshDisciplineAction({ bundleDir: realBundleDir })
+  if (syncRealPrev.previewToken) {
+    main.applyRefreshDisciplineAction({ previewToken: syncRealPrev.previewToken })
+  }
+  // Give inactive-bot a stale managed discipline record
+  const inactiveSkillsDir = path.join(botsDir, 'inactive-bot', 'skills')
+  mkSkill(path.join(inactiveSkillsDir, 'bots-group-context-discipline'), 'bots-group-context-discipline', 'STALE INACTIVE')
+  fs.writeFileSync(path.join(inactiveSkillsDir, '.orca-skill-managed.json'), JSON.stringify({
+    version: 2,
+    revision: 1,
+    profile: 'group-common',
+    skills: {
+      'bots-group-context-discipline': {
+        skillId: 'bots-group-context-discipline',
+        source: 'vault',
+        sha256: '0'.repeat(64),
+        packageSha256: '0'.repeat(64),
+        fingerprint: '0'.repeat(64),
+        fingerprintVersion: 2,
+        directoryId: 'dummy',
+        profile: 'group-common',
+        projectedAt: Date.now()
+      }
+    }
+  }))
+  const lookupN4 = { ...lookupWithCli, cliPath: path.join(root, 'orca-ide-n4') }
+  const kwN4 = await main.runKeepWarmBootstrap(null, {
+    hubHome: freshHubHome,
+    orcaUserDataDir: orcaUserData,
+    pluginRootDir: path.join(orcaUserData, 'plugins', 'lixeo.bots-context-hub', newHash),
+    activeLookup: lookupN4,
+    runTools: async () => JSON.stringify({
+      ok: true,
+      result: { own: [{ name: 'bots-context-hub', remote: false, detail: `${process.execPath} ${resolveShimPaths({ hubHome: freshHubHome }).mcpShimPath}` }], inherited: [], problems: {} }
+    })
+  })
+  assert.equal(kwN4.statusBarText, 'Hub · 2/2')
 })

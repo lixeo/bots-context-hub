@@ -905,6 +905,8 @@ function buildNodeHelperEnv() {
     if (process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot
     if (process.env.SYSTEMROOT) env.SYSTEMROOT = process.env.SYSTEMROOT
     if (process.env.COMSPEC) env.COMSPEC = process.env.COMSPEC
+    if (process.env.TEMP) env.TEMP = process.env.TEMP
+    if (process.env.TMP) env.TMP = process.env.TMP
   }
   return env
 }
@@ -978,6 +980,7 @@ try {
 let db;
 try {
   db = new DatabaseSync(source, { readOnly: true, timeout: 250 });
+  db.exec('PRAGMA temp_store = MEMORY');
   const escapedDest = dest.replaceAll("'", "''");
   db.exec("VACUUM INTO '" + escapedDest + "'");
   if (process.platform !== 'win32') {

@@ -38,6 +38,7 @@ import {
   previewRestoreSkills,
   previewVaultMaintenance,
   readVaultManifest,
+  refreshVaultDisciplineSkill,
   resolveSkillPaths,
   resolveWindowsPowerShellPath,
   restoreSkills,
@@ -2513,6 +2514,91 @@ describe('v0.4.0 regressions (SSOT tail-first, CJK/substring/handle search, list
         if (!(k in savedEnv)) delete process.env[k]
       }
       Object.assign(process.env, savedEnv)
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test('B4 & B6: refreshVaultDisciplineSkill blocks RECOVERY_PENDING and rolls back manifest failures; withExclusiveLock reclaims aged corrupt owner.json and guards lockDirId', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bch-v05-b4-b6-'))
+    const vaultDir = path.join(tmp, 'vault')
+    const globalSkillsDir = path.join(tmp, 'global')
+    const bundleV1 = path.join(tmp, 'bundle-v1')
+    const bundleV2 = path.join(tmp, 'bundle-v2')
+    fs.mkdirSync(globalSkillsDir, { recursive: true })
+    fs.mkdirSync(bundleV1, { recursive: true })
+    fs.mkdirSync(bundleV2, { recursive: true })
+    const v1Md = '---\nname: bots-group-context-discipline\ndescription: v1\n---\n# v1\nBody v1\n'
+    const v2Md = '---\nname: bots-group-context-discipline\ndescription: v2\n---\n# v2\nBody v2\n'
+    fs.writeFileSync(path.join(bundleV1, 'SKILL.md'), v1Md)
+    fs.writeFileSync(path.join(bundleV2, 'SKILL.md'), v2Md)
+
+    try {
+      const storeOpts = { vaultDir, globalSkillsDir, aliasDirs: [] }
+      const seed = refreshVaultDisciplineSkill(bundleV1, storeOpts)
+      assert.equal(seed.updated, true)
+      const manifestPath = path.join(vaultDir, 'vault-manifest.json')
+      const vaultSkillMd = path.join(vaultDir, 'skills', 'bots-group-context-discipline', 'SKILL.md')
+      assert.equal(fs.readFileSync(vaultSkillMd, 'utf8'), v1Md)
+
+      // B4-1: Manifest write failure (read-only vaultDir while vault/skills remains writable) rolls back destDir and cleans all scratch dirs.
+      if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+        fs.chmodSync(vaultDir, 0o555)
+        try {
+          assert.throws(() => refreshVaultDisciplineSkill(bundleV2, storeOpts))
+        } finally {
+          fs.chmodSync(vaultDir, 0o755)
+        }
+        assert.equal(fs.readFileSync(vaultSkillMd, 'utf8'), v1Md)
+        const manifestAfterFail = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+        assert.equal(manifestAfterFail.revision, seed.manifestRevision)
+        const leftovers = fs.readdirSync(path.join(vaultDir, 'skills')).filter((n) => n.startsWith('.orca-skill-'))
+        assert.deepEqual(leftovers, [])
+      }
+
+      // B4-2: Pending operation on discipline record in vault-manifest.json is rejected with RECOVERY_PENDING.
+      const manifestObj = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+      manifestObj.archived['bots-group-context-discipline'].operation = {
+        action: 'archive',
+        phase: 'working',
+        transactionId: 'a'.repeat(32)
+      }
+      fs.writeFileSync(manifestPath, JSON.stringify(manifestObj, null, 2))
+      assert.throws(
+        () => refreshVaultDisciplineSkill(bundleV2, storeOpts),
+        (err) => err && err.code === 'RECOVERY_PENDING'
+      )
+      assert.equal(fs.readFileSync(vaultSkillMd, 'utf8'), v1Md)
+
+      // B6-1: Aged 0-byte / truncated owner.json is reclaimed instead of causing permanent LOCK_TIMEOUT.
+      const corruptLock = path.join(tmp, 'corrupt.lock')
+      fs.mkdirSync(corruptLock, { mode: 0o700 })
+      const corruptOwner = path.join(corruptLock, 'owner.json')
+      fs.writeFileSync(corruptOwner, '{truncated', 'utf8')
+      const oldDate = new Date(Date.now() - 10_000)
+      fs.utimesSync(corruptOwner, oldDate, oldDate)
+      fs.utimesSync(corruptLock, oldDate, oldDate)
+      let reclaimed = false
+      withExclusiveLock(corruptLock, () => {
+        reclaimed = true
+      })
+      assert.equal(reclaimed, true)
+      assert.equal(fs.existsSync(corruptLock), false)
+
+      // B6-2: Lock release checks lockDirId so a stale holder never removes a replacement holder's uninitialized lock directory.
+      const raceLock = path.join(tmp, 'race.lock')
+      let replacementIno = null
+      withExclusiveLock(raceLock, () => {
+        // Simulate: holder A's lock was reclaimed and holder C created a brand-new lock dir (no owner.json yet).
+        fs.rmSync(raceLock, { recursive: true, force: true })
+        fs.mkdirSync(raceLock, { mode: 0o700 })
+        replacementIno = fs.lstatSync(raceLock, { bigint: true }).ino
+      })
+      // Holder A's finally MUST NOT delete holder C's lock dir!
+      assert.equal(fs.existsSync(raceLock), true)
+      assert.equal(fs.lstatSync(raceLock, { bigint: true }).ino, replacementIno)
+      fs.rmSync(raceLock, { recursive: true, force: true })
+    } finally {
+      try { fs.chmodSync(vaultDir, 0o755) } catch {}
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })

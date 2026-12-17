@@ -183,3 +183,50 @@ test('rendered cli-shim.mjs and mcp-shim.mjs run in-process, follow current upda
   assert.match(afterUninstall.stderr, /SHIM_PLUGIN_NOT_INSTALLED/)
   assert.match(afterUninstall.stderr, /orca plugin install lixeo\/bots-context-hub/)
 })
+
+test('N6: shim honors BOTS_CONTEXT_HUB_DB fallback, local->lixeo uninstalled pointer fallback, and keyDir symlink boundary', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bch-shim-n6-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const hubHome = path.join(root, 'hub-home')
+  const orcaUserDataDir = path.join(root, 'userData')
+  const dbPath = path.join(hubHome, 'hub.sqlite')
+  const { binDir, cliShimPath, pointerPath } = resolveShimPaths({ hubHome, orcaUserDataDir })
+  fs.mkdirSync(binDir, { recursive: true })
+  fs.writeFileSync(cliShimPath, renderShimScript('cli'), 'utf8')
+
+  // 1. Pointer references uninstalled local.bots-context-hub, while lixeo.bots-context-hub IS installed -> falls back to PRIMARY_PLUGIN_KEY
+  fs.writeFileSync(pointerPath, JSON.stringify({ version: 1, pluginKey: LEGACY_PLUGIN_KEY, shimVersion: SHIM_VERSION }), 'utf8')
+  setupFakeInstall(root, PRIMARY_PLUGIN_KEY, HASH_A)
+  const resolvedFallback = resolvePluginTargetScript('mcp/cli.mjs', { hubHome, orcaUserDataDir })
+  assert.equal(resolvedFallback.pluginKey, PRIMARY_PLUGIN_KEY)
+
+  // 2. Rendered shim honors BOTS_CONTEXT_HUB_DB parent when BOTS_CONTEXT_HUB_HOME is unset AND performs local->lixeo fallback
+  const envDbOnly = {
+    HOME: path.join(root, 'empty-home'),
+    BOTS_CONTEXT_HUB_ORCA_APPDATA: orcaUserDataDir,
+    BOTS_CONTEXT_HUB_DB: dbPath
+  }
+  const dbOnlyRun = spawnSync(process.execPath, [cliShimPath, '--help'], { env: envDbOnly, encoding: 'utf8' })
+  assert.equal(dbOnlyRun.status, 0, dbOnlyRun.stderr)
+  assert.match(dbOnlyRun.stdout, /bots-context-hub 0\.5\.0/)
+
+  // 3. Symlinked keyDir pointing outside <userData>/plugins/ is rejected with SHIM_PATH_ESCAPE
+  if (process.platform !== 'win32') {
+    const escapedPlugins = path.join(root, 'outside-plugin')
+    const escapedVersion = path.join(escapedPlugins, HASH_A, 'mcp')
+    fs.mkdirSync(escapedVersion, { recursive: true })
+    fs.writeFileSync(path.join(escapedPlugins, 'current'), `${HASH_A}\n`, 'utf8')
+    fs.copyFileSync(path.join(import.meta.dirname, 'cli.mjs'), path.join(escapedVersion, 'cli.mjs'))
+    const pluginsDir = path.join(orcaUserDataDir, 'plugins')
+    fs.rmSync(path.join(pluginsDir, PRIMARY_PLUGIN_KEY), { recursive: true, force: true })
+    fs.symlinkSync(escapedPlugins, path.join(pluginsDir, PRIMARY_PLUGIN_KEY))
+
+    assert.throws(
+      () => resolvePluginTargetScript('mcp/cli.mjs', { hubHome, orcaUserDataDir }),
+      { code: 'SHIM_PATH_ESCAPE' }
+    )
+    const escapedRun = spawnSync(process.execPath, [cliShimPath, '--help'], { env: envDbOnly, encoding: 'utf8' })
+    assert.notEqual(escapedRun.status, 0)
+    assert.match(escapedRun.stderr, /SHIM_PATH_ESCAPE/)
+  }
+})

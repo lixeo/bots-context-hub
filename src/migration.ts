@@ -269,7 +269,7 @@ export function maybeMigrateLegacyPanelState(options: ShimPathOptions & { active
   const sourcePath = path.join(pluginsDataDir, LEGACY_PLUGIN_KEY, 'panel-state.json')
   const targetPath = path.join(pluginsDataDir, activeKey, 'panel-state.json')
 
-  if (fs.existsSync(targetPath)) {
+  if (fs.lstatSync(targetPath, { throwIfNoEntry: false })) {
     return { migrated: false, reason: 'target_exists' }
   }
   let rawBytes: Buffer | null
@@ -412,8 +412,24 @@ function buildUpdatedBotToolsJson(
       command: runtime.executablePath,
       args: [targetScriptPath]
     }
-    if (runtime.env && Object.keys(runtime.env).length > 0) {
-      nextEntry.env = { ...runtime.env }
+    const mergedEnv: Record<string, string> = {}
+    if (isPlainRecord(entry.env)) {
+      for (const [envKey, envVal] of Object.entries(entry.env)) {
+        if (envKey === 'ELECTRON_RUN_AS_NODE') continue
+        if (typeof envVal === 'string') {
+          mergedEnv[envKey] = envVal
+        }
+      }
+    }
+    if (runtime.env) {
+      for (const [envKey, envVal] of Object.entries(runtime.env)) {
+        if (typeof envVal === 'string') {
+          mergedEnv[envKey] = envVal
+        }
+      }
+    }
+    if (Object.keys(mergedEnv).length > 0) {
+      nextEntry.env = mergedEnv
     }
     if (typeof nextEntry.id !== 'string' || !nextEntry.id.trim()) {
       nextEntry.id = crypto.randomUUID()
@@ -517,6 +533,7 @@ function rollbackJournalRecords(
   const outcomes: Array<{ botId: string; botName: string; status: 'restored' | 'removed_new' | 'skipped_modified' }> = []
   for (const rec of [...records].reverse()) {
     const botRoot = path.join(botsDir, rec.dirName)
+    verifyBotJsonId(botRoot, rec.botId)
     const filePath = path.join(botRoot, '.orca', 'bot-tools.json')
     const currentBytes = readRegularBytesBounded(filePath, MAX_BOT_TOOLS_BYTES)
     const currentSha = currentBytes ? sha256Buffer(currentBytes) : 'ABSENT'

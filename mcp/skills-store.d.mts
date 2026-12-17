@@ -473,6 +473,20 @@ export function refreshVaultDisciplineSkill(
   newPackageSha256: string
 }
 
+export function refreshBotDisciplineSkill(
+  botDirName: string,
+  options?: SkillStoreOptions
+): {
+  updated: boolean
+  botId: string | null
+  botName: string
+  botDirName: string
+  profileName: string | null
+  manifestRevision: number
+  sha256: string | null
+  packageSha256: string | null
+}
+
 export function getSkillContent(
   params: {
     skill_id: string

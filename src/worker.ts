@@ -1,6 +1,6 @@
 // Trusted worker for Bots Context Hub (read-only by default; Tab 4 Skill Governance writes require dry-run preview tokens).
 // Reuses mcp/store.mjs and mcp/skills-store.mjs directly without modifying bot.json or unmanaged manual skills.
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
@@ -23,6 +23,7 @@ import {
   previewClearBotProjection,
   previewRestoreSkills,
   previewVaultMaintenance,
+  refreshBotDisciplineSkill,
   refreshVaultDisciplineSkill,
   resolveSkillPaths,
   resolveUniqueBotDir,
@@ -1248,13 +1249,22 @@ function defaultExecOrcaCli(
 ): string {
   const cleanEnv = buildOrcaCliSubprocessEnv(env)
   const invocation = buildPlatformExecInvocation(cliPath, args, process.platform, cleanEnv)
-  return execFileSync(invocation.command, invocation.args, {
+  const res = spawnSync(invocation.command, invocation.args, {
     encoding: 'utf8',
     env: cleanEnv,
     timeout: Math.max(1, Math.floor(timeoutMs)),
     stdio: ['ignore', 'pipe', 'ignore'],
-    windowsHide: true
+    windowsHide: true,
+    windowsVerbatimArguments: invocation.windowsVerbatimArguments
   })
+  if (res.error) throw res.error
+  if (res.status !== 0) {
+    throw Object.assign(new Error(`Command exited with status ${res.status ?? res.signal ?? 'unknown'}`), {
+      status: res.status,
+      signal: res.signal
+    })
+  }
+  return res.stdout ?? ''
 }
 
 function isLinuxGnomeScreenReader(
@@ -1718,7 +1728,15 @@ type ToolsRunner = (cli: string, args: string[], timeout: number, env: NodeJS.Pr
 
 const runBotTools: ToolsRunner = (cli, args, timeout, env) => new Promise((resolve, reject) => {
   const invocation = buildPlatformExecInvocation(cli, args, process.platform, env)
-  execFile(invocation.command, invocation.args, { timeout, killSignal: 'SIGKILL', env, encoding: 'utf8', windowsHide: true, maxBuffer: 512 * 1024 },
+  execFile(invocation.command, invocation.args, {
+    timeout,
+    killSignal: 'SIGKILL',
+    env,
+    encoding: 'utf8',
+    windowsHide: true,
+    windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+    maxBuffer: 512 * 1024
+  },
     (error, stdout) => error ? reject(error) : resolve(stdout))
 })
 
@@ -2218,6 +2236,7 @@ const SANITIZED_SKILL_ERROR_MESSAGES: Record<string, string> = {
   TX_NOT_FOUND: '未找到对应的迁移事务记录，无法撤销。',
   TX_NOT_ROLLBACKABLE: '该迁移事务已撤销或未完整提交，无法重复撤销。',
   RUNTIME_UNAVAILABLE: '未找到可用的 Node 24+ 或内置 Electron 运行时。',
+  ORCA_CLI_UNAVAILABLE: '未找到可用的 Orca CLI，无法核验当前 Bot 挂载状态。',
   LOCK_TIMEOUT: '技能仓库正被其他进程占用，请稍后重试。',
   LOCK_ERROR: '无法获取技能仓库排他锁。',
   INVALID_PARAMS: '请求参数不合法，请检查后重试。',
@@ -2350,7 +2369,7 @@ export function buildSkillGovernanceInventory(): SkillGovernanceInventory {
     try {
       const bundleDir = resolveBundledDisciplineDir()
       if (fs.existsSync(path.join(bundleDir, 'SKILL.md'))) {
-        const sync = inspectBundledDisciplineSync(bundleDir)
+        const sync = inspectBundledDisciplineSync(bundleDir, { botsDir: resolveBotsDir() })
         const activeIds = new Set(bots.filter((b) => b.activeInOrca).map((b) => b.botId))
         const activeOutdated = activeLookup.available
           ? sync.outdatedBots.filter((b) => b.botId && activeIds.has(b.botId))
@@ -2644,22 +2663,22 @@ export async function previewMigrationAction(
   if (!active.available || !ids.every((id) => active.byId.has(id))) {
     throw toSanitizedSkillError({ code: 'BOT_NOT_ACTIVE' })
   }
+  if (!active.cliPath) {
+    throw toSanitizedSkillError({ code: 'ORCA_CLI_UNAVAILABLE' })
+  }
 
-  const shimEnsured = ensureShimsAndPointer({
-    ...options,
-    pluginRootDir: resolvePluginRootDir()
-  })
+  // Keep dry-run preview strictly read-only: never write shims/pointer during preview.
+  // applyMigrationAction() ensures shims/pointer are materialized before writing bot-tools.json.
+  const shimPaths = resolveShimPaths(options)
   const server = options.serverPath ?? resolveMcpServerPath()
   const { runtime, verifiedNodes } = localCommandSupport(server)
   if (!runtime.meetsRequirement) {
     throw toSanitizedSkillError({ code: 'RUNTIME_UNAVAILABLE' })
   }
-  const targetScriptPath = readableScript(shimEnsured.mcpShimPath) ? shimEnsured.mcpShimPath : server
-  const usesShim = targetScriptPath === shimEnsured.mcpShimPath
+  const targetScriptPath = shimPaths.mcpShimPath
+  const usesShim = true
 
-  const audits = active.cliPath
-    ? await probeBotTools(ids, active.cliPath, server, true, options.runTools, undefined, verifiedNodes)
-    : new Map<string, McpAudit>()
+  const audits = await probeBotTools(ids, active.cliPath, server, true, options.runTools, undefined, verifiedNodes)
 
   const botsDir = resolveBotsDir()
   const skillPaths = resolveSkillPaths({ botsDir })
@@ -2678,7 +2697,8 @@ export async function previewMigrationAction(
       if (!live) throw Object.assign(new Error('Inactive bot'), { code: 'BOT_NOT_ACTIVE' })
       const disk = resolveUniqueBotDir(skillPaths, botId)
       const audit = audits.get(botId)
-      const mcpStatus = audit?.mcpStatus ?? 'missing'
+      // Fail-closed when bot tools probe did not return an audit for this bot.
+      const mcpStatus = audit?.mcpStatus ?? 'unknown'
       const attachmentMode = audit?.attachmentMode ?? 'none'
       targets.push({
         botId,
@@ -2717,6 +2737,12 @@ export function applyMigrationAction(
 ): ComplianceMigrationApply {
   return runSanitizedSkillOp(() => {
     const { plan, botsDir } = consumePreviewToken(input?.previewToken, 'migration')
+    if (plan.usesShim) {
+      ensureShimsAndPointer({
+        ...options,
+        pluginRootDir: resolvePluginRootDir()
+      })
+    }
     const result = applyBotMigrationPlan(plan, { ...options, botsDir })
     toolsCache.clear()
     return {
@@ -2762,7 +2788,7 @@ export function previewRefreshDisciplineAction(
 ): DisciplineRefreshPreview {
   return runSanitizedSkillOp(() => {
     const bundleDir = options.bundleDir ?? resolveBundledDisciplineDir()
-    const sync = inspectBundledDisciplineSync(bundleDir)
+    const sync = inspectBundledDisciplineSync(bundleDir, { botsDir: resolveBotsDir() })
     const activeLookup = queryActiveOrcaBots()
     const affectedBots: DisciplineRefreshIntent['affectedBots'] = []
     const previewBots: DisciplineRefreshPreview['affectedBots'] = []
@@ -2818,15 +2844,17 @@ export function previewRefreshDisciplineAction(
 export function applyRefreshDisciplineAction(input: { previewToken: string }): DisciplineRefreshApply {
   return runSanitizedSkillOp(() => {
     const intent = consumePreviewToken(input?.previewToken, 'refresh_discipline')
+    const botsDir = resolveBotsDir()
+    const skillOpts = { botsDir }
     const vaultResult = refreshVaultDisciplineSkill(intent.bundleDir, {
+      ...skillOpts,
       expectedRevision: intent.vaultManifestRevision,
       expectedBundledPackageSha256: intent.bundledPackageSha256
     })
 
     const updatedBots: string[] = []
     const failedBots: Array<{ botName: string; reason: string }> = []
-    const botsDir = resolveBotsDir()
-    const skillPaths = resolveSkillPaths({ botsDir })
+    const skillPaths = resolveSkillPaths(skillOpts)
 
     for (const bot of intent.affectedBots) {
       try {
@@ -2835,10 +2863,9 @@ export function applyRefreshDisciplineAction(input: { previewToken: string }): D
           failedBots.push({ botName: bot.botName, reason: 'BOT_IDENTITY_MISMATCH' })
           continue
         }
-        const preview = previewBotProjection(disk.botDirName, null, bot.profile, { expectedBotId: bot.botId })
-        applyBotProjection(disk.botDirName, null, bot.profile, {
-          expectedBotId: bot.botId,
-          expectedPlanHash: preview.planHash
+        refreshBotDisciplineSkill(disk.botDirName, {
+          ...skillOpts,
+          expectedBotId: bot.botId
         })
         updatedBots.push(bot.botName)
       } catch (err) {
@@ -2879,12 +2906,29 @@ export async function runKeepWarmBootstrap(
   statusBarText: string | null
 }> {
   const pluginRootDir = options.pluginRootDir ?? resolvePluginRootDir()
-  const ensured = ensureShimsAndPointer({ ...options, pluginRootDir })
-  const detected = detectCurrentPluginKey(pluginRootDir, options.platform)
-  const panelMigration = maybeMigrateLegacyPanelState({
-    ...options,
-    activePluginKey: detected?.pluginKey ?? ensured.activePluginKey
-  })
+  let shimsUpdated = false
+  let pointerUpdated = false
+  let activePluginKey: string | null = null
+  try {
+    const ensured = ensureShimsAndPointer({ ...options, pluginRootDir })
+    shimsUpdated = ensured.shimsUpdated
+    pointerUpdated = ensured.pointerUpdated
+    activePluginKey = ensured.activePluginKey
+  } catch {
+    // Shim/pointer bootstrap failure must never block or crash worker activation.
+  }
+
+  let panelStateMigrated = false
+  try {
+    const detected = detectCurrentPluginKey(pluginRootDir, options.platform)
+    const panelMigration = maybeMigrateLegacyPanelState({
+      ...options,
+      activePluginKey: detected?.pluginKey ?? activePluginKey
+    })
+    panelStateMigrated = panelMigration.migrated
+  } catch {
+    // Legacy panel-state migration failure must never block or crash worker activation.
+  }
 
   let autoMigratedCount = 0
   let statusBarText: string | null = null
@@ -2894,8 +2938,11 @@ export async function runKeepWarmBootstrap(
   try {
     const policy = readMigrationPolicy(options)
     const active = options.activeLookup ?? queryActiveOrcaBots()
-    const server = options.serverPath ?? resolveMcpServerPath()
-    const audit = await buildComplianceAudit(false, active, { serverPath: server, runTools: options.runTools })
+    const auditOpts: AuditOptions = {
+      ...(options.serverPath ? { serverPath: options.serverPath } : {}),
+      ...(options.runTools ? { runTools: options.runTools } : {})
+    }
+    const audit = await buildComplianceAudit(false, active, auditOpts)
 
     if (policy.autoMigrateStaleOnActivate && active.available) {
       // Opt-in auto-migration ONLY touches active bots currently attached to a stale plugin hash.
@@ -2911,14 +2958,18 @@ export async function runKeepWarmBootstrap(
     }
 
     const refreshedAudit = autoMigratedCount > 0
-      ? await buildComplianceAudit(true, active, { serverPath: server, runTools: options.runTools })
+      ? await buildComplianceAudit(true, active, auditOpts)
       : audit
 
     let disciplineNeedsRefresh = false
     try {
       const bundleDir = resolveBundledDisciplineDir()
       if (fs.existsSync(path.join(bundleDir, 'SKILL.md'))) {
-        disciplineNeedsRefresh = inspectBundledDisciplineSync(bundleDir).needsRefresh
+        const sync = inspectBundledDisciplineSync(bundleDir, { botsDir: resolveBotsDir() })
+        const activeOutdated = active.available
+          ? sync.outdatedBots.filter((b) => Boolean(b.botId) && active.byId.has(b.botId!))
+          : sync.outdatedBots
+        disciplineNeedsRefresh = sync.vaultNeedsUpdate || activeOutdated.length > 0
       }
     } catch {
       disciplineNeedsRefresh = false
@@ -2944,22 +2995,27 @@ export async function runKeepWarmBootstrap(
       statusBarTone = 'neutral'
     }
 
-    if (!options.skipStatusBar && orca && typeof (orca as { statusBar?: { update?: unknown } }).statusBar?.update === 'function') {
-      const statusBar = (orca as { statusBar: { update: (id: string, patch: Record<string, unknown>) => unknown } }).statusBar
-      await Promise.resolve(statusBar.update('hub-status', {
+    if (
+      !options.skipStatusBar &&
+      orca?.host &&
+      typeof orca.host.call === 'function' &&
+      (typeof orca.host.has !== 'function' || orca.host.has('statusBar.update'))
+    ) {
+      await orca.host.call('statusBar.update', {
+        id: 'hub-status',
         text: statusBarText,
         tone: statusBarTone,
         tooltip: statusBarTooltip
-      }))
+      })
     }
   } catch {
     // Status bar / auto-check must never block worker activation.
   }
 
   return {
-    shimsUpdated: ensured.shimsUpdated,
-    pointerUpdated: ensured.pointerUpdated,
-    panelStateMigrated: panelMigration.migrated,
+    shimsUpdated,
+    pointerUpdated,
+    panelStateMigrated,
     autoMigratedCount,
     statusBarText
   }
@@ -3013,6 +3069,6 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   if (shouldRunKeepWarmOnActivate()) {
     // Idempotent, zero-polling keep-warm bootstrap on worker activation.
-    void runKeepWarmBootstrap(orca)
+    void runKeepWarmBootstrap(orca).catch(() => {})
   }
 }
