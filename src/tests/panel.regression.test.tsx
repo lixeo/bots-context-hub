@@ -14,7 +14,7 @@ import type {
   SkillGovernanceInventory,
   UsageMetrics
 } from '../protocol'
-import { emptySkillsFixture, makeDetail, usageFixture } from './panel-helpers'
+import { emptyGroupsFixture, emptySkillsFixture, makeDetail, usageFixture } from './panel-helpers'
 
 let view: TestPanel | undefined
 afterEach(async () => {
@@ -145,6 +145,7 @@ test('v0.4.0 Panel: Tab 2 stale source/coverage/auto-refresh, Tab 3 denoised L1 
 
   const host = mockHost({
     requests: {
+      'groups.overview': () => emptyGroupsFixture,
       'hub.overview': () => ({
         dbPath: 'hub.sqlite', dbExists: true, scopeFilter: null, scopes: [], ssots: [],
         entries: [], entriesOffset: 0, entriesLimit: 50, entriesHasMore: false, entriesNextOffset: null,
@@ -257,8 +258,9 @@ test('v0.4.0 Panel: Tab 2 stale source/coverage/auto-refresh, Tab 3 denoised L1 
   await view.toggle({ type: 'Collapsible', label: '统计口径与覆盖说明' })
   assert.ok(view.find({ type: 'Text', text: /scope=orca/ }))
 
-  // Tab 3: no "SOUL 缺纪律标题" noise, shows runtime_unavailable and stale reattach workflow
-  await view.select({ label: 'Context Hub 视图' }, 'compliance')
+  // Tab 3 (folded inside Groups): no "SOUL 缺纪律标题" noise, shows runtime_unavailable and stale reattach workflow
+  await view.select({ label: 'Context Hub 视图' }, 'groups')
+  await view.toggle({ type: 'Collapsible', label: /未归组独立 Bot 与单 Bot 高级运维/ })
   assert.equal(view.find({ text: /SOUL 缺纪律标题/ }), null)
   assert.ok(view.find({ text: /运行时\/CLI 暂不可用/ }))
   assert.ok(view.find({ text: /已挂载旧版插件，可升级重挂/ }))
@@ -409,6 +411,7 @@ test('v0.5.0 Panel: Tab 2 OpenCode card, Tab 3 one-click shim migration/rollback
 
   const host = mockHost({
     requests: {
+      'groups.overview': () => emptyGroupsFixture,
       'hub.overview': () => ({
         dbPath: 'hub.sqlite', dbExists: true, scopeFilter: null, scopes: [], ssots: [],
         entries: [], entriesOffset: 0, entriesLimit: 50, entriesHasMore: false, entriesNextOffset: null,
@@ -492,8 +495,9 @@ test('v0.5.0 Panel: Tab 2 OpenCode card, Tab 3 one-click shim migration/rollback
   assert.equal(view.find({ text: /Python/ }), null)
   assert.ok(view.find({ text: /OpenCode 用量与缓存/ }))
 
-  // Tab 3: via=shim badge, one-click migrate preview -> confirm -> undo, plus opt-in policy toggle
-  await view.select({ label: 'Context Hub 视图' }, 'compliance')
+  // Tab 3 (folded inside Groups): via=shim badge, one-click migrate preview -> confirm -> undo, plus opt-in policy toggle
+  await view.select({ label: 'Context Hub 视图' }, 'groups')
+  await view.toggle({ type: 'Collapsible', label: /未归组独立 Bot 与单 Bot 高级运维/ })
   assert.ok(view.find({ text: /via=shim/ }))
   assert.ok(view.find({ text: /稳定 Shim 就绪/ }))
   await view.press({ text: '全选旧版待迁移' })

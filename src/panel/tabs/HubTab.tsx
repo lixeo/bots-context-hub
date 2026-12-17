@@ -44,12 +44,14 @@ import {
   encodeScopeOption,
   entriesOffsetAtom,
   entryOffsetStack,
+  groupsOverviewAtom,
   handleBoxOpen,
   hubError,
   hubLoading,
   isSectionOpen,
   overviewAtom,
   pageHistory,
+  selectedGroupIdAtom,
   selectedHandle,
   selectedScopeOption,
   selectedSection,
@@ -169,6 +171,15 @@ export function renderHubTab() {
   const extraEntries = validOverview ? validOverview.entries.slice(6) : []
   const selectedInExtra = extraEntries.some((entry) => entry.handle === currentHandle)
   const extraEntriesTriggerKey = selectedInExtra && currentHandle ? `selected:${currentHandle}` : ''
+  const groupsOverview = read(groupsOverviewAtom)
+  const selectedGroupId = read(selectedGroupIdAtom)
+  const activeGroup = groupsOverview?.groups.find((g) => g.id === selectedGroupId) ?? groupsOverview?.groups[0] ?? null
+  const matchedGroupScope =
+    activeGroup && validOverview
+      ? validOverview.scopes.find(
+          (s) => s === activeGroup.name || s.toLowerCase() === activeGroup.name.toLowerCase()
+        ) ?? null
+      : null
 
   return (
     <Stack gap="md">
@@ -260,15 +271,29 @@ export function renderHubTab() {
           </Card>
 
           {validOverview.scopes.length > 0 ? (
-            <Select
-              label="Scope 切换"
-              value={encodeScopeOption(scopeName)}
-              options={[
-                { value: ALL_SCOPES_VALUE, label: `全部 Scope (${validOverview.scopes.length})` },
-                ...validOverview.scopes.map((s) => ({ value: encodeScopeOption(s), label: s }))
-              ]}
-              onChange={handleScopeChange}
-            />
+            <Stack gap="xs">
+              {matchedGroupScope && scopeName !== matchedGroupScope ? (
+                <Row justify="between" align="center" wrap>
+                  <Text size="xs" muted>{`当前选中群组「${activeGroup?.name}」有匹配 Scope`}</Text>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onPress={() => handleScopeChange(encodeScopeOption(matchedGroupScope))}
+                  >
+                    {`按当前群组筛选：${matchedGroupScope}`}
+                  </Button>
+                </Row>
+              ) : null}
+              <Select
+                label="Scope 切换"
+                value={encodeScopeOption(scopeName)}
+                options={[
+                  { value: ALL_SCOPES_VALUE, label: `全部 Scope (${validOverview.scopes.length})` },
+                  ...validOverview.scopes.map((s) => ({ value: encodeScopeOption(s), label: s }))
+                ]}
+                onChange={handleScopeChange}
+              />
+            </Stack>
           ) : null}
 
           {renderSsotCard(

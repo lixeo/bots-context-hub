@@ -14,7 +14,7 @@ import type {
   SkillGovernanceInventory,
   UsageMetrics
 } from '../protocol'
-import { emptySkillsFixture, makeDetail, usageFixture } from './panel-helpers'
+import { emptyGroupsFixture, emptySkillsFixture, makeDetail, usageFixture } from './panel-helpers'
 
 let view: TestPanel | undefined
 afterEach(async () => {
@@ -88,6 +88,7 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
     name: 'Verify', category: 'pstack-workflow', estimatedMetadataTokens: 15 })
   const host = mockHost({
     requests: {
+      'groups.overview': () => emptyGroupsFixture,
       'hub.overview': () =>
         ({
           dbPath: 'C:/tmp/hub.sqlite',
@@ -317,6 +318,7 @@ test('v0.2.0 Tab 4: dry-run previewToken before archive confirm, role projection
   // 4. Multi-tab fault isolation: skills.inventory failure MUST NOT break Tab 1!
   const faultHost = mockHost({
     requests: {
+      'groups.overview': () => emptyGroupsFixture,
       'hub.overview': () =>
         ({
           dbPath: 'C:/tmp/hub.sqlite',

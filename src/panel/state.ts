@@ -5,6 +5,8 @@ import type {
   ComplianceAudit,
   ComplianceMigrationPreview,
   DisciplineRefreshPreview,
+  GroupApplyPreview,
+  GroupsOverview,
   HubEntryDetail,
   HubOverview,
   LocalCommandRequest,
@@ -63,7 +65,17 @@ export function decodeScopeOption(optionValue: string): string | null {
   return optionValue
 }
 
-export const activeTab = atom<string>('activeTab', 'hub', { persist: 'plugin' })
+export const activeTab = atom<string>('activeTab', 'groups', {
+  persist: 'plugin',
+  version: 2,
+  migrate(stored) {
+    if (stored === 'compliance') return 'groups'
+    if (stored === 'groups' || stored === 'metrics' || stored === 'skills' || stored === 'hub') {
+      return stored
+    }
+    return 'groups'
+  }
+})
 export const selectedScopeOption = atom<string>('selectedScope', ALL_SCOPES_VALUE, {
   persist: 'plugin',
   version: 2,
@@ -113,6 +125,14 @@ export const usageError = atom<string | null>(null)
 export const complianceLoading = atom<boolean>(true)
 export const complianceError = atom<string | null>(null)
 
+export const groupsLoading = atom<boolean>(true)
+export const groupsError = atom<string | null>(null)
+export const selectedGroupIdAtom = atom<string>('')
+export const pendingGroupApplyPreview = atom<GroupApplyPreview | null>(null)
+export const groupApplyBusy = atom<boolean>(false)
+export const groupApplyError = atom<string | null>(null)
+export const groupApplyNotice = atom<{ message: string; warning: boolean; details: string[] } | null>(null)
+
 export const skillsLoading = atom<boolean>(true)
 export const skillsError = atom<string | null>(null)
 export const skillsPreviewBusy = atom<boolean>(false)
@@ -136,6 +156,7 @@ export const detailAtom = atom<HubEntryDetail | null>(null)
 export const usageAtom = atom<UsageMetrics | null>(null)
 export const complianceAtom = atom<ComplianceAudit | null>(null)
 export const skillsInventoryAtom = atom<SkillGovernanceInventory | null>(null)
+export const groupsOverviewAtom = atom<GroupsOverview | null>(null)
 
 export interface SectionOverride {
   open: boolean

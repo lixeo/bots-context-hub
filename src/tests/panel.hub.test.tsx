@@ -14,7 +14,7 @@ import type {
   SkillGovernanceInventory,
   UsageMetrics
 } from '../protocol'
-import { emptySkillsFixture, makeDetail, usageFixture } from './panel-helpers'
+import { emptyGroupsFixture, emptySkillsFixture, makeDetail, usageFixture } from './panel-helpers'
 
 let view: TestPanel | undefined
 afterEach(async () => {
@@ -27,6 +27,7 @@ test('P1-10: byte-trimmed 9-entry scope shows next page, irregular offset stack 
 
   const host = mockHost({
     requests: {
+      'groups.overview': () => emptyGroupsFixture,
       'hub.overview': (input?: { scope?: string; offset?: number; limit?: number }) => {
         requestedOverviews.push({ scope: input?.scope, offset: input?.offset })
         if (input?.scope === 'broken') {
@@ -138,7 +139,7 @@ test('P1-10: byte-trimmed 9-entry scope shows next page, irregular offset stack 
     }
   })
 
-  view = await mount(panel, { host })
+  view = await mount(panel, { host, persisted: { plugin: { activeTab: stored('hub', 2) } } })
 
   // 1. Select literal scope named "__all__" -> must query worker with { scope: '__all__' } (not confused with ALL!)
   await view.select({ label: 'Scope 切换' }, 'scope:__all__')
@@ -162,8 +163,9 @@ test('P1-10: byte-trimmed 9-entry scope shows next page, irregular offset stack 
   assert.equal(requestedOverviews[requestedOverviews.length - 1].scope, undefined)
   assert.ok(view.find({ text: 'ctx://long9/doc' }))
 
-  // 4. P1-01: Compliance tab when CLI unavailable MUST hide concrete disk bot command and show warning + retry!
-  await view.select({ label: 'Context Hub 视图' }, 'compliance')
+  // 4. P1-01: Compliance section inside Groups when CLI unavailable MUST hide concrete disk bot command and show warning + retry!
+  await view.select({ label: 'Context Hub 视图' }, 'groups')
+  await view.toggle({ type: 'Collapsible', label: /未归组独立 Bot 与单 Bot 高级运维/ })
   assert.ok(view.find({ text: /无法获取本机活跃 Bot 清单/ }))
   assert.equal(view.find({ label: 'orca bot tools add 命令' }), null)
 
@@ -176,6 +178,7 @@ test('Round-4: persisted selectedScope v2 migration (all / scope:long9 / __all__
   const makeScopeHost = (scopes: string[], seen: Array<string | undefined>, failOffset?: number) =>
     mockHost({
       requests: {
+        'groups.overview': () => emptyGroupsFixture,
         'hub.overview': (input?: { scope?: string; offset?: number }) => {
           seen.push(input?.scope)
           if (failOffset !== undefined && input?.offset === failOffset) {
@@ -274,7 +277,7 @@ test('Round-4: persisted selectedScope v2 migration (all / scope:long9 / __all__
   const seenScopes3: Array<string | undefined> = []
   view = await mount(panel, {
     host: makeScopeHost(['all', 'scope:long9', 'ordinary'], seenScopes3, 7),
-    persisted: { plugin: { selectedScope: stored('__all__', 1) } }
+    persisted: { plugin: { activeTab: stored('hub', 2), selectedScope: stored('__all__', 1) } }
   })
   assert.equal(seenScopes3[0], undefined)
   await view.press({ text: '下一批' })

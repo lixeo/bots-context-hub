@@ -1,4 +1,33 @@
 // Shared panel <-> worker request contract for Bots Context Hub.
+import type {
+  BotTokenMetrics,
+  GroupApplyConfirmResult,
+  GroupApplyPreview,
+  GroupsOverview,
+  GroupTokenMetrics
+} from './protocol-groups'
+
+export type {
+  AttributionConfidence,
+  BotTokenMetrics,
+  GroupApplyBotResult,
+  GroupApplyConfirmResult,
+  GroupApplyMemberPlan,
+  GroupApplyPreview,
+  GroupGovernanceSummary,
+  GroupItemBrief,
+  GroupMemberActivity,
+  GroupMemberInfo,
+  GroupRemoteMemberInfo,
+  GroupsOverview,
+  GroupSummary,
+  GroupTaskBrief,
+  GroupTokenMetrics,
+  GroupWorkSummary,
+  TokenBreakdown,
+  UngroupedBotInfo
+} from './protocol-groups'
+
 export interface HubSection {
   index: number
   level: number
@@ -153,6 +182,10 @@ export interface UsageMetrics {
   codex: ProviderUsageSummary
   opencode?: ProviderUsageSummary
   providerCoverage?: ProviderCoverageSummary
+  botMetrics?: BotTokenMetrics[]
+  groupMetrics?: GroupTokenMetrics[]
+  attributionSnapshotAt?: number
+  attributionWarnings?: string[]
   globalSkillsCount: number
   globalSkillsThreshold: number
   globalSkillsWarning: boolean
@@ -648,6 +681,18 @@ declare module 'orca' {
     'skills.applyMaintenance': {
       input: { previewToken: string }
       output: SkillMaintenanceReceipt
+    }
+    'groups.overview': {
+      input: { refresh?: boolean } | undefined
+      output: GroupsOverview
+    }
+    'groups.applyPreview': {
+      input: { groupId: string }
+      output: GroupApplyPreview
+    }
+    'groups.applyConfirm': {
+      input: { groupId: string; planToken: string }
+      output: GroupApplyConfirmResult
     }
   }
 }

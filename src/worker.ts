@@ -88,6 +88,27 @@ export {
 } from './worker/migration-actions'
 
 export {
+  buildGroupsOverview,
+  readOrcaGroupsRaw,
+  type GroupsReadOptions
+} from './worker/groups'
+
+export {
+  confirmGroupApplyAction,
+  invalidateGroupPlanToken,
+  previewGroupApplyAction,
+  resetActiveGroupPlan,
+  type GroupApplyOptions
+} from './worker/group-apply'
+
+export {
+  buildBotAndGroupMetrics,
+  parsePiSessionUsageFile,
+  type BotMetricsBundle,
+  type BotMetricsOptions
+} from './worker/bot-metrics'
+
+export {
   runKeepWarmBootstrap,
   type KeepWarmBootstrapOptions
 } from './worker/keep-warm'

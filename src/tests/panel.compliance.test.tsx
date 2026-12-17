@@ -14,7 +14,7 @@ import type {
   SkillGovernanceInventory,
   UsageMetrics
 } from '../protocol'
-import { emptySkillsFixture, makeDetail, usageFixture } from './panel-helpers'
+import { emptyGroupsFixture, emptySkillsFixture, makeDetail, usageFixture } from './panel-helpers'
 
 let view: TestPanel | undefined
 afterEach(async () => {
@@ -49,6 +49,7 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
   try {
     const host = mockHost({
       requests: {
+        'groups.overview': () => emptyGroupsFixture,
         'hub.overview': () => worker.buildHubOverview(),
         'hub.entryDetail': (input: { handle: string; section?: number | string; offset?: number; max_chars?: number }) => {
           if (input.section === 2 && forceTransientSectionError) {
@@ -161,7 +162,7 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
       }
     })
 
-    view = await mount(panel, { host })
+    view = await mount(panel, { host, persisted: { plugin: { activeTab: stored('hub', 2) } } })
 
     // 1. End-to-end store.mjs -> worker.ts -> panel.tsx: select section 2, shrink doc in SQLite so real
     // store.getEntry throws Section 2 not found (err.code = SECTION_NOT_FOUND), refresh -> auto-falls back to full doc!
@@ -207,7 +208,8 @@ test('Panel UX hardening: real worker->panel stale section fallback, Tab 3 dupli
     assert.ok(view.find({ text: /正文 888/ }))
 
     // Only explicit missing selections can produce commands, even when names collide.
-    await view.select({ label: 'Context Hub 视图' }, 'compliance')
+    await view.select({ label: 'Context Hub 视图' }, 'groups')
+    await view.toggle({ type: 'Collapsible', label: /未归组独立 Bot 与单 Bot 高级运维/ })
     assert.equal(view.find({ label: 'orca bot tools add 命令' }), null)
     assert.ok(view.find({ text: /其他来源，请人工检查/ }))
     assert.equal(view.find({ text: '选择接入 · other' }), null)

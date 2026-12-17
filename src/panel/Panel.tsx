@@ -1,26 +1,37 @@
-// Root sidebar Panel component assembling all four tabs.
-import { Button, Heading, read, Row, Separator, set, Stack, Tab, Tabs, Text } from 'orca'
+// Root sidebar Panel component assembling all four v0.6.0 tabs (Groups default, Metrics, Skills, Hub).
+import { Button, Heading, read, Row, Separator, set, Stack, Tab, Tabs } from 'orca'
 import { clearLocalCommand } from './compliance-actions'
+import { cancelGroupApplyPreview } from './groups-actions'
 import { refreshAll } from './setup'
 import { invalidatePendingSkillPreviews } from './skills-actions'
 import {
   activeTab,
   complianceLoading,
+  groupApplyBusy,
+  groupsLoading,
   hubLoading,
   skillsLoading,
   skillsWriting,
   usageAtom,
   usageLoading
 } from './state'
-import { loadUsageMetrics } from './usage-actions'
+import { renderGroupsTab } from './tabs/GroupsTab'
 import { renderHubTab } from './tabs/HubTab'
 import { renderMetricsTab } from './tabs/MetricsTab'
-import { renderComplianceTab } from './tabs/ComplianceTab'
 import { renderSkillGovernanceTab } from './tabs/SkillsTab'
+import { loadUsageMetrics } from './usage-actions'
 
 export default function Panel() {
-  const tab = read(activeTab)
-  const anyLoading = read(hubLoading) || read(usageLoading) || read(complianceLoading) || read(skillsLoading) || read(skillsWriting)
+  const rawTab = read(activeTab)
+  const tab = rawTab === 'compliance' ? 'groups' : rawTab
+  const anyLoading =
+    read(groupsLoading) ||
+    read(groupApplyBusy) ||
+    read(hubLoading) ||
+    read(usageLoading) ||
+    read(complianceLoading) ||
+    read(skillsLoading) ||
+    read(skillsWriting)
 
   return (
     <Stack gap="md">
@@ -38,6 +49,7 @@ export default function Panel() {
         value={tab}
         onChange={(val) => {
           invalidatePendingSkillPreviews()
+          cancelGroupApplyPreview()
           clearLocalCommand()
           set(activeTab, val)
           if (val === 'metrics' && !read(usageLoading)) {
@@ -48,17 +60,17 @@ export default function Panel() {
           }
         }}
       >
-        <Tab value="hub" label="上下文与 SSOT" icon="database">
-          {renderHubTab()}
+        <Tab value="groups" label="群组总控" icon="bot">
+          {renderGroupsTab()}
         </Tab>
-        <Tab value="metrics" label="Token 体检" icon="bar-chart-3">
+        <Tab value="metrics" label="Token 监控" icon="bar-chart-3">
           {renderMetricsTab()}
         </Tab>
-        <Tab value="compliance" label="规范与接入" icon="bot">
-          {renderComplianceTab()}
-        </Tab>
-        <Tab value="skills" label="Skill 治理" icon="blocks">
+        <Tab value="skills" label="技能库" icon="blocks">
           {renderSkillGovernanceTab()}
+        </Tab>
+        <Tab value="hub" label="上下文" icon="database">
+          {renderHubTab()}
         </Tab>
       </Tabs>
     </Stack>

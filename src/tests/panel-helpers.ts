@@ -1,9 +1,19 @@
 // Shared fixtures for panel component tests (non-.test. helper module).
 import type {
+  GroupsOverview,
   HubEntryDetail,
   SkillGovernanceInventory,
   UsageMetrics
 } from '../protocol'
+
+export const emptyGroupsFixture: GroupsOverview = {
+  available: true,
+  groups: [],
+  ungroupedBots: [],
+  warnings: [],
+  hostBoundaryNote: 'Orca 1.4.311 宿主仅在 Bot/Worktree 侧边栏挂载插件面板。',
+  snapshotAt: 1796890000000
+}
 
 export const usageFixture: UsageMetrics = {
   l3: { status: 'missing', days: [], totalChars: 0, savedChars: 0, missingAuthors: 0, authors: [], ssots: [] },

@@ -13,6 +13,7 @@ import type {
   UsageMetrics
 } from '../protocol'
 import { isRecord } from './compliance'
+import { buildBotAndGroupMetrics } from './bot-metrics'
 import { queryActiveOrcaBots } from './orca-cli'
 
 const GLOBAL_SKILLS_THRESHOLD = 30
@@ -510,12 +511,21 @@ export function buildUsageMetrics(activeLookup = queryActiveOrcaBots()): UsageMe
   })
   const opencode = readProviderUsage('opencode', path.join(orcaDir, 'orca-opencode-usage.json'), now)
   const globalSkillsCount = countGlobalSkills(skillsDir)
+  const attribution = buildBotAndGroupMetrics({
+    orcaAppDataDir: orcaDir,
+    now,
+    activeLookup
+  })
 
   return {
     claude,
     codex,
     opencode,
     providerCoverage: buildProviderCoverage(activeLookup),
+    botMetrics: attribution.botMetrics,
+    groupMetrics: attribution.groupMetrics,
+    attributionSnapshotAt: attribution.attributionSnapshotAt,
+    attributionWarnings: attribution.attributionWarnings,
     globalSkillsCount,
     globalSkillsThreshold: GLOBAL_SKILLS_THRESHOLD,
     globalSkillsWarning: globalSkillsCount > GLOBAL_SKILLS_THRESHOLD,

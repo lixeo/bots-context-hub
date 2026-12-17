@@ -7,8 +7,8 @@
 ## 一、架构与实现基线
 
 - **零第三方运行时依赖**：完全基于 **Node.js 24** 原生 `node:sqlite`（WAL 模式 + `busy_timeout` + FTS5 全文索引）与 `node:test` 实现，零 SQLite schema 迁移（保持 `PRAGMA user_version = 0`），无需 `npm install` 或原生 C++ 编译链。
-- **共享存储层与稳定 Shim**：MCP Server（`mcp/server.mjs`，v0.5.1，8 个固定顺序工具）、只读 CLI（`mcp/cli.mjs`，6 项只读白名单，支持同进程 `import()`）与 Orca 侧边栏插件 Worker（`src/worker.ts` + `src/platform.ts` + `src/migration.ts`）共用纯 ESM 存储模块 `mcp/store.mjs`、`mcp/skills-store.mjs` 与 `mcp/shim-runtime.mjs`。稳定入口 `~/.orca/context-hub/bin/{mcp-shim.mjs,cli-shim.mjs}` 跨版本自动跟随 Orca `current` 指针。
-- **最小权限模型**：`orca-plugin.json`（v0.5.1）保持 `execution: "trusted-worker"`、`capabilities: []`、`engines.orca: ">=1.4.248"`（支持 `hub-status` Keep-Warm 状态栏），常规审计与用量 DTO 零宿主私有绝对路径泄露。四大面板采用「首屏结论前置 + 唯一主操作 + 诊断/明细默认折叠 + 异常/预览边缘触发自动展开」渐进披露架构。
+- **共享存储层与稳定 Shim**：MCP Server（`mcp/server.mjs`，v0.6.0，8 个固定顺序工具）、只读 CLI（`mcp/cli.mjs`，6 项只读白名单，支持同进程 `import()`）与 Orca 侧边栏插件 Worker（`src/worker.ts` + `src/platform.ts` + `src/migration.ts`）共用纯 ESM 存储模块 `mcp/store.mjs`、`mcp/skills-store.mjs` 与 `mcp/shim-runtime.mjs`。稳定入口 `~/.orca/context-hub/bin/{mcp-shim.mjs,cli-shim.mjs}` 跨版本自动跟随 Orca `current` 指针。
+- **最小权限模型**：`orca-plugin.json`（v0.6.0）保持 `execution: "trusted-worker"`、`capabilities: []`、`engines.orca: ">=1.4.248"`（支持 `hub-status` Keep-Warm 状态栏），常规审计与用量 DTO 零宿主私有绝对路径泄露，只读聚合群组与用量元数据时绝不读取消息正文、`SOUL.md`、`MEMORY.md` 或凭据。四大面板采用「群组总控默认首屏 + 按 Bot/Group Token 归因前置 + 诊断/明细默认折叠 + 异常/预览边缘触发自动展开」渐进披露架构。
 - **去 Python 化全平台兼容**：非 WAL 回滚日志模式通过 Node 24+ 内置 `node:sqlite` 子进程 `VACUUM INTO` 完成只读隔离快照，不依赖 `/usr/bin/python3`，支持 Linux / macOS / Windows；无独立 Node 24+ 时经能力探针验证后可回退至 Orca 内置 Electron（`ELECTRON_RUN_AS_NODE=1`）。
 
 ---
@@ -19,8 +19,8 @@
 | --- | --- | --- |
 | `node scripts/check-structure.mjs --json` | **exit 0（0 violations）** | 全仓代码文件 `≤ 800` 行、相对导入/导出 0 循环依赖、`mcp/**` 与 `src/**` 严格单向分层与顶层门面边界 |
 | `node --test --test-timeout=15000 mcp/*.test.mjs scripts/*.test.mjs` | **全绿（0 fail, 0 skipped）** | `store.mjs` 全模式无 Python 回滚快照与 WAL 隔离、`skills-store.mjs` 多运行时别名根与 `mkdir` 锁、L1 纪律技能门禁、8 工具 MCP Stdio 端到端、`shim-runtime.mjs` 升级跟随及结构门禁词法边界 |
-| `orca plugin validate . --json` | **exit 0，`valid: true`** | 清单 v2 校验（`version: 0.5.1`、`engines.orca: ">=1.4.248"`、`license: "MIT"`、`capabilities: []`、`statusBarItems`） |
-| `orca plugin test . --json` | **全绿（0 fail, 0 skipped）** | `mcp/*.test.mjs` + `scripts/*.test.mjs` + `src/tests/worker.*.test.ts`（跨平台路径/Node+Electron 探针/Keep-Warm/原子迁移与回滚/纪律技能刷新）+ `src/tests/panel.*.test.tsx`（4 Tab 渐进折叠披露与活态边缘触发、OpenCode 用量、一键迁移/回滚与故障隔离） |
+| `orca plugin validate . --json` | **exit 0，`valid: true`** | 清单 v2 校验（`version: 0.6.0`、`engines.orca: ">=1.4.248"`、`license: "MIT"`、`capabilities: []`、`statusBarItems`） |
+| `orca plugin test . --json` | **全绿（0 fail, 0 skipped）** | `mcp/*.test.mjs` + `scripts/*.test.mjs` + `src/tests/worker.*.test.ts`（Groups 只读聚合与整组原子落地/按 Bot & Group Token 归因/跨平台路径/Node+Electron 探针/Keep-Warm/原子迁移与回滚/纪律技能刷新）+ `src/tests/panel.*.test.tsx`（Groups 默认首屏与旧 `compliance` 迁移/4 Tab 渐进折叠披露与活态边缘触发/按 Bot & Group Token 概览/一键迁移回滚与故障隔离） |
 | `orca plugin check . --json` | **`ok: true`，3/3，0 issues / 0 warnings** | 侧边栏面板 `loaded` / `empty` / `error` 三态场景渲染检查 |
 | `orca plugin types .` + `tsc --noEmit` | **0 errors** | 严格 TypeScript 类型检查 |
 

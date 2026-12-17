@@ -2,6 +2,8 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { RPC_ACTIONS } from '../rpc-actions'
 import { buildHubOverview, readHubEntryDetail } from './hub-overview'
+import { buildGroupsOverview } from './groups'
+import { confirmGroupApplyAction, previewGroupApplyAction } from './group-apply'
 import { buildUsageMetrics } from './usage'
 import { buildComplianceAudit, buildLocalCommands } from './compliance'
 import {
@@ -29,6 +31,11 @@ import {
 import { runKeepWarmBootstrap, shouldRunKeepWarmOnActivate } from './keep-warm'
 
 export default function activate(orca: OrcaWorkerApi): void {
+  orca.panels.handle(RPC_ACTIONS.GROUPS_OVERVIEW, async (input) =>
+    buildGroupsOverview({ refreshCompliance: input?.refresh === true })
+  )
+  orca.panels.handle(RPC_ACTIONS.GROUPS_APPLY_PREVIEW, async (input) => previewGroupApplyAction(input))
+  orca.panels.handle(RPC_ACTIONS.GROUPS_APPLY_CONFIRM, async (input) => confirmGroupApplyAction(input))
   orca.panels.handle(RPC_ACTIONS.HUB_OVERVIEW, async (input) => buildHubOverview(input))
   orca.panels.handle(RPC_ACTIONS.HUB_ENTRY_DETAIL, async (input) => readHubEntryDetail(input))
   orca.panels.handle(RPC_ACTIONS.METRICS_USAGE, async () => buildUsageMetrics())

@@ -2,6 +2,7 @@
 import { defineCheck, hostError } from 'orca/testing'
 import type {
   ComplianceAudit,
+  GroupsOverview,
   HubEntryDetail,
   HubOverview,
   SkillGovernanceInventory,
@@ -148,6 +149,82 @@ const sampleUsage: UsageMetrics = {
     coveredByProvider: [{ provider: 'claude', count: 1 }, { provider: 'codex', count: 1 }],
     uncoveredByProvider: [{ provider: 'antigravity', count: 1 }, { provider: 'pi', count: 1 }]
   },
+  botMetrics: [
+    {
+      botId: 'bot-codex-1',
+      botName: 'Reviewer-Bot',
+      runtime: 'codex',
+      groupIds: ['grp-demo-1'],
+      groupNames: ['group-orca'],
+      confidence: 'exact_session',
+      tokenDataAvailable: true,
+      blindSpotReason: null,
+      sessionCount: 2,
+      matchedSessions: 2,
+      turnCount: 48,
+      stepCount: null,
+      breakdown: {
+        inputTokens: 120000,
+        outputTokens: 6400,
+        cacheReadTokens: 112000,
+        cacheWriteTokens: 0,
+        reasoningTokens: 2100,
+        totalTokens: 126400,
+        costUsd: null
+      },
+      lastActivityAt: 1796890000000,
+      snapshotAt: 1796890000000
+    },
+    {
+      botId: 'bot-agy-1',
+      botName: 'Lead-Agy',
+      runtime: 'antigravity',
+      groupIds: ['grp-demo-1'],
+      groupNames: ['group-orca'],
+      confidence: 'unattributed',
+      tokenDataAvailable: false,
+      blindSpotReason: '运行时未上报 Token 用量',
+      sessionCount: 1,
+      matchedSessions: 0,
+      turnCount: 0,
+      stepCount: 34,
+      breakdown: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        costUsd: null
+      },
+      lastActivityAt: 1796889000000,
+      snapshotAt: 1796890000000
+    }
+  ],
+  groupMetrics: [
+    {
+      groupId: 'grp-demo-1',
+      groupName: 'group-orca',
+      totalMembers: 2,
+      attributedMembers: 1,
+      blindSpotMembers: 1,
+      coverageRatio: 0.5,
+      blindSpotBotNames: ['Lead-Agy'],
+      blindSpotReasons: ['运行时未上报 Token 用量'],
+      breakdown: {
+        inputTokens: 120000,
+        outputTokens: 6400,
+        cacheReadTokens: 112000,
+        cacheWriteTokens: 0,
+        reasoningTokens: 2100,
+        totalTokens: 126400,
+        costUsd: null
+      },
+      snapshotAt: 1796890000000
+    }
+  ],
+  attributionSnapshotAt: 1796890000000,
+  attributionWarnings: [],
   skillsDir: '全局技能目录',
   refreshedAt: 1796890000000
 }
@@ -449,9 +526,107 @@ const emptySkillInventory: SkillGovernanceInventory = {
   refreshedAt: 1796890000000
 }
 
+const sampleGroups: GroupsOverview = {
+  available: true,
+  groups: [
+    {
+      id: 'grp-demo-1',
+      name: 'group-orca',
+      hostId: 'local',
+      createdAt: 1796800000000,
+      sidebarOrder: 0,
+      threadCount: 1,
+      members: [
+        {
+          botId: 'bot-codex-1',
+          botName: 'Reviewer-Bot',
+          dirName: 'codex',
+          runtime: 'codex',
+          sessionId: 'bot-group-member-demo-1',
+          activeInOrca: true,
+          mcpStatus: 'missing',
+          attachmentMode: 'none',
+          canMigrateToShim: true,
+          l1Status: 'missing',
+          disciplineOutdated: false,
+          profile: 'reviewer',
+          profileStatus: 'partial_missing_sources',
+          missingSources: ['interrogate'],
+          sharedGroupCount: 1,
+          sharedGroupNames: [],
+          activity: {
+            activitySource: 'inferred',
+            lastActivityAt: 1796890000000,
+            activeTurnCount: 1,
+            snapshotAt: 1796890000000
+          }
+        }
+      ],
+      remoteMembers: [],
+      work: {
+        totalItems: 3,
+        workingItems: 1,
+        needsYouItems: 1,
+        waitingItems: 0,
+        plannedItems: 0,
+        doneItems: 1,
+        activeTasksCount: 1,
+        openItems: [
+          {
+            uid: 'item-uid-1',
+            number: 42,
+            ownerBotId: 'bot-codex-1',
+            chatId: 'bot-group-member-demo-1',
+            status: 'needs_you',
+            title: '确认 v0.6.0 群组对齐方案',
+            updatedAt: 1796890000000
+          }
+        ],
+        activeTasks: [
+          {
+            id: 'task-demo-1',
+            runId: 'run-demo',
+            title: '执行 v0.6.0 门禁校验',
+            status: 'dispatched',
+            dispatchState: 'ready',
+            itemUid: 'item-uid-1'
+          }
+        ]
+      },
+      governance: {
+        totalMembers: 1,
+        localActiveMembers: 1,
+        localInactiveMembers: 0,
+        remoteReadOnlyMembers: 0,
+        mcpReadyCount: 0,
+        mcpNeedsActionCount: 1,
+        l1MatchedCount: 0,
+        disciplineOutdatedCount: 1,
+        pendingFixCount: 1,
+        sharedMemberBotIds: [],
+        allCompliant: false
+      }
+    }
+  ],
+  ungroupedBots: [],
+  warnings: [],
+  hostBoundaryNote: 'Orca 1.4.311 宿主仅在 Bot/Worktree 侧边栏挂载插件面板。',
+  snapshotAt: 1796890000000
+}
+
+const emptyGroups: GroupsOverview = {
+  available: false,
+  groups: [],
+  ungroupedBots: [],
+  warnings: ['未检测到本地 orchestration.db 群组数据。'],
+  hostBoundaryNote: 'Orca 1.4.311 宿主仅在 Bot/Worktree 侧边栏挂载插件面板。',
+  snapshotAt: 1796890000000
+}
+
 export default defineCheck({
   loaded: {
     requests: {
+      'groups.overview': () => sampleGroups,
       'hub.overview': () => sampleOverview,
       'hub.entryDetail': () => sampleDetail,
       'metrics.usage': () => sampleUsage,
@@ -461,6 +636,7 @@ export default defineCheck({
   },
   empty: {
     requests: {
+      'groups.overview': () => emptyGroups,
       'hub.overview': () => emptyOverview,
       'metrics.usage': () => emptyUsage,
       'compliance.audit': () => emptyCompliance,
@@ -469,6 +645,9 @@ export default defineCheck({
   },
   error: {
     requests: {
+      'groups.overview': () => {
+        throw hostError('action_failed', 'Simulated Groups SQLite read failure')
+      },
       'hub.overview': () => {
         throw hostError('action_failed', 'Simulated SQLite read failure')
       },

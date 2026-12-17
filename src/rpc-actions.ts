@@ -1,5 +1,8 @@
-// Single source of truth for all 23 Panel <-> Worker RPC action wire names.
+// Single source of truth for all 26 Panel <-> Worker RPC action wire names.
 export const RPC_ACTIONS = Object.freeze({
+  GROUPS_OVERVIEW: 'groups.overview',
+  GROUPS_APPLY_PREVIEW: 'groups.applyPreview',
+  GROUPS_APPLY_CONFIRM: 'groups.applyConfirm',
   HUB_OVERVIEW: 'hub.overview',
   HUB_ENTRY_DETAIL: 'hub.entryDetail',
   METRICS_USAGE: 'metrics.usage',

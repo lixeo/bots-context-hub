@@ -1,0 +1,273 @@
+// Shared read-only Orca SQLite and bot.json metadata readers (zero message text / SOUL / MEMORY / secret reads).
+import fs from 'node:fs'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { readRegularFileText } from '../plugin-paths'
+import type { GroupRemoteMemberInfo } from '../protocol'
+import { isRecord } from './compliance'
+
+export interface ParsedGroupMemberRef {
+  botId: string
+  sessionId: string
+}
+
+export interface ParsedGroupRecord {
+  id: string
+  name: string
+  hostId: string | null
+  createdAt: number | null
+  sidebarOrder: number | null
+  threadCount: number
+  members: ParsedGroupMemberRef[]
+  remoteMembers: GroupRemoteMemberInfo[]
+  allSessionIds: Set<string>
+  sessionToBotId: Map<string, string>
+}
+
+export interface DiskBotMeta {
+  dirName: string
+  botId: string | null
+  botName: string
+  agent: string | null
+}
+
+export function asNonEmptyString(val: unknown): string | null {
+  if (typeof val !== 'string') return null
+  const trimmed = val.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+export function asFiniteNumber(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val)) return val
+  if (typeof val === 'string' && val.trim()) {
+    const parsed = Date.parse(val)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return null
+}
+
+export function openReadonlyOrcaDb(
+  dbPath: string,
+  label: string,
+  warnings: string[]
+): DatabaseSync | null {
+  try {
+    const stat = fs.statSync(dbPath, { throwIfNoEntry: false })
+    if (!stat || !stat.isFile()) return null
+    return new DatabaseSync(dbPath, { readOnly: true })
+  } catch {
+    warnings.push(`只读打开 ${label} 失败（可能被锁定或权限受限），已安全降级。`)
+    return null
+  }
+}
+
+function addFormerSessions(
+  rawList: unknown,
+  allSessionIds: Set<string>,
+  sessionToBotId: Map<string, string>
+): void {
+  if (!Array.isArray(rawList)) return
+  for (const item of rawList) {
+    if (typeof item === 'string' && item.trim()) {
+      allSessionIds.add(item.trim())
+    } else if (isRecord(item)) {
+      const sid = asNonEmptyString(item.sessionId ?? item.id)
+      const bid = asNonEmptyString(item.botId)
+      if (sid) {
+        allSessionIds.add(sid)
+        if (bid && !sessionToBotId.has(sid)) sessionToBotId.set(sid, bid)
+      }
+    }
+  }
+}
+
+export function parseGroupRecord(
+  id: string,
+  recordJson: string,
+  sidebarOrder: number | null
+): ParsedGroupRecord | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(recordJson)
+  } catch {
+    return null
+  }
+  if (!isRecord(parsed)) return null
+
+  const groupId = asNonEmptyString(parsed.id) ?? id
+  const name = asNonEmptyString(parsed.name) ?? groupId
+  const hostId = asNonEmptyString(parsed.hostId)
+  const createdAt = asFiniteNumber(parsed.createdAt)
+  const members: ParsedGroupMemberRef[] = []
+  const seenBotIds = new Set<string>()
+  const allSessionIds = new Set<string>()
+  const sessionToBotId = new Map<string, string>()
+
+  if (Array.isArray(parsed.members)) {
+    for (const rawMember of parsed.members) {
+      if (!isRecord(rawMember)) continue
+      const botId = asNonEmptyString(rawMember.botId)
+      const sessionId = asNonEmptyString(rawMember.sessionId)
+      if (!botId || !sessionId) continue
+      allSessionIds.add(sessionId)
+      sessionToBotId.set(sessionId, botId)
+      if (!seenBotIds.has(botId)) {
+        seenBotIds.add(botId)
+        members.push({ botId, sessionId })
+      }
+    }
+  }
+
+  addFormerSessions(parsed.formerSessionIds, allSessionIds, sessionToBotId)
+
+  let threadCount = 0
+  if (Array.isArray(parsed.threads)) {
+    threadCount = parsed.threads.length
+    for (const thread of parsed.threads) {
+      if (!isRecord(thread)) continue
+      if (Array.isArray(thread.members)) {
+        for (const tm of thread.members) {
+          if (!isRecord(tm)) continue
+          const sid = asNonEmptyString(tm.sessionId)
+          const bid = asNonEmptyString(tm.botId)
+          if (sid) {
+            allSessionIds.add(sid)
+            if (bid && !sessionToBotId.has(sid)) sessionToBotId.set(sid, bid)
+          }
+        }
+      }
+      addFormerSessions(thread.formerSessionIds, allSessionIds, sessionToBotId)
+    }
+  }
+
+  const remoteMembers: GroupRemoteMemberInfo[] = []
+  if (Array.isArray(parsed.remoteMembers)) {
+    for (const rm of parsed.remoteMembers) {
+      if (!isRecord(rm)) continue
+      const botId = asNonEmptyString(rm.botId ?? rm.id)
+      if (!botId) continue
+      remoteMembers.push({
+        botId,
+        displayName: asNonEmptyString(rm.name ?? rm.displayName) ?? botId,
+        hostId: asNonEmptyString(rm.hostId),
+        readOnly: true
+      })
+    }
+  }
+
+  return {
+    id: groupId,
+    name,
+    hostId,
+    createdAt,
+    sidebarOrder,
+    threadCount,
+    members,
+    remoteMembers,
+    allSessionIds,
+    sessionToBotId
+  }
+}
+
+export function readDiskBotsMeta(botsDir: string): DiskBotMeta[] {
+  const out: DiskBotMeta[] = []
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(botsDir, { withFileTypes: true })
+  } catch {
+    return out
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+    const raw = readRegularFileText(path.join(botsDir, entry.name, 'bot.json'), 64 * 1024)
+    if (!raw) continue
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      if (!isRecord(parsed)) continue
+      const agentRaw = asNonEmptyString(parsed.agent ?? parsed.runtime)
+      out.push({
+        dirName: entry.name,
+        botId: asNonEmptyString(parsed.id),
+        botName: asNonEmptyString(parsed.name) ?? entry.name,
+        agent: agentRaw ? agentRaw.toLowerCase() : null
+      })
+    } catch {
+      // Skip malformed bot.json safely.
+    }
+  }
+  return out
+}
+
+export function readOrcaGroupsRaw(
+  orcaAppDataDir: string,
+  warnings: string[]
+): { available: boolean; groups: ParsedGroupRecord[] } {
+  const db = openReadonlyOrcaDb(path.join(orcaAppDataDir, 'orchestration.db'), 'orchestration.db', warnings)
+  if (!db) return { available: false, groups: [] }
+  try {
+    const orderByGroup = new Map<string, number>()
+    try {
+      // Strict privacy: ONLY read group_id and sidebar_order; NEVER read `latest` (message preview text).
+      for (const row of db.prepare('SELECT group_id, sidebar_order FROM bot_group_sidebar').iterate()) {
+        const gid = asNonEmptyString(row.group_id)
+        const order = typeof row.sidebar_order === 'number' && Number.isFinite(row.sidebar_order)
+          ? row.sidebar_order
+          : null
+        if (gid && order !== null) orderByGroup.set(gid, order)
+      }
+    } catch {
+      warnings.push('orchestration.db 缺少 bot_group_sidebar 排序表，已按默认顺序展示。')
+    }
+
+    const groups: ParsedGroupRecord[] = []
+    try {
+      for (const row of db.prepare('SELECT id, record FROM bot_groups').iterate()) {
+        const id = asNonEmptyString(row.id)
+        const record = typeof row.record === 'string' ? row.record : null
+        if (!id || !record) continue
+        const parsed = parseGroupRecord(id, record, orderByGroup.get(id) ?? null)
+        if (parsed) groups.push(parsed)
+      }
+    } catch {
+      warnings.push('orchestration.db 缺少 bot_groups 表或结构不兼容，已降级为空群组视图。')
+      return { available: false, groups: [] }
+    }
+
+    groups.sort((a, b) => {
+      if (a.sidebarOrder !== null && b.sidebarOrder !== null && a.sidebarOrder !== b.sidebarOrder) {
+        return a.sidebarOrder - b.sidebarOrder
+      }
+      if ((a.sidebarOrder !== null) !== (b.sidebarOrder !== null)) {
+        return a.sidebarOrder !== null ? -1 : 1
+      }
+      if (a.createdAt !== null && b.createdAt !== null && a.createdAt !== b.createdAt) {
+        return b.createdAt - a.createdAt
+      }
+      return a.name.localeCompare(b.name)
+    })
+
+    return { available: true, groups }
+  } finally {
+    db.close()
+  }
+}
+
+export function readItemSessionOwners(orcaAppDataDir: string, warnings: string[]): Map<string, string> {
+  const map = new Map<string, string>()
+  const db = openReadonlyOrcaDb(path.join(orcaAppDataDir, 'bot-items.sqlite'), 'bot-items.sqlite', warnings)
+  if (!db) return map
+  try {
+    for (const row of db.prepare('SELECT DISTINCT chat_id, owner_bot_id FROM items').iterate()) {
+      const chatId = asNonEmptyString(row.chat_id)
+      const ownerId = asNonEmptyString(row.owner_bot_id)
+      if (chatId && ownerId && !map.has(chatId)) {
+        map.set(chatId, ownerId)
+      }
+    }
+  } catch {
+    // Degrade gracefully on schema mismatch.
+  } finally {
+    db.close()
+  }
+  return map
+}

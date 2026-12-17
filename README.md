@@ -4,7 +4,7 @@
 
 - **L1（群聊表达纪律）**：面向用户的低噪群聊硬闸门（角色字数硬预算 200/150/80/`NO_REPLY` + 四项发送前自检 + 先落盘后发句柄）、受管投影通用协作 Skill（[SKILL.md](skills/bots-group-context-discipline/SKILL.md)）与可选 `SOUL.md` 条款（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
 - **L2（会话与缓存护航）**：Prompt Cache 护航、`host-idle-compaction`、里程碑 `/compact` 与全局 Skills 瘦身（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
-- **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（8 个固定顺序工具：6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.5.1**（面向用户渐进式折叠面板 + 稳定自动升级 Shim + Keep-Warm 状态栏自检 + Dry-Run 预览确认后写入），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
+- **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（8 个固定顺序工具：6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.6.0**（默认「群组总控」首屏 + 整组规则对齐 Dry-Run 预览与逐 Bot 原子落地 + 按 Bot/Group 精确 Token 归因与盲区披露 + 稳定自动升级 Shim + Keep-Warm 状态栏自检），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
 
 > 实测数据与已知边界见 [实测验证摘要](docs/validation-summary.md)（8 工具 MCP 固定顺序清单、多运行时协作压测与自动化门禁覆盖）。
 
@@ -40,14 +40,15 @@ bots-context-hub/                # 独立公开仓库根（github.com/lixeo/bots
 │   ├── tests/helpers.mjs        # MCP 测试共享辅助（非 .test. 文件）
 │   └── *.test.mjs               # store / server / server.stdio / skills.vault / skills.governance / cli / shim 测试
 ├── src/
-│   ├── protocol.ts              # Panel <-> Worker 请求类型契约（含一键原子迁移/回滚与纪律技能刷新）
+│   ├── protocol.ts              # Panel <-> Worker 请求类型契约（含 Groups 总控、整组对齐与按 Bot/Group Token 归因）
+│   ├── protocol-groups.ts       # v0.6.0 Groups 总控与按 Bot/Group Token 归因类型定义
 │   ├── plugin-paths.ts          # 全局单点插件根目录与运行时路径解析
-│   ├── rpc-actions.ts           # 23 个 Panel <-> Worker RPC 线协议名称常量单一真源
+│   ├── rpc-actions.ts           # 26 个 Panel <-> Worker RPC 线协议名称常量单一真源
 │   ├── platform.ts              # 跨平台路径、Node 24+ sqlite/FTS5 能力探针、Electron 回退与 Windows .cmd 包装
 │   ├── migration.ts             # Shim/指针同步与 bot-tools.json 原子迁移/回滚薄门面（委托 src/migration/）
 │   ├── migration/               # shim-sync / bot-tools
 │   ├── worker.ts                # trusted-worker 兼容薄门面（委托 src/worker/）
-│   ├── worker/                  # runtime / orca-cli / commands / hub-overview / usage / soul / compliance / skill-preview / skills / migration-actions / keep-warm / register
+│   ├── worker/                  # orca-db / groups / group-apply / bot-metrics / runtime / orca-cli / commands / hub-overview / usage / soul / compliance / skill-preview / skills / migration-actions / keep-warm / register
 │   ├── panel.tsx                # 4 标签 Orca components 侧边栏面板薄入口门面（委托 src/panel/）
 │   ├── panel/                   # state / format / *-actions / setup / Panel / tabs/* / components/*
 │   ├── panel.check.ts           # orca plugin check 场景（loaded / empty / error）
@@ -62,7 +63,7 @@ bots-context-hub/                # 独立公开仓库根（github.com/lixeo/bots
 │   ├── bots-group-l1-l2-playbook.md  # L1+L2 治理手册
 │   └── validation-summary.md         # 去敏实测数据与已知边界
 ├── LICENSE                      # MIT License
-├── orca-plugin.json             # Orca 插件清单（v0.5.1，trusted-worker，capabilities: []，含 hub-status 状态栏条目）
+├── orca-plugin.json             # Orca 插件清单（v0.6.0，trusted-worker，capabilities: []，含 hub-status 状态栏条目）
 └── tsconfig.json
 ```
 
@@ -105,12 +106,10 @@ CLI、Tab 1 和 L3 的 SQLite 只读连接只打开私有临时快照（Windows 
 
 ### 2. 侧边栏面板（`src/panel.tsx`）
 
-- **权限与安全红线**：`orca-plugin.json`（v0.5.1）保持 `execution: "trusted-worker"` 与 `capabilities: []`、零 npm 运行时依赖，包含 1 项轻量状态栏条目 `hub-status` 启用 Keep-Warm 自检（幂等、零轮询）。四大标签均采用「首屏结论前置 + 唯一主操作 + 诊断/长明细默认折叠 + 异常/告警/Dry-Run 预览受控自动展开」的渐进式披露布局。批准启用后自动同步 `~/.orca/context-hub/bin/{mcp-shim.mjs,cli-shim.mjs}` 与 `runtime-pointer.json`，并在从旧 `local.bots-context-hub` 切换至 `lixeo.bots-context-hub` 时只读迁移缺失的 `panel-state.json`。所有 Bot 配置迁移与技能归档/还原/投影写操作默认均须先经 Dry-Run 预览并由用户确认，绝不修改 `bot.json`、`SOUL.md` 或未托管手工技能。
-- **Tab 1 · 上下文与 SSOT**提示缺 `goal` 的 Scope 和当前筛选内缺 `author_bot` 的文档数。支持 Scope 切换、消失 Scope 自动回退全库、条目列表分批翻页（单 Scope >200 条全部可浏览）、章节预览（章节失效时自动或一键回退全文）、历史偏移栈无漂移翻页、异步乱序防护，以及切换/失败时立即清空旧态防止复制错句柄。
-- **Tab 2 · Token 体检**按本地日历聚合近七天 Claude / Codex / OpenCode（`orca-opencode-usage.json`）快照，尊重 `CLAUDE_CONFIG_DIR` / `CODEX_HOME` 与跨平台 Orca userData 路径（含 macOS `~/Library/Application Support/orca` 与 `ORCA_USER_DATA_PATH`）。提供源会话新鲜度探测（`source_newer_than_snapshot`）与 Provider 覆盖统计（Pi 1.10.0+ 支持 MCP 但与 Antigravity 均尚未纳入本地用量聚合）。
-  - L3 独立按 UTC 日历日统计现存条目的首次创建和最近变更（含新建，同一键多次更新只保留最后一次）。总字符和指针净省按 JS UTF-16 计算，每篇扣除句柄、摘要和 32 字符，最低计零。另列作者分布、未标注数及 SSOT 状态。统计上限为 20,000 篇、200 位作者和 200 份 SSOT，超出时间或数量预算会提示，避免把部分结果当成总计。
-- **Tab 3 · 规范与接入**支持泛化识别任意 `<publisher>.bots-context-hub/<hash>/mcp/server.mjs` 旧版挂载，并把指向稳定 `~/.orca/context-hub/bin/mcp-shim.mjs` 的 Bot 识别为 `attached_current (via=shim)`。支持「一键迁移 / 接入至稳定 Shim」（Dry-Run 预览 → 确认执行 → `0600` 备份与 SHA-256 CAS 校验 + 失败自动回滚 +「撤销本次迁移」按钮），并提供默认关闭的「插件升级时自动迁移存量旧版挂载」显式开关；同时保留「复制跨平台命令」兜底（默认指向稳定 Shim 与已探测的 Orca CLI 路径）。
-- **Tab 4 · Skill 治理**
+- **权限与安全红线**：`orca-plugin.json`（v0.6.0）保持 `execution: "trusted-worker"` 与 `capabilities: []`、零 npm 运行时依赖，包含 1 项轻量状态栏条目 `hub-status` 启用 Keep-Warm 自检（幂等、零轮询）。严格数据隐私边界：只读本地 Orca SQLite 与用量元数据时，绝不读取对话/消息正文（含 `bot_group_sidebar.latest.text`）、`SOUL.md`、`MEMORY.md` 或凭据。四大标签按高频优先重排为「群组总控（默认） / Token 监控 / 技能库 / 上下文」，旧持久化 `compliance` 标签自动兼容映射至 `groups`。
+- **Tab 1 · 群组总控（默认首屏）**：只读聚合本地 `orchestration.db`（`bot_groups`、`bot_group_sidebar.sidebar_order`、`tasks`、`worker_dispatches`、`dispatch_contexts`）、`bot-items.sqlite`（严格按 `chat_id` 反查 Group Items 与 `item_links`）与 `agent-session-domain.db`（仅推断活跃时间戳与未完成轮次计数，显式标注 `inferred`）。支持跨群切换、成员状态与多群共用标牌、整组规则对齐 Dry-Run 预览与逐 Bot 原子确认（「单 Bot 原子，跨 Bot 逐项回报」，绝不修改 `SOUL.md` 或远端/未选中 Bot）；底部默认折叠「未归组独立 Bot 与单 Bot 高级运维」，完整保留单 Bot 迁移/回滚/自动开关/Worker CLI/增量接入能力。
+- **Tab 2 · Token 监控**：首屏前置「Group & Bot Token 概览」，通过 `agent-session-domain.db` 的 `providerHandleChain` 将 Claude / Codex / Pi（仅读 `message.usage` 元数据）精确归因至 Bot 与 Group（三档置信度：`exact_session` / `scoped_cwd` / `unattributed`），Antigravity（可选附 `stepCount`）与缺失来源诚实标注盲区绝不虚报；原 Provider 详细卡片、L3 趋势与统计口径脚注保持默认折叠。
+- **Tab 3 · 技能库**（原 Skill 治理）与 **Tab 4 · 上下文**（原 上下文与 SSOT，顶部新增按当前选中群组匹配 Scope 一键筛选入口）：保持渐进披露布局与完整治理能力。
   - 默认别名追踪根对齐 Orca `1.4.311` 全部 11 个受管 provider 全局根及 OpenCode / Muse / Hermes / DSH / Qwen / Codex / Gemini / Droid / Pi / OMP / Qoder / Prime Agent / Copilot 等运行时根（严格排除 `~/.agents/skills` 与 workspace 根）。
   - 新增「托管纪律技能一键刷新」：当内置 `skills/bots-group-context-discipline/SKILL.md` 更新时，状态栏与 Tab 4 提示预览差异（旧→新哈希与受影响 Bot），确认后通过两阶段 Vault 事务更新 Vault 并同步刷新所有已投影 Bot（全程绝不修改 `SOUL.md`）。
   - 按分类与 ID 或名称前缀筛选，分组选取或取消，跨筛选保留选择并显示隐藏数量。对被活跃 Bot 投影或角色 Profile 引用的全局技能标注「受引用保护」并默认排除出批量一键勾选。即时估算剩余项和每轮元数据节省。核对实际可归档数、已核验别名与冲突后再确认。预览令牌五分钟内单次有效。勾选变化、刷新或生成新预览时，Worker 会作废旧令牌。

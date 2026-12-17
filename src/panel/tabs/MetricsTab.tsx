@@ -16,7 +16,13 @@ import {
   Stack,
   Text
 } from 'orca'
-import type { ProviderUsageSummary, UsageMetrics } from '../../protocol'
+import type {
+  AttributionConfidence,
+  BotTokenMetrics,
+  GroupTokenMetrics,
+  ProviderUsageSummary,
+  UsageMetrics
+} from '../../protocol'
 import {
   formatDurationMinutes,
   formatNumber,
@@ -61,6 +67,107 @@ function providerStatusTone(
 function isProviderAlert(summary: ProviderUsageSummary): boolean {
   const status = summary.freshnessStatus
   return status !== 'fresh' && status !== 'no_recent_activity' && status !== 'missing'
+}
+
+const CONFIDENCE_LABELS: Record<AttributionConfidence, string> = {
+  exact_session: '会话精确',
+  scoped_cwd: '范围归因',
+  unattributed: '未上报 Token'
+}
+
+function confidenceTone(confidence: AttributionConfidence): 'success' | 'warning' | 'neutral' {
+  if (confidence === 'exact_session') return 'success'
+  if (confidence === 'scoped_cwd') return 'warning'
+  return 'neutral'
+}
+
+function formatBotBreakdown(bot: BotTokenMetrics): string {
+  if (!bot.tokenDataAvailable) {
+    const stepPart = bot.stepCount !== null ? ` · 步数 ${formatNumber(bot.stepCount)}` : ''
+    return `${bot.blindSpotReason ?? '未上报 Token'}${stepPart}`
+  }
+  const b = bot.breakdown
+  const parts = [
+    `总 ${formatNumber(b.totalTokens)}`,
+    `输入 ${formatNumber(b.inputTokens)}`,
+    `输出 ${formatNumber(b.outputTokens)}`
+  ]
+  if (b.cacheReadTokens > 0) parts.push(`缓存读 ${formatNumber(b.cacheReadTokens)}`)
+  if (b.cacheWriteTokens > 0) parts.push(`缓存写 ${formatNumber(b.cacheWriteTokens)}`)
+  if (b.reasoningTokens > 0) parts.push(`推理 ${formatNumber(b.reasoningTokens)}`)
+  if (b.costUsd !== null && b.costUsd > 0) parts.push(`$${b.costUsd.toFixed(4)}`)
+  return parts.join(' · ')
+}
+
+function renderGroupAndBotOverview(
+  groupMetrics: GroupTokenMetrics[],
+  botMetrics: BotTokenMetrics[],
+  snapshotAt: number | undefined,
+  isLoading: boolean
+) {
+  if (groupMetrics.length === 0 && botMetrics.length === 0) return null
+  return (
+    <Card
+      title="Group & Bot Token 概览"
+      description="按会话精确归因（Claude / Codex / Pi）；Antigravity 与缺失来源诚实标为盲区，绝不虚报"
+    >
+      <Stack gap="sm">
+        {groupMetrics.length > 0 ? (
+          <Stack gap="xs">
+            <Text size="xs" weight="semibold" muted>按 Group 汇总</Text>
+            {groupMetrics.map((gm) => (
+              <Row key={gm.groupId} justify="between" align="center" wrap>
+                <Row gap="xs" align="center" wrap>
+                  <Text size="sm" weight="medium">{gm.groupName}</Text>
+                  <Badge tone={gm.blindSpotMembers > 0 ? 'warning' : 'success'}>
+                    {`覆盖 ${gm.attributedMembers}/${gm.totalMembers}`}
+                  </Badge>
+                  {gm.blindSpotMembers > 0 ? (
+                    <Badge tone="neutral">{`盲区 ${gm.blindSpotMembers}`}</Badge>
+                  ) : null}
+                </Row>
+                <Text size="xs" muted>
+                  {`总 Token ${formatNumber(gm.breakdown.totalTokens)} · 输入 ${formatNumber(gm.breakdown.inputTokens)} · 输出 ${formatNumber(gm.breakdown.outputTokens)}`}
+                </Text>
+              </Row>
+            ))}
+          </Stack>
+        ) : null}
+
+        {botMetrics.length > 0 ? (
+          <Stack gap="xs">
+            <Text size="xs" weight="semibold" muted>{`按 Bot 明细 (${botMetrics.length})`}</Text>
+            {botMetrics.map((bot) => (
+              <Stack key={bot.botId} gap="xs">
+                <Row justify="between" align="center" wrap>
+                  <Row gap="xs" align="center" wrap>
+                    <Text size="sm" weight="medium">{bot.botName}</Text>
+                    <Badge tone="neutral">{bot.runtime}</Badge>
+                    <Badge tone={confidenceTone(bot.confidence)}>
+                      {CONFIDENCE_LABELS[bot.confidence]}
+                    </Badge>
+                  </Row>
+                  <Text size="xs" muted>
+                    {bot.tokenDataAvailable
+                      ? `总 Token ${formatNumber(bot.breakdown.totalTokens)}`
+                      : '未上报 Token'}
+                  </Text>
+                </Row>
+                <Text size="xs" muted>{formatBotBreakdown(bot)}</Text>
+              </Stack>
+            ))}
+          </Stack>
+        ) : null}
+
+        <Row justify="between" align="center" wrap>
+          {snapshotAt && snapshotAt > 0 ? <RelativeTime at={snapshotAt} muted /> : <Text size="xs" muted>本地只读快照</Text>}
+          <Button size="xs" variant="outline" disabled={isLoading} onPress={() => void loadUsageMetrics()}>
+            刷新归因快照
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
 }
 
 function l3StatusMessage(status: UsageMetrics['l3']['status']): string {
@@ -197,6 +304,13 @@ export function renderMetricsTab() {
         <EmptyState icon="bar-chart-3" title="暂无用量指标" description="点击刷新读取本地 Token 与缓存体检数据。" />
       ) : (
         <Stack gap="md">
+          {renderGroupAndBotOverview(
+            usage.groupMetrics ?? [],
+            usage.botMetrics ?? [],
+            usage.attributionSnapshotAt ?? usage.refreshedAt,
+            isLoading
+          )}
+
           <Card title="用量与健康结论" description="近 7 天本地快照摘要；详细指标与统计口径已折叠，异常自动展开">
             <Stack gap="sm">
               {providers.map(({ key, shortLabel, summary }) => (

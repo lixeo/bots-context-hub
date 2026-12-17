@@ -172,13 +172,13 @@ test('rendered cli-shim.mjs and mcp-shim.mjs run in-process, follow current upda
   const mcpOut = spawnSync(process.execPath, [mcpShimPath], { input: initReq, env, encoding: 'utf8', timeout: 5000 })
   assert.equal(mcpOut.status, 0, mcpOut.stderr)
   const initRes = JSON.parse(mcpOut.stdout.trim().split('\n')[0])
-  assert.equal(initRes.result.serverInfo.version, '0.5.1')
+  assert.equal(initRes.result.serverInfo.version, '0.6.0')
 
   // Simulate plugin upgrade: switch current pointer to HASH_B without touching shim!
   setupFakeInstall(root, PRIMARY_PLUGIN_KEY, HASH_B)
   const afterUpgrade = spawnSync(process.execPath, [cliShimPath, '--help'], { env, encoding: 'utf8' })
   assert.equal(afterUpgrade.status, 0, afterUpgrade.stderr)
-  assert.match(afterUpgrade.stdout, /bots-context-hub 0\.5\.1/)
+  assert.match(afterUpgrade.stdout, /bots-context-hub 0\.6\.0/)
 
   // Simulate uninstall: remove plugin dir -> shim fails with clear actionable stderr and non-zero exit
   fs.rmSync(path.join(orcaUserDataDir, 'plugins', PRIMARY_PLUGIN_KEY), { recursive: true, force: true })
@@ -212,7 +212,7 @@ test('N6: shim honors BOTS_CONTEXT_HUB_DB fallback, local->lixeo uninstalled poi
   }
   const dbOnlyRun = spawnSync(process.execPath, [cliShimPath, '--help'], { env: envDbOnly, encoding: 'utf8' })
   assert.equal(dbOnlyRun.status, 0, dbOnlyRun.stderr)
-  assert.match(dbOnlyRun.stdout, /bots-context-hub 0\.5\.1/)
+  assert.match(dbOnlyRun.stdout, /bots-context-hub 0\.6\.0/)
 
   // 3. Symlinked keyDir pointing outside <userData>/plugins/ is rejected with SHIM_PATH_ESCAPE
   if (process.platform !== 'win32') {

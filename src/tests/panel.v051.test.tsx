@@ -8,7 +8,7 @@ import type {
   SkillGovernanceInventory,
   UsageMetrics
 } from '../protocol'
-import { emptySkillsFixture, makeDetail, usageFixture } from './panel-helpers'
+import { emptyGroupsFixture, emptySkillsFixture, makeDetail, usageFixture } from './panel-helpers'
 
 let view: TestPanel | undefined
 afterEach(async () => {
@@ -261,6 +261,7 @@ test('v0.5.1 Panel: progressive disclosure, live healthy->alert/pending auto-exp
 
   const host = mockHost({
     requests: {
+      'groups.overview': () => emptyGroupsFixture,
       'hub.overview': () =>
         ({
           dbPath: 'hub.sqlite',
@@ -420,8 +421,9 @@ test('v0.5.1 Panel: progressive disclosure, live healthy->alert/pending auto-exp
   assert.ok(view.find({ type: 'Text', text: /Metrics read boom/ }))
   failUsage = false
 
-  // --- 3. ComplianceTab: CLI command collapse without lock-in (B1) + first-screen clear selection (NB3) ---
-  await view.select({ label: 'Context Hub 视图' }, 'compliance')
+  // --- 3. ComplianceTab (folded inside Groups): CLI command collapse without lock-in (B1) + first-screen clear selection (NB3) ---
+  await view.select({ label: 'Context Hub 视图' }, 'groups')
+  await view.toggle({ type: 'Collapsible', label: /未归组独立 Bot 与单 Bot 高级运维/ })
   assert.ok(view.find({ type: 'Text', text: /活跃 2 · 稳定入口 1 · 待迁移\/待修复 1/ }))
   assert.ok(view.find({ type: 'Text', text: 'HealthyBot' }))
   assert.ok(view.find({ type: 'Badge', text: /via=shim/ }))
