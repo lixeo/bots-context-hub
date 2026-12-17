@@ -137,18 +137,22 @@ export const usageAtom = atom<UsageMetrics | null>(null)
 export const complianceAtom = atom<ComplianceAudit | null>(null)
 export const skillsInventoryAtom = atom<SkillGovernanceInventory | null>(null)
 
-export const sectionOpenOverrides = atom<Record<string, boolean>>({})
-
-export function isSectionOpen(key: string, autoOpen = false, forceOpen = false): boolean {
-  if (forceOpen) return true
-  const overrides = read(sectionOpenOverrides)
-  if (Object.hasOwn(overrides, key)) return overrides[key]
-  return autoOpen
+export interface SectionOverride {
+  open: boolean
+  triggerKey: string
 }
 
-export function setSectionOpen(key: string, next: boolean): void {
+export const sectionOpenOverrides = atom<Record<string, SectionOverride>>({})
+
+export function isSectionOpen(key: string, triggerKey = ''): boolean {
+  const override = read(sectionOpenOverrides)[key]
+  if (override && override.triggerKey === triggerKey) return override.open
+  return triggerKey.length > 0
+}
+
+export function setSectionOpen(key: string, next: boolean, triggerKey = ''): void {
   const cur = read(sectionOpenOverrides)
-  set(sectionOpenOverrides, { ...cur, [key]: next })
+  set(sectionOpenOverrides, { ...cur, [key]: { open: next, triggerKey } })
 }
 
 export const SKILL_BLOCKERS: Record<string, string> = {

@@ -136,12 +136,15 @@ function renderProviderCollapsible(summary: ProviderUsageSummary, label: string)
   ]
 
   const sectionKey = `metrics.provider.${summary.provider}`
+  const triggerKey = alert
+    ? `${summary.freshnessStatus}:${summary.lastScanError ?? ''}:${summary.sourceLagMinutes ?? ''}`
+    : ''
   return (
     <Collapsible
       title={label}
       description={`${labelText} · 近 ${summary.daysWindow} 天 · 总 Token ${formatNumber(summary.totalTokens)}`}
-      open={isSectionOpen(sectionKey, alert)}
-      onChange={(next) => setSectionOpen(sectionKey, next)}
+      open={isSectionOpen(sectionKey, triggerKey)}
+      onChange={(next) => setSectionOpen(sectionKey, next, triggerKey)}
     >
       <Stack gap="sm">
         <Callout tone={providerStatusTone(status)} title={labelText}>
@@ -168,6 +171,7 @@ export function renderMetricsTab() {
       ]
     : []
   const l3HasError = Boolean(usage && usage.l3.status !== 'ok' && usage.l3.status !== 'missing')
+  const l3TriggerKey = usage && l3HasError ? usage.l3.status : ''
 
   return (
     <Stack gap="md">
@@ -271,8 +275,8 @@ export function renderMetricsTab() {
           <Collapsible
             title="L3 趋势、作者贡献与 SSOT 明细"
             description="UTC 日历日 · upsert 现态，每篇仅计首次创建和最后变更（含新建）"
-            open={isSectionOpen('metrics.l3', l3HasError)}
-            onChange={(next) => setSectionOpen('metrics.l3', next)}
+            open={isSectionOpen('metrics.l3', l3TriggerKey)}
+            onChange={(next) => setSectionOpen('metrics.l3', next, l3TriggerKey)}
           >
             {usage.l3.status === 'ok' ? (
               <Stack gap="sm">
@@ -308,7 +312,7 @@ export function renderMetricsTab() {
           <Collapsible
             title="统计口径与覆盖说明"
             description="本地聚合文件口径差异、Provider 覆盖范围与采集说明"
-            open={isSectionOpen('metrics.footnote', false)}
+            open={isSectionOpen('metrics.footnote')}
             onChange={(next) => setSectionOpen('metrics.footnote', next)}
           >
             <Stack gap="xs">

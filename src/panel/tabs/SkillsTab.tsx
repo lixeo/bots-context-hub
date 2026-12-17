@@ -184,7 +184,7 @@ export function renderSkillGovernanceTab() {
               <Collapsible
                 title="详细库存指标与估算口径"
                 description={`全局估算 ~${formatNumber(inv.globalEstimatedTokens)} tokens`}
-                open={isSectionOpen('skills.overviewMetrics', false)}
+                open={isSectionOpen('skills.overviewMetrics')}
                 onChange={(next) => setSectionOpen('skills.overviewMetrics', next)}
               >
                 <Stack gap="xs">

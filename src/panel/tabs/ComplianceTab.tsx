@@ -176,6 +176,31 @@ export function renderComplianceTab() {
     .filter((b) => b.mcpStatus === 'attached_stale_version')
     .map(getComplianceBotKey)
   const cliHasIssue = !audit.nodeMeetsRequirement || (!audit.workerCliReadable && !audit.shimReady)
+  const migrationTriggerKey = migrationPreview
+    ? `preview:${migrationPreview.previewToken}`
+    : migErr
+      ? `err:${migErr}`
+      : ''
+  const cliTriggerKey =
+    local?.kind === 'worker'
+      ? `cmd:${local.code}`
+      : cliHasIssue
+        ? `issue:${audit.nodeMeetsRequirement}:${audit.workerCliReadable}:${audit.shimReady}`
+        : ''
+  const registerTriggerKey =
+    local?.kind === 'register'
+      ? `cmd:${local.code}`
+      : targets.length > 0
+        ? `targets:${targets.join(',')}`
+        : !audit.serverScriptReadable
+          ? 'script_unreadable'
+          : ''
+  const reattachTriggerKey =
+    local?.kind === 'reattach'
+      ? `cmd:${local.code}`
+      : reattachTargets.length > 0
+        ? `targets:${reattachTargets.join(',')}`
+        : ''
 
   return (
     <Stack gap="md">
@@ -198,9 +223,14 @@ export function renderComplianceTab() {
               {`MCP 当前 ${mcpAttachedCurrentCount}/${active.length} · L1 匹配 ${l1MatchedCount}/${active.length}${mcpStaleCount > 0 ? ` · 旧版 ${mcpStaleCount}` : ''}`}
             </Text>
             {migrateTargets.length > 0 ? (
-              <Button size="xs" disabled={isMigrationBusy} onPress={() => void requestMigrationPreview(migrateTargets)}>
-                预览一键迁移 / 接入
-              </Button>
+              <Row gap="xs" wrap align="center">
+                <Button size="xs" disabled={isMigrationBusy} onPress={() => void requestMigrationPreview(migrateTargets)}>
+                  预览一键迁移 / 接入
+                </Button>
+                <Button size="xs" variant="ghost" disabled={isMigrationBusy} onPress={() => selectMigrateIds([])}>
+                  清空迁移选择
+                </Button>
+              </Row>
             ) : staleMigrateIds.length > 0 ? (
               <Button size="xs" disabled={isMigrationBusy} onPress={() => selectMigrateIds(staleMigrateIds)}>
                 全选旧版待迁移
@@ -284,6 +314,7 @@ export function renderComplianceTab() {
             const mcpDisplay = formatBotMcpDisplay(bot)
             const botAlert = isBotAlert(bot)
             const botSectionKey = `compliance.bot.${id}`
+            const botTriggerKey = botAlert ? `${bot.mcpStatus}:${bot.issue ?? ''}` : ''
 
             return (
               <Stack key={id} gap="xs">
@@ -352,8 +383,8 @@ export function renderComplianceTab() {
                 </Row>
                 <Collapsible
                   title={`详情与诊断 · ${id}`}
-                  open={isSectionOpen(botSectionKey, botAlert)}
-                  onChange={(next) => setSectionOpen(botSectionKey, next)}
+                  open={isSectionOpen(botSectionKey, botTriggerKey)}
+                  onChange={(next) => setSectionOpen(botSectionKey, next, botTriggerKey)}
                 >
                   <Stack gap="xs">
                     <Text size="xs" muted>{`标识与目录：${formatComplianceBotLabel(bot)}`}</Text>
@@ -373,8 +404,8 @@ export function renderComplianceTab() {
       <Collapsible
         title={`迁移策略、自动开关与回滚 (${migrateTargets.length})`}
         description={`写入前自动 0600 备份与 SHA-256 校验 · 自动迁移：${audit.autoMigrateStaleOnActivate ? '已开' : '默认关'}`}
-        open={isSectionOpen('compliance.migration', Boolean(migErr), Boolean(migrationPreview))}
-        onChange={(next) => setSectionOpen('compliance.migration', next)}
+        open={isSectionOpen('compliance.migration', migrationTriggerKey)}
+        onChange={(next) => setSectionOpen('compliance.migration', next, migrationTriggerKey)}
       >
         <Stack gap="xs">
           <Text size="xs" muted>
@@ -389,11 +420,6 @@ export function renderComplianceTab() {
             >
               {`插件升级时自动迁移存量旧版挂载（${audit.autoMigrateStaleOnActivate ? '已开' : '默认关'}）`}
             </Button>
-            {migrateTargets.length > 0 ? (
-              <Button size="xs" variant="ghost" disabled={isMigrationBusy} onPress={() => selectMigrateIds([])}>
-                清空迁移选择
-              </Button>
-            ) : null}
             {rollbackTxId && !(migNotice?.canRollback && migNotice.txId === rollbackTxId) ? (
               <Button
                 size="xs"
@@ -445,8 +471,8 @@ export function renderComplianceTab() {
             ? `${audit.runtimeKind === 'electron' ? 'Electron (RunAsNode)' : 'Node'} v${audit.nodeVersion} · ${audit.commandShellKind}${audit.shimReady ? ' · 稳定 Shim 就绪' : ''}`
             : '未检测到满足要求的 Node.js 24+ 运行时'
         }
-        open={isSectionOpen('compliance.cli', cliHasIssue, local?.kind === 'worker')}
-        onChange={(next) => setSectionOpen('compliance.cli', next)}
+        open={isSectionOpen('compliance.cli', cliTriggerKey)}
+        onChange={(next) => setSectionOpen('compliance.cli', next, cliTriggerKey)}
       >
         <Stack gap="xs">
           <Text size="xs" muted>父 Bot 写入，子 Worker 按句柄分段读取。替换示例句柄即可。</Text>
@@ -465,8 +491,8 @@ export function renderComplianceTab() {
       <Collapsible
         title={`增量接入命令 (${targets.length})`}
         description="仅限已选且确认缺 MCP 的活跃 Bot，生成前重新核验"
-        open={isSectionOpen('compliance.register', !audit.serverScriptReadable, targets.length > 0 || local?.kind === 'register')}
-        onChange={(next) => setSectionOpen('compliance.register', next)}
+        open={isSectionOpen('compliance.register', registerTriggerKey)}
+        onChange={(next) => setSectionOpen('compliance.register', next, registerTriggerKey)}
       >
         <Stack gap="xs">
           {!audit.serverScriptReadable ? <Text size="xs">mcp/server.mjs 缺失或不可读，已禁用接入。</Text> : null}
@@ -494,8 +520,8 @@ export function renderComplianceTab() {
         <Collapsible
           title={`升级重挂命令 (${reattachTargets.length})`}
           description="先 rm 旧版 bots-context-hub 再 add 当前版，仅限已选旧版挂载的活跃 Bot"
-          open={isSectionOpen('compliance.reattach', false, reattachTargets.length > 0 || local?.kind === 'reattach')}
-          onChange={(next) => setSectionOpen('compliance.reattach', next)}
+          open={isSectionOpen('compliance.reattach', reattachTriggerKey)}
+          onChange={(next) => setSectionOpen('compliance.reattach', next, reattachTriggerKey)}
         >
           <Stack gap="xs">
             {reattachTargets.length ? (

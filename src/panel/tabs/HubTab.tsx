@@ -168,6 +168,7 @@ export function renderHubTab() {
   const primaryEntries = validOverview ? validOverview.entries.slice(0, 6) : []
   const extraEntries = validOverview ? validOverview.entries.slice(6) : []
   const selectedInExtra = extraEntries.some((entry) => entry.handle === currentHandle)
+  const extraEntriesTriggerKey = selectedInExtra && currentHandle ? `selected:${currentHandle}` : ''
 
   return (
     <Stack gap="md">
@@ -240,7 +241,7 @@ export function renderHubTab() {
               <Collapsible
                 title="存储诊断指标"
                 description={`累计 ${formatNumber(validOverview.totalChars)} chars · Phase 1 文件 ${validOverview.phase1Files.length}`}
-                open={isSectionOpen('hub.diagnostics', false)}
+                open={isSectionOpen('hub.diagnostics')}
                 onChange={(next) => setSectionOpen('hub.diagnostics', next)}
               >
                 <KeyValue
@@ -315,8 +316,8 @@ export function renderHubTab() {
                   <Collapsible
                     title={`更多条目 (${extraEntries.length})`}
                     description="本批其余条目已默认折叠，展开浏览"
-                    open={isSectionOpen('hub.entriesMore', false, selectedInExtra)}
-                    onChange={(next) => setSectionOpen('hub.entriesMore', next)}
+                    open={isSectionOpen('hub.entriesMore', extraEntriesTriggerKey)}
+                    onChange={(next) => setSectionOpen('hub.entriesMore', next, extraEntriesTriggerKey)}
                   >
                     <List label="更多 ctx 条目列表">
                       {extraEntries.map((entry) => (
@@ -414,7 +415,7 @@ export function renderHubTab() {
                 <Collapsible
                   title="条目元信息"
                   description={`${formatNumber(validDetail.total_chars)} chars · ${validDetail.total_sections} 节 · 作者 ${validDetail.author_bot ?? '-'}`}
-                  open={isSectionOpen('hub.entryMeta', false)}
+                  open={isSectionOpen('hub.entryMeta')}
                   onChange={(next) => setSectionOpen('hub.entryMeta', next)}
                 >
                   <KeyValue
@@ -484,7 +485,7 @@ export function renderHubTab() {
           <Collapsible
             title={`Phase 1 本地上下文文件 (${validOverview.phase1Files.length})`}
             description="只读扫描 ~/.orca/bots/group-orca/context/"
-            open={isSectionOpen('hub.phase1', false)}
+            open={isSectionOpen('hub.phase1')}
             onChange={(next) => setSectionOpen('hub.phase1', next)}
           >
             {validOverview.phase1Files.length === 0 ? (

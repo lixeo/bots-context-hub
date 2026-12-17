@@ -71,6 +71,11 @@ export function renderSkillsVaultSection(props: SkillsVaultSectionProps) {
     restorePreview,
     referencedSelectedInPreview
   } = props
+  const pendingVaultTriggerKey =
+    inv.pendingVaultOperations.length > 0
+      ? inv.pendingVaultOperations.map((op) => `${op.action}:${op.skillId}:${op.phase}`).join(',')
+      : ''
+  const vaultListTriggerKey = restorePreview ? `restore:${restorePreview.previewToken}` : ''
   return (
           <Card
             title={`全局瘦身与 Vault 归档 (${inv.globalCount})`}
@@ -89,7 +94,12 @@ export function renderSkillsVaultSection(props: SkillsVaultSectionProps) {
                     .filter(s => s.category === group && !getGlobalSkillReferences(inv, s).referenced)
                     .map(s => s.skillId)
                   const all = ids.length > 0 && ids.every(id => selected.has(id))
-                  return (
+                  const pendingVaultTriggerKey =
+    inv.pendingVaultOperations.length > 0
+      ? inv.pendingVaultOperations.map((op) => `${op.action}:${op.skillId}:${op.phase}`).join(',')
+      : ''
+  const vaultListTriggerKey = restorePreview ? `restore:${restorePreview.previewToken}` : ''
+  return (
                     <Button key={group} size="xs" variant="outline" disabled={busy || !ids.length}
                       onPress={() => selectArchiveGroup(ids, !all)}>
                       {`${all ? '取消' : '全选'} ${group}`}
@@ -142,7 +152,12 @@ export function renderSkillsVaultSection(props: SkillsVaultSectionProps) {
                       refs.bots.length ? `活跃 Bot 投影：${refs.bots.join('、')}` : '',
                       refs.profiles.length ? `Profile 引用：${refs.profiles.join('、')}` : ''
                     ].filter(Boolean)
-                    return (
+                    const pendingVaultTriggerKey =
+    inv.pendingVaultOperations.length > 0
+      ? inv.pendingVaultOperations.map((op) => `${op.action}:${op.skillId}:${op.phase}`).join(',')
+      : ''
+  const vaultListTriggerKey = restorePreview ? `restore:${restorePreview.previewToken}` : ''
+  return (
                       <ListItem
                         key={skill.skillId}
                         icon="file-text"
@@ -221,8 +236,8 @@ export function renderSkillsVaultSection(props: SkillsVaultSectionProps) {
                       ? `保留记录 ${inv.retainedVaultSkills.length} 项`
                       : '当前无待恢复事务'
                 }
-                open={isSectionOpen('skills.pendingVault', inv.pendingVaultOperations.length > 0)}
-                onChange={(next) => setSectionOpen('skills.pendingVault', next)}
+                open={isSectionOpen('skills.pendingVault', pendingVaultTriggerKey)}
+                onChange={(next) => setSectionOpen('skills.pendingVault', next, pendingVaultTriggerKey)}
               >
                 <Stack gap="xs">
                   {inv.pendingVaultOperations.length ? (
@@ -256,8 +271,8 @@ export function renderSkillsVaultSection(props: SkillsVaultSectionProps) {
               <Collapsible
                 title={`Vault 已归档 (${inv.vaultCount})`}
                 description="归档技能仍可通过 MCP skill_search / skill_get 按需加载"
-                open={isSectionOpen('skills.vaultList', false, Boolean(restorePreview))}
-                onChange={(next) => setSectionOpen('skills.vaultList', next)}
+                open={isSectionOpen('skills.vaultList', vaultListTriggerKey)}
+                onChange={(next) => setSectionOpen('skills.vaultList', next, vaultListTriggerKey)}
               >
                 <Stack gap="sm">
                   <Row justify="between" align="center" wrap>

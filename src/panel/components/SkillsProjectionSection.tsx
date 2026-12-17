@@ -75,6 +75,16 @@ export function renderSkillsProjectionSection(props: SkillsProjectionSectionProp
     projPreview,
     clearPreview
   } = props
+  const projectionDetailsKey = selectedBotObj
+    ? `skills.projectionDetails.${selectedBotObj.botHandle}`
+    : 'skills.projectionDetails'
+  const projectionDetailsTriggerKey = selectedBotObj
+    ? selectedBotObj.pendingAction
+      ? `pending:${selectedBotObj.pendingAction}`
+      : botProfileStatus === 'partial_missing_sources'
+        ? `missing:${botMissingSources.join(',')}`
+        : ''
+    : ''
   return (
           <Card
             title="Bot 角色 Profile 投影"
@@ -150,12 +160,8 @@ export function renderSkillsProjectionSection(props: SkillsProjectionSectionProp
                       <Collapsible
                         title="投影状态明细"
                         description={`${selectedBotObj.botName} · ${botProfileStatus === 'unassigned' ? '未分配' : botProfileStatus === 'complete' ? '覆盖完整' : '存在缺源'}`}
-                        open={isSectionOpen(
-                          'skills.projectionDetails',
-                          Boolean(selectedBotObj.pendingAction || botProfileStatus === 'partial_missing_sources'),
-                          Boolean(projPreview || clearPreview)
-                        )}
-                        onChange={(next) => setSectionOpen('skills.projectionDetails', next)}
+                        open={isSectionOpen(projectionDetailsKey, projectionDetailsTriggerKey)}
+                        onChange={(next) => setSectionOpen(projectionDetailsKey, next, projectionDetailsTriggerKey)}
                       >
                         <Stack gap="xs">
                           <KeyValue
