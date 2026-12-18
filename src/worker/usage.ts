@@ -14,6 +14,7 @@ import type {
 } from '../protocol'
 import { isRecord } from './compliance'
 import { buildBotAndGroupMetrics } from './bot-metrics'
+import { buildContextHealthSummary } from './context-health'
 import { queryActiveOrcaBots } from './orca-cli'
 
 const GLOBAL_SKILLS_THRESHOLD = 30
@@ -516,6 +517,10 @@ export function buildUsageMetrics(activeLookup = queryActiveOrcaBots()): UsageMe
     now,
     activeLookup
   })
+  const contextHealth = buildContextHealthSummary({
+    orcaAppDataDir: orcaDir,
+    botMetrics: attribution.botMetrics
+  })
 
   return {
     claude,
@@ -526,6 +531,7 @@ export function buildUsageMetrics(activeLookup = queryActiveOrcaBots()): UsageMe
     groupMetrics: attribution.groupMetrics,
     attributionSnapshotAt: attribution.attributionSnapshotAt,
     attributionWarnings: attribution.attributionWarnings,
+    contextHealth,
     globalSkillsCount,
     globalSkillsThreshold: GLOBAL_SKILLS_THRESHOLD,
     globalSkillsWarning: globalSkillsCount > GLOBAL_SKILLS_THRESHOLD,

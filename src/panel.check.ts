@@ -2,6 +2,7 @@
 import { defineCheck, hostError } from 'orca/testing'
 import type {
   ComplianceAudit,
+  ContextGuardStatus,
   GroupsOverview,
   HubEntryDetail,
   HubOverview,
@@ -225,6 +226,41 @@ const sampleUsage: UsageMetrics = {
   ],
   attributionSnapshotAt: 1796890000000,
   attributionWarnings: [],
+  contextHealth: {
+    lowCacheThreshold: 0.8,
+    lowCacheHitBots: [],
+    inflation: {
+      scannedSessions: 2,
+      over250kCount: 0,
+      over500kCount: 0,
+      maxPeakTokens: 180000,
+      truncated: false
+    },
+    guardStatus: {
+      policy: {
+        preset: 'balanced',
+        bashMaxOutputChars: 12000,
+        maxMcpOutputTokens: 6000,
+        largeWindowAutoCompactPct: 35,
+        applyAutoCompactToAllModels: false,
+        updatedAt: 1796890000000
+      },
+      hook: {
+        installed: false,
+        scriptDeployed: false,
+        scriptUpToDate: false,
+        hookEntryCount: 0,
+        settingsExists: true,
+        settingsLabel: '~/.claude/settings.json',
+        scriptLabel: '~/.orca/context-hub/bin/tool-output-guard.mjs',
+        nodeMeetsRequirement: true,
+        issue: null
+      },
+      toolLogs: { fileCount: 0, totalBytes: 0 },
+      refreshedAt: 1796890000000
+    },
+    refreshedAt: 1796890000000
+  },
   skillsDir: '全局技能目录',
   refreshedAt: 1796890000000
 }
@@ -647,6 +683,8 @@ const emptyGroups: GroupsOverview = {
   snapshotAt: 1796890000000
 }
 
+const sampleGuardStatus: ContextGuardStatus = sampleUsage.contextHealth!.guardStatus
+
 export default defineCheck({
   loaded: {
     requests: {
@@ -654,6 +692,8 @@ export default defineCheck({
       'hub.overview': () => sampleOverview,
       'hub.entryDetail': () => sampleDetail,
       'metrics.usage': () => sampleUsage,
+      'guard.status': () => sampleGuardStatus,
+      'guard.setPolicy': () => sampleGuardStatus,
       'compliance.audit': () => sampleCompliance,
       'skills.inventory': () => sampleSkillInventory
     }
@@ -663,6 +703,7 @@ export default defineCheck({
       'groups.overview': () => emptyGroups,
       'hub.overview': () => emptyOverview,
       'metrics.usage': () => emptyUsage,
+      'guard.status': () => sampleGuardStatus,
       'compliance.audit': () => emptyCompliance,
       'skills.inventory': () => emptySkillInventory
     }
@@ -676,6 +717,7 @@ export default defineCheck({
         throw hostError('action_failed', 'Simulated SQLite read failure')
       },
       'metrics.usage': () => sampleUsage,
+      'guard.status': () => sampleGuardStatus,
       'compliance.audit': () => sampleCompliance,
       'skills.inventory': () => {
         throw hostError('action_failed', 'Simulated skill inventory read failure')

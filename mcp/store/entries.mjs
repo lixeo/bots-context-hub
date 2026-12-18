@@ -374,12 +374,25 @@ export function listIndex(store, params = {}) {
   }
 }
 
+const SMART_TOC_THRESHOLD_CHARS = 8192
+const SMART_TOC_PREVIEW_CHARS = 4096
+
 export function getEntry(store, params) {
   assertPlainObject(params, 'ctx_get arguments')
-  assertAllowedKeys(params, ['handle', 'section', 'offset', 'max_chars'], 'ctx_get')
+  assertAllowedKeys(params, ['handle', 'section', 'offset', 'max_chars', 'full'], 'ctx_get')
 
   const { scope, key } = parseHandle(params.handle)
-  const maxChars = clampMaxChars(params.max_chars)
+  if (params.full !== undefined && typeof params.full !== 'boolean') {
+    const msg = 'Field "full" must be a boolean.'
+    throw createStoreError('INVALID_PARAMS', msg, { field: 'full', safeMessage: msg })
+  }
+  const fullRequested = params.full === true
+  const maxChars =
+    params.max_chars !== undefined
+      ? clampMaxChars(params.max_chars)
+      : fullRequested
+        ? HARD_MAX_CHARS
+        : DEFAULT_MAX_CHARS
   const relOffset =
     params.offset === undefined
       ? 0
@@ -508,25 +521,33 @@ export function getEntry(store, params) {
     sliceStart += 1
   }
 
+  const isSmartTocPreview =
+    params.section === undefined &&
+    params.offset === undefined &&
+    params.max_chars === undefined &&
+    !fullRequested &&
+    content.length > SMART_TOC_THRESHOLD_CHARS
+  const effectiveMaxChars = isSmartTocPreview ? SMART_TOC_PREVIEW_CHARS : maxChars
+
   if (sliceStart < targetEnd) {
     const nextCodePoint = content.codePointAt(sliceStart)
     const minRequired = nextCodePoint !== undefined && nextCodePoint > 0xffff ? 2 : 1
-    if (maxChars < minRequired) {
+    if (effectiveMaxChars < minRequired) {
       throw createStoreError(
         'BUDGET_TOO_SMALL',
-        `max_chars=${maxChars} is too small for the next Unicode code point at offset ${sliceStart - targetStart} (requires at least ${minRequired} UTF-16 code units)`,
+        `max_chars=${effectiveMaxChars} is too small for the next Unicode code point at offset ${sliceStart - targetStart} (requires at least ${minRequired} UTF-16 code units)`,
         {
           error_code: 'BUDGET_TOO_SMALL',
           handle,
           offset: sliceStart - targetStart,
-          requested_max_chars: maxChars,
+          requested_max_chars: effectiveMaxChars,
           min_required_chars: minRequired
         }
       )
     }
   }
 
-  const sliceEnd = Math.min(targetEnd, sliceStart + maxChars)
+  const sliceEnd = Math.min(targetEnd, sliceStart + effectiveMaxChars)
   let sliced = safeSliceRange(content, sliceStart, sliceEnd)
 
   // Ensure returned text + metadata fits safely inside MAX_TOOL_PAYLOAD_BYTES UTF-8.
@@ -541,9 +562,11 @@ export function getEntry(store, params) {
   const hasMore = sliced.end < targetEnd
   const nextOffset = hasMore ? sliced.end - targetStart : null
   const truncationNotice = hasMore
-    ? truncatedByBytes
-      ? `Truncated output (${sliced.text.length} of ${sectionLength} chars shown; 16 KiB UTF-8 byte budget reached, max_chars=${maxChars}). Call ctx_get with offset=${nextOffset} to continue.`
-      : `Truncated output (${sliced.text.length} of ${sectionLength} chars shown; max_chars=${maxChars}). Call ctx_get with offset=${nextOffset} to continue.`
+    ? isSmartTocPreview
+      ? `Smart TOC preview (${sliced.text.length} of ${sectionLength} chars shown; document > ${SMART_TOC_THRESHOLD_CHARS} chars). Read sections[] and call ctx_get with section=<index|heading>, offset=${nextOffset}, or full=true.`
+      : truncatedByBytes
+        ? `Truncated output (${sliced.text.length} of ${sectionLength} chars shown; 16 KiB UTF-8 byte budget reached, max_chars=${effectiveMaxChars}). Call ctx_get with offset=${nextOffset} to continue.`
+        : `Truncated output (${sliced.text.length} of ${sectionLength} chars shown; max_chars=${effectiveMaxChars}). Call ctx_get with offset=${nextOffset} to continue.`
     : null
 
   const sectionView = capSectionsForResponse(sections, MAX_SECTIONS_RESPONSE_BYTES)
@@ -569,6 +592,7 @@ export function getEntry(store, params) {
     truncation_notice: truncationNotice,
     byte_budget: maxTextBytes,
     truncated_by_bytes: truncatedByBytes,
+    ...(isSmartTocPreview ? { smart_toc_preview: true } : {}),
     sections: sectionView.sections,
     total_sections: sectionView.total_sections,
     sections_truncated: sectionView.sections_truncated,

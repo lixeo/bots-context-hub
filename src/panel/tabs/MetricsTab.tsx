@@ -25,6 +25,7 @@ import type {
   UsageMetrics
 } from '../../protocol'
 import { CompactRow, CompactSection, KpiGrid } from '../components/CompactUi'
+import { ContextGuardSection } from '../components/ContextGuardSection'
 import {
   formatCompactNumber,
   formatCompactPercent,
@@ -37,6 +38,7 @@ import {
 } from '../format'
 import {
   activeTab,
+  guardStatusAtom,
   isSectionOpen,
   setSectionOpen,
   usageAtom,
@@ -232,6 +234,10 @@ export function renderMetricsTab() {
   const groupMetrics = usage?.groupMetrics ?? []
   const botMetrics = usage?.botMetrics ?? []
   const attributionWarnings = usage?.attributionWarnings ?? []
+  const contextHealth = usage?.contextHealth
+  const lowCacheBots = contextHealth?.lowCacheHitBots ?? []
+  const inflation = contextHealth?.inflation
+  const guardStatus = read(guardStatusAtom) ?? contextHealth?.guardStatus ?? null
 
   const providerTotalTokens = providers.reduce((sum, p) => sum + p.summary.totalTokens, 0)
   const botTotalTokens = botMetrics.reduce((sum, b) => sum + b.breakdown.totalTokens, 0)
@@ -266,7 +272,19 @@ export function renderMetricsTab() {
   if (usage?.globalSkillsWarning) {
     alertTriggerParts.push(`skills:${usage.globalSkillsCount}/${usage.globalSkillsThreshold}`)
   }
+  if (lowCacheBots.length > 0) {
+    alertTriggerParts.push(
+      `lowcache:${lowCacheBots.map((b) => `${b.botId}:${Math.round(b.cacheReadRatio * 100)}`).join(',')}`
+    )
+  }
+  if (inflation && inflation.over500kCount > 0) {
+    alertTriggerParts.push(`inflate500k:${inflation.over500kCount}:${inflation.maxPeakTokens}`)
+  }
   const alertsTriggerKey = alertTriggerParts.join('|')
+  const totalAlertCount =
+    attributionWarnings.length +
+    lowCacheBots.length +
+    (inflation && inflation.over500kCount > 0 ? 1 : 0)
 
   return (
     <Stack gap="sm">
@@ -310,6 +328,8 @@ export function renderMetricsTab() {
               }
             ]}
           />
+
+          {guardStatus ? <ContextGuardSection status={guardStatus} /> : null}
 
           {groupMetrics.length > 0 ? (
             <CompactSection title="群组用量">
@@ -444,11 +464,34 @@ export function renderMetricsTab() {
           </Collapsible>
 
           <Collapsible
-            title={`口径与告警${attributionWarnings.length > 0 ? ` (${attributionWarnings.length})` : ''}`}
+            title={`口径与告警${totalAlertCount > 0 ? ` (${totalAlertCount})` : ''}`}
             open={isSectionOpen('metrics.alerts', alertsTriggerKey)}
             onChange={(next) => setSectionOpen('metrics.alerts', next, alertsTriggerKey)}
           >
             <Stack gap="sm">
+              {lowCacheBots.length > 0 ? (
+                <Callout tone="warning" title={`低缓存命中 (${lowCacheBots.length})`}>
+                  <Stack gap="xs">
+                    {lowCacheBots.map((b) => (
+                      <Text key={`low-cache-${b.botId}`} size="xs">
+                        {`• ${b.botName} (${b.runtime}) 命中 ${formatCompactPercent(b.cacheReadRatio)} · 未命中 ${formatCompactNumber(b.uncachedInputTokens)}`}
+                      </Text>
+                    ))}
+                  </Stack>
+                </Callout>
+              ) : null}
+
+              {inflation && (inflation.over500kCount > 0 || inflation.over250kCount > 0) ? (
+                <Callout
+                  tone={inflation.over500kCount > 0 ? 'danger' : 'warning'}
+                  title={`会话高膨胀 (>500k: ${inflation.over500kCount})`}
+                >
+                  <Text size="xs">
+                    {`扫描 ${inflation.scannedSessions} 会话：>250k ${inflation.over250kCount} 个，>500k ${inflation.over500kCount} 个，峰值 ${formatCompactNumber(inflation.maxPeakTokens)}。`}
+                  </Text>
+                </Callout>
+              ) : null}
+
               {attributionWarnings.length > 0 ? (
                 <Callout tone="warning" title={`归因告警 (${attributionWarnings.length})`}>
                   <Stack gap="xs">

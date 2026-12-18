@@ -4,7 +4,7 @@
 
 - **L1（群聊表达纪律）**：面向用户的低噪群聊硬闸门（角色字数硬预算 200/150/80/`NO_REPLY` + 四项发送前自检 + 先落盘后发句柄）、受管投影通用协作 Skill（[SKILL.md](skills/bots-group-context-discipline/SKILL.md)）与可选 `SOUL.md` 条款（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
 - **L2（会话与缓存护航）**：Prompt Cache 护航、`host-idle-compaction`、里程碑 `/compact` 与全局 Skills 瘦身（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
-- **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（8 个固定顺序工具：6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.6.1**（面向 280px 窄侧栏重构的紧凑 Box + 2×2 KPI 视觉层次 + 默认「群组」首屏与整组规则对齐 + 按 Bot/Group 精确 Token 归因与盲区披露 + 稳定自动升级 Shim + Keep-Warm 状态栏自检），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
+- **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（8 个固定顺序工具：6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.7.0**（运行时源头护栏 `agent.launch.before` 与可选 Claude `PostToolUse` Bash 大输出外置裁剪 + `ctx_get` 智能按段防灌入 + 上下文效率与缓存健康诊断 + 面向 280px 窄侧栏的紧凑 Box 与 2×2 KPI 视觉层次 + 默认「群组」首屏与整组规则对齐 + 按 Bot/Group 精确 Token 归因 + 稳定自动升级 Shim + Keep-Warm 状态栏自检），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
 
 > 实测数据与已知边界见 [实测验证摘要](docs/validation-summary.md)（8 工具 MCP 固定顺序清单、多运行时协作压测与自动化门禁覆盖）。
 
@@ -37,18 +37,20 @@ bots-context-hub/                # 独立公开仓库根（github.com/lixeo/bots
 │   ├── read-tools.mjs           # CLI 与 MCP 共用的只读分发
 │   ├── server.mjs               # 纯标准库 JSON-RPC 2.0 Stdio MCP Server 薄入口门面（委托 mcp/server/，8 个固定顺序工具）
 │   ├── server/                  # definitions / errors / dispatch / response-fit / jsonrpc / framing / stdio
+│   ├── tool-output-guard.mjs    # 零依赖 Claude Code PostToolUse Bash 大输出外置裁剪脚本（fail-open，保头+报错行+尾+全文路径）
 │   ├── tests/helpers.mjs        # MCP 测试共享辅助（非 .test. 文件）
-│   └── *.test.mjs               # store / server / server.stdio / skills.vault / skills.governance / cli / shim 测试
+│   └── *.test.mjs               # store / server / server.stdio / tool-output-guard / skills.vault / skills.governance / cli / shim 测试
 ├── src/
-│   ├── protocol.ts              # Panel <-> Worker 请求类型契约（含 Groups 总控、整组对齐与按 Bot/Group Token 归因）
+│   ├── protocol.ts              # Panel <-> Worker 请求类型契约（含 Groups 总控、上下文护栏与健康诊断、按 Bot/Group Token 归因）
 │   ├── protocol-groups.ts       # v0.6.0 Groups 总控与按 Bot/Group Token 归因类型定义
+│   ├── protocol-guard.ts        # v0.7.0 运行时上下文护栏与缓存/膨胀健康诊断类型定义
 │   ├── plugin-paths.ts          # 全局单点插件根目录与运行时路径解析
-│   ├── rpc-actions.ts           # 26 个 Panel <-> Worker RPC 线协议名称常量单一真源
+│   ├── rpc-actions.ts           # 30 个 Panel <-> Worker RPC 线协议名称常量单一真源
 │   ├── platform.ts              # 跨平台路径、Node 24+ sqlite/FTS5 能力探针、Electron 回退与 Windows .cmd 包装
 │   ├── migration.ts             # Shim/指针同步与 bot-tools.json 原子迁移/回滚薄门面（委托 src/migration/）
 │   ├── migration/               # shim-sync / bot-tools
 │   ├── worker.ts                # trusted-worker 兼容薄门面（委托 src/worker/）
-│   ├── worker/                  # orca-db / groups / group-apply / bot-metrics / runtime / orca-cli / commands / hub-overview / usage / soul / compliance / skill-preview / skills / migration-actions / keep-warm / register
+│   ├── worker/                  # orca-db / groups / group-apply / bot-metrics / context-guard / tool-guard-install / context-health / runtime / orca-cli / commands / hub-overview / usage / soul / compliance / skill-preview / skills / migration-actions / keep-warm / register
 │   ├── panel.tsx                # 4 标签 Orca components 侧边栏面板薄入口门面（委托 src/panel/）
 │   ├── panel/                   # state / format / *-actions / setup / Panel / tabs/* / components/*
 │   ├── panel.check.ts           # orca plugin check 场景（loaded / empty / error）
@@ -63,7 +65,7 @@ bots-context-hub/                # 独立公开仓库根（github.com/lixeo/bots
 │   ├── bots-group-l1-l2-playbook.md  # L1+L2 治理手册
 │   └── validation-summary.md         # 去敏实测数据与已知边界
 ├── LICENSE                      # MIT License
-├── orca-plugin.json             # Orca 插件清单（v0.6.1，trusted-worker，capabilities: []，含 hub-status 状态栏条目）
+├── orca-plugin.json             # Orca 插件清单（v0.7.0，trusted-worker，capabilities: []，含 hub-status 状态栏与 agent.launch.before 护栏钩子）
 └── tsconfig.json
 ```
 
@@ -97,7 +99,7 @@ CLI、Tab 1 和 L3 的 SQLite 只读连接只打开私有临时快照（Windows 
 
 - `ctx_put`：按 Unicode 码点与 Schema 一致校验参数，写入/更新文档并返回稳定精简回执（含短句柄 `ctx://<scope>/<key>` 与字节预算裁剪后的章节目录），确保已提交写入永不事后超限。
 - `ctx_index`：支持 `scope` / `limit` / `offset` 分页并按字节预算裁剪，直接复用已存储的 `sections_json` 统计章节数（不加载正文重解析），返回 `has_more` 与 `next_offset`。
-- `ctx_get`：按 `ctx://<scope>/<key>`、1-based 整数章节号或字符串标题关键词（字符串始终按标题匹配）或字符偏移分页拉取；受 16 KiB UTF-8 字节上限约束（纯中文约 ~5,400 字，中英混排 Markdown 约 ~10,700 字），响应附带 `byte_budget` 与 `truncated_by_bytes`；遇 `NOT_FOUND` 返回同 Scope 候选句柄，遇 `SECTION_NOT_FOUND` 返回有效章节范围与有界目录；UTF-16 代理对安全，预算不足以容纳下一个完整 Unicode 码点时返回结构化 `BUDGET_TOO_SMALL`。
+- `ctx_get`：按 `ctx://<scope>/<key>`、1-based 整数章节号或字符串标题关键词（字符串始终按标题匹配）或字符偏移分页拉取；文档 `> 8192` 字符且未传 `section` / `offset` / `max_chars` 且 `full !== true` 时默认返回前 `4096` 字符智能预览 + 完整章节目录 TOC（`smart_toc_preview: true`），传 `full: true` 可放行单次上限；受 16 KiB UTF-8 字节上限约束，遇 `NOT_FOUND` / `SECTION_NOT_FOUND` 返回候选句柄与有效目录；UTF-16 代理对安全，预算不足返回结构化 `BUDGET_TOO_SMALL`。
 - `ctx_search`：FTS5 + 多词 AND 字面混合检索，支持中文空格多词（如 `水印 验收`）、英文子串、精确 `ctx://scope/key` 句柄置顶及相关性优先排序（精确句柄 > 标题 > 摘要 > 正文），支持 `offset` 分页并返回 `total_count` / `has_more` / `next_offset` 及 ≤ 400 字符上下文片段。
 - `ctx_ssot_get`：读取指定 scope 的真理单；未显式传入 `list_offset` 时在 18 KiB 预算内**优先保留最新条目**（tail 窗口，数组内仍保持时间正序，并公平保留 `open_questions` 与 `constraints`）；响应保留全部既有顶层字段并新增按列表分页元信息 `lists: { decisions, constraints, open_questions }`，任意截断或越界均准确反映 `truncated_by_budget`。
 - `ctx_ssot_patch`：强制要求非负安全整数 `expected_version`（首次创建传 `0`）的乐观锁更新，冲突时返回结构化 `VERSION_CONFLICT`；兼容历史超 100 项旧 SSOT 允许单调缩减清理。
@@ -106,9 +108,9 @@ CLI、Tab 1 和 L3 的 SQLite 只读连接只打开私有临时快照（Windows 
 
 ### 2. 侧边栏面板（`src/panel.tsx`）
 
-- **权限与安全红线**：`orca-plugin.json`（v0.6.1）保持 `execution: "trusted-worker"` 与 `capabilities: []`、零 npm 运行时依赖，包含 1 项轻量状态栏条目 `hub-status` 启用 Keep-Warm 自检（幂等、零轮询）。严格数据隐私边界：只读本地 Orca SQLite 与用量元数据时，绝不读取对话/消息正文（含 `bot_group_sidebar.latest.text`）、`SOUL.md`、`MEMORY.md` 或凭据。针对 Orca 280px 默认右侧栏，面板采用紧凑 `Box` + 2×2 KPI 栅格 + 首屏零长文案与单行短徽标排版；四大标签精简为两字短词「群组（默认） / 用量 / 技能 / 知识」，旧持久化 `compliance` 标签自动兼容映射至 `groups`。
+- **权限与安全红线**：`orca-plugin.json`（v0.7.0）保持 `execution: "trusted-worker"` 与 `capabilities: []`、零 npm 运行时依赖，包含 `hub-status` Keep-Warm 状态栏与 `agent.launch.before`（`onError: "pass"`）运行时源头护栏钩子。严格数据隐私边界：只读本地 Orca SQLite 与用量元数据时，绝不读取对话/消息正文（含 `bot_group_sidebar.latest.text`）、`SOUL.md`、`MEMORY.md` 或凭据。针对 Orca 280px 默认右侧栏，面板采用紧凑 `Box` + 2×2 KPI 栅格 + 首屏零长文案与单行短徽标排版；四大标签精简为两字短词「群组（默认） / 用量 / 技能 / 知识」，旧持久化 `compliance` 标签自动兼容映射至 `groups`。
 - **Tab 1 · 群组（默认首屏）**：只读聚合本地 `orchestration.db`（`bot_groups`、`bot_group_sidebar.sidebar_order`、`tasks`、`worker_dispatches`、`dispatch_contexts`）、`bot-items.sqlite`（严格按 `chat_id` 反查 Group Items 与 `item_links`）与 `agent-session-domain.db`（仅推断活跃时间戳与未完成轮次计数，显式标注 `inferred`）。支持跨群切换、成员状态与多群共用标牌、整组规则对齐 Dry-Run 预览与逐 Bot 原子确认（「单 Bot 原子，跨 Bot 逐项回报」，绝不修改 `SOUL.md` 或远端/未选中 Bot）；底部默认折叠「未归组与高级运维」，完整保留单 Bot 迁移/回滚/自动开关/Worker CLI/增量接入能力。
-- **Tab 2 · 用量**：首屏呈现 2×2 KPI 栅格与紧凑「群组用量」「Bot 用量」行，通过 `agent-session-domain.db` 的 `providerHandleChain` 将 Claude / Codex / Pi（仅读 `message.usage` 元数据）精确归因至 Bot 与 Group（三档置信度：`exact_session` / `scoped_cwd` / `unattributed`），Antigravity（可选附 `stepCount`）与缺失来源诚实标注盲区绝不虚报；详细构成、Provider 详情、L3 省流趋势与口径告警按 `triggerKey` 折叠展开。
+- **Tab 2 · 用量**：首屏呈现 2×2 KPI 栅格、紧凑「上下文护栏」档位与 Claude `PostToolUse` 钩子一键预览安装/卸载区（`balanced` / `aggressive` / `off`；对 200k 模型自动防误压，仅 1M/deepseek 窗口注入 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`），以及紧凑「群组用量」「Bot 用量」行；自动识别低缓存命中异常 Bot（`<80%`）与高膨胀会话（`>250k` / `>500k`）并入 `口径与告警` 折叠提醒。通过 `agent-session-domain.db` 的 `providerHandleChain` 将 Claude / Codex / Pi（仅读 `message.usage` 元数据）精确归因至 Bot 与 Group，Antigravity 与缺失来源诚实标注盲区绝不虚报。
 - **Tab 3 · 技能** 与 **Tab 4 · 知识**（顶部提供按当前选中群组匹配 Scope 快捷切换入口）：保持 2×2 KPI + 紧凑行 + 渐进披露布局与完整治理能力。
   - 默认别名追踪根对齐 Orca `1.4.311` 全部 11 个受管 provider 全局根及 OpenCode / Muse / Hermes / DSH / Qwen / Codex / Gemini / Droid / Pi / OMP / Qoder / Prime Agent / Copilot 等运行时根（严格排除 `~/.agents/skills` 与 workspace 根）。
   - 新增「托管纪律技能一键刷新」：当内置 `skills/bots-group-context-discipline/SKILL.md` 更新时，状态栏与 Tab 4 提示预览差异（旧→新哈希与受影响 Bot），确认后通过两阶段 Vault 事务更新 Vault 并同步刷新所有已投影 Bot（全程绝不修改 `SOUL.md`）。

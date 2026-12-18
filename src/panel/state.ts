@@ -4,6 +4,7 @@ import { RPC_ACTIONS } from '../rpc-actions'
 import type {
   ComplianceAudit,
   ComplianceMigrationPreview,
+  ContextGuardStatus,
   DisciplineRefreshPreview,
   GroupApplyPreview,
   GroupsOverview,
@@ -16,6 +17,7 @@ import type {
   SkillMaintenancePreview,
   SkillProjectionPreview,
   SkillRestorePreview,
+  ToolGuardHookPreview,
   UsageMetrics
 } from '../protocol'
 
@@ -113,6 +115,12 @@ export const detailError = atom<string | null>(null)
 
 export const usageLoading = atom<boolean>(true)
 export const usageError = atom<string | null>(null)
+export const guardStatusAtom = atom<ContextGuardStatus | null>(null)
+export const guardBusy = atom<boolean>(false)
+export const guardError = atom<string | null>(null)
+export const guardNotice = atom<{ message: string; tone: 'success' | 'warning' } | null>(null)
+export const pendingGuardHookPreview = atom<ToolGuardHookPreview | null>(null)
+export const guardPreviewSeqAtom = atom<number>(0)
 
 export const complianceLoading = atom<boolean>(true)
 export const complianceError = atom<string | null>(null)

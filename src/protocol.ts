@@ -7,6 +7,28 @@ import type {
   GroupTokenMetrics
 } from './protocol-groups'
 
+import type {
+  ContextGuardPolicy,
+  ContextGuardPreset,
+  ContextGuardStatus,
+  ContextHealthSummary,
+  ToolGuardHookApplyResult,
+  ToolGuardHookPreview
+} from './protocol-guard'
+
+export type {
+  ContextGuardPolicy,
+  ContextGuardPreset,
+  ContextGuardStatus,
+  ContextHealthSummary,
+  LowCacheHitBotAlert,
+  SessionInflationSummary,
+  ToolGuardHookApplyResult,
+  ToolGuardHookPreview,
+  ToolGuardHookState,
+  ToolLogsSummary
+} from './protocol-guard'
+
 export type {
   AttributionConfidence,
   BotTokenMetrics,
@@ -115,6 +137,7 @@ export interface HubEntryDetail {
   author_bot: string | null
   item_ref: string | null
   section_fallback?: boolean
+  smart_toc_preview?: boolean
   updated_at: number
 }
 
@@ -186,6 +209,7 @@ export interface UsageMetrics {
   groupMetrics?: GroupTokenMetrics[]
   attributionSnapshotAt?: number
   attributionWarnings?: string[]
+  contextHealth?: ContextHealthSummary
   globalSkillsCount: number
   globalSkillsThreshold: number
   globalSkillsWarning: boolean
@@ -693,6 +717,21 @@ declare module 'orca' {
     'groups.applyConfirm': {
       input: { groupId: string; planToken: string }
       output: GroupApplyConfirmResult
+    }
+    'guard.status': {
+      output: ContextGuardStatus
+    }
+    'guard.setPolicy': {
+      input: { preset: ContextGuardPreset; applyAutoCompactToAllModels?: boolean }
+      output: ContextGuardStatus
+    }
+    'guard.previewHook': {
+      input: { action: 'install' | 'uninstall' }
+      output: ToolGuardHookPreview
+    }
+    'guard.applyHook': {
+      input: { planToken: string }
+      output: ToolGuardHookApplyResult
     }
   }
 }

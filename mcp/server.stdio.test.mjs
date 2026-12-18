@@ -261,7 +261,7 @@ describe('MCP real Stdio transport & skill_search/skill_get wire budget', () => 
     const client = createMcpClient(fx.dbPath, fx.env)
     try {
       const init = await client.request('initialize', VALID_INIT_2025)
-      assert.equal(init.msg.result.serverInfo.version, '0.6.1')
+      assert.equal(init.msg.result.serverInfo.version, '0.7.0')
       client.notify('notifications/initialized', {})
 
       const listRes = await client.request('tools/list', {})
@@ -383,6 +383,57 @@ describe('MCP real Stdio transport & skill_search/skill_get wire budget', () => 
       assert.ok(wireRes.frameBytes <= MAX_RESPONSE_FRAME_BYTES)
       assert.equal(wireRes.msg.result.structuredContent.truncated, true)
       assert.match(wireRes.msg.result.structuredContent.truncation_notice, /skill_get/)
+
+      // v0.7.0: ctx_get smart TOC preview for docs > 8192 chars, bypassed by full=true / section / offset / max_chars
+      const longDoc = [
+        '# Overview',
+        'A'.repeat(3000),
+        '## Architecture',
+        'B'.repeat(3500),
+        '## Verification',
+        'C'.repeat(3500)
+      ].join('\n')
+      await client.request('tools/call', {
+        name: 'ctx_put',
+        arguments: { scope: 'v070', key: 'long-doc', title: 'Long Doc', summary: 'Over 8KiB', content: longDoc }
+      })
+
+      const smartRes = await client.request('tools/call', {
+        name: 'ctx_get',
+        arguments: { handle: 'ctx://v070/long-doc' }
+      })
+      const smartBody = smartRes.msg.result.structuredContent
+      assert.equal(smartBody.smart_toc_preview, true)
+      assert.equal(smartBody.truncated, true)
+      assert.ok(smartBody.returned_chars <= 4096)
+      assert.equal(smartBody.sections.length, 3)
+      assert.match(smartBody.truncation_notice, /Smart TOC preview/)
+      assert.match(smartBody.truncation_notice, /full=true/)
+
+      const fullRes = await client.request('tools/call', {
+        name: 'ctx_get',
+        arguments: { handle: 'ctx://v070/long-doc', full: true }
+      })
+      const fullBody = fullRes.msg.result.structuredContent
+      assert.equal(fullBody.smart_toc_preview, undefined)
+      assert.equal(fullBody.truncated, false)
+      assert.equal(fullBody.returned_chars, longDoc.length)
+
+      const secGetRes = await client.request('tools/call', {
+        name: 'ctx_get',
+        arguments: { handle: 'ctx://v070/long-doc', section: 'Verification' }
+      })
+      assert.equal(secGetRes.msg.result.structuredContent.smart_toc_preview, undefined)
+      assert.match(secGetRes.msg.result.structuredContent.text, /## Verification/)
+
+      const badFullRes = await client.request('tools/call', {
+        name: 'ctx_get',
+        arguments: { handle: 'ctx://v070/long-doc', full: 'yes' }
+      })
+      assert.equal(badFullRes.msg.error?.code, -32602)
+
+      // v0.7.0: 8-tool schema stays trimmed below 7,200 chars (down from 8,221 in v0.6.1)
+      assert.ok(JSON.stringify(listRes.msg.result.tools).length < 7200)
     } finally {
       await client.close()
     }

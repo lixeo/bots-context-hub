@@ -2,7 +2,7 @@
 import { plugin, set } from 'orca'
 import { RPC_ACTIONS } from '../rpc-actions'
 import { toErrorMessage } from './format'
-import { usageAtom, usageError, usageLoading } from './state'
+import { guardStatusAtom, usageAtom, usageError, usageLoading } from './state'
 
 let usageSeq = 0
 
@@ -14,6 +14,7 @@ export async function loadUsageMetrics(): Promise<void> {
     const usage = await plugin.request(RPC_ACTIONS.METRICS_USAGE)
     if (seq !== usageSeq) return
     set(usageAtom, usage)
+    set(guardStatusAtom, usage.contextHealth?.guardStatus ?? null)
   } catch (err) {
     if (seq !== usageSeq) return
     set(usageError, toErrorMessage(err))

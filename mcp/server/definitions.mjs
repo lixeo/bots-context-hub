@@ -22,7 +22,7 @@ import {
 
 export const SERVER_INFO = {
   name: 'bots-context-hub',
-  version: '0.6.1'
+  version: '0.7.0'
 }
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2024-11-05']
@@ -41,18 +41,17 @@ export const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true })
 export const TOOLS = [
   {
     name: 'ctx_put',
-    description:
-      'Store or update a shared context document in SQLite and return a compact ctx://<scope>/<key> receipt, section table of contents, and estimated saved chars. Supply author_bot for attribution. Omission preserves an existing author.',
+    description: 'Store/update a context doc in SQLite; returns ctx://<scope>/<key> receipt and section TOC. Pass author_bot for attribution.',
     inputSchema: {
       type: 'object',
       properties: {
-        scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Logical scope / project / group namespace (no "/").' },
-        key: { type: 'string', minLength: 1, maxLength: MAX_KEY_CHARS, description: 'Unique document key within the scope.' },
-        title: { type: 'string', minLength: 1, maxLength: MAX_TITLE_CHARS, description: 'Human-readable document title.' },
-        summary: { type: 'string', minLength: 1, maxLength: MAX_SUMMARY_CHARS, description: 'Concise summary returned in ctx_index.' },
-        content: { type: 'string', maxLength: MAX_CONTENT_CHARS, description: 'Full Markdown or plain-text document content.' },
-        author_bot: { type: 'string', minLength: 1, maxLength: MAX_AUTHOR_CHARS, description: 'Optional bot identifier that authored the entry.' },
-        item_ref: { type: 'string', minLength: 1, maxLength: MAX_ITEM_REF_CHARS, description: 'Optional item or ticket reference (e.g., Item 26).' }
+        scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Scope namespace (no "/").' },
+        key: { type: 'string', minLength: 1, maxLength: MAX_KEY_CHARS, description: 'Unique key in scope.' },
+        title: { type: 'string', minLength: 1, maxLength: MAX_TITLE_CHARS, description: 'Document title.' },
+        summary: { type: 'string', minLength: 1, maxLength: MAX_SUMMARY_CHARS, description: 'Short summary for ctx_index.' },
+        content: { type: 'string', maxLength: MAX_CONTENT_CHARS, description: 'Markdown or text body.' },
+        author_bot: { type: 'string', minLength: 1, maxLength: MAX_AUTHOR_CHARS, description: 'Author bot ID.' },
+        item_ref: { type: 'string', minLength: 1, maxLength: MAX_ITEM_REF_CHARS, description: 'Item/ticket ref.' }
       },
       required: ['scope', 'key', 'title', 'summary', 'content'],
       additionalProperties: false
@@ -60,36 +59,38 @@ export const TOOLS = [
   },
   {
     name: 'ctx_index',
-    description:
-      'List stored context entry handles, titles, summaries, char counts, section counts, authors, and timestamps without returning full document content.',
+    description: 'List context handles, titles, summaries, sizes, and section counts without full bodies.',
     inputSchema: {
       type: 'object',
       properties: {
-        scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Optional scope filter.' },
-        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum number of entries to return (default 50).' },
-        offset: { type: 'integer', minimum: 0, description: 'Optional pagination offset (default 0).' }
+        scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Scope filter.' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Max entries (default 50).' },
+        offset: { type: 'integer', minimum: 0, description: 'Pagination offset (default 0).' }
       },
       additionalProperties: false
     }
   },
   {
     name: 'ctx_get',
-    description:
-      'Fetch content from a ctx://<scope>/<key> handle by 1-based section integer, heading keyword string, or character offset with hard output budget truncation (max 16 KiB UTF-8 bytes per call; ~5,400 pure CJK / ~10,700 mixed Chinese-Markdown chars).',
+    description: 'Read a ctx://<scope>/<key> doc by section, heading, or offset (16 KiB UTF-8 cap; docs >8 KiB return 4 KiB smart TOC preview unless full=true).',
     inputSchema: {
       type: 'object',
       properties: {
-        handle: { type: 'string', minLength: 1, description: 'Document handle in ctx://<scope>/<key> format.' },
+        handle: { type: 'string', minLength: 1, description: 'ctx://<scope>/<key> handle.' },
         section: {
           oneOf: [{ type: 'integer', minimum: 1 }, { type: 'string', minLength: 1 }],
-          description: 'Optional 1-based section integer or heading keyword string (strings are always matched against heading text).'
+          description: '1-based section index or heading keyword.'
         },
-        offset: { type: 'integer', minimum: 0, description: 'Optional UTF-16 character offset within the document or selected section.' },
+        offset: { type: 'integer', minimum: 0, description: 'UTF-16 char offset.' },
         max_chars: {
           type: 'integer',
           minimum: 1,
           maximum: HARD_MAX_CHARS,
-          description: `Maximum characters to return (default ${DEFAULT_MAX_CHARS}, hard cap ${HARD_MAX_CHARS}; also capped at 16 KiB UTF-8 bytes, ~5,400 pure CJK / ~10,700 mixed Chinese-Markdown chars).`
+          description: `Max chars (default ${DEFAULT_MAX_CHARS}, cap ${HARD_MAX_CHARS}, 16 KiB UTF-8 cap).`
+        },
+        full: {
+          type: 'boolean',
+          description: 'Bypass smart TOC preview on docs >8 KiB.'
         }
       },
       required: ['handle'],
@@ -98,15 +99,14 @@ export const TOOLS = [
   },
   {
     name: 'ctx_search',
-    description:
-      'Search across stored context documents (FTS5 + multi-word AND literal CJK/substring/handle search with exact-handle and relevance priority and pagination), returning handles, section hints, and <= 400 char snippets.',
+    description: 'Hybrid FTS5 + CJK/substring/handle search across context docs; returns handles, section hints, and <=400 char snippets.',
     inputSchema: {
       type: 'object',
       properties: {
-        scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Optional scope filter.' },
-        query: { type: 'string', minLength: 1, maxLength: MAX_QUERY_CHARS, description: 'Search query (supports Chinese multi-word, English substrings, punctuation, slashes, ctx:// handles).' },
-        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum hits to return (default 10).' },
-        offset: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: 'Optional pagination offset (default 0).' }
+        scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Scope filter.' },
+        query: { type: 'string', minLength: 1, maxLength: MAX_QUERY_CHARS, description: 'Query (CJK, English, symbols, or ctx:// handle).' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Max hits (default 10).' },
+        offset: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: 'Pagination offset (default 0).' }
       },
       required: ['query'],
       additionalProperties: false
@@ -114,13 +114,13 @@ export const TOOLS = [
   },
   {
     name: 'ctx_ssot_get',
-    description: 'Read the Single Source of Truth (SSOT) record for a scope (version, goal, decisions, constraints, open_questions, per-list pagination metadata, updated_at). Default view prioritizes latest entries.',
+    description: 'Read scope SSOT (version, goal, decisions, constraints, open_questions, updated_at).',
     inputSchema: {
       type: 'object',
       properties: {
-        scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Target scope name.' },
-        list_offset: { type: 'integer', minimum: 0, description: 'Optional forward list slice offset for paginating large SSOT arrays.' },
-        list_limit: { type: 'integer', minimum: 1, maximum: MAX_SSOT_LIST_ITEMS, description: 'Optional list slice limit.' }
+        scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Target scope.' },
+        list_offset: { type: 'integer', minimum: 0, description: 'List pagination offset.' },
+        list_limit: { type: 'integer', minimum: 1, maximum: MAX_SSOT_LIST_ITEMS, description: 'List slice limit.' }
       },
       required: ['scope'],
       additionalProperties: false
@@ -128,18 +128,17 @@ export const TOOLS = [
   },
   {
     name: 'ctx_ssot_patch',
-    description:
-      'Update a scope SSOT with mandatory optimistic locking (expected_version required; use 0 for initial creation) and return a compact fixed-size confirmation. Set goal on creation.',
+    description: 'Update scope SSOT with optimistic lock (expected_version; 0 to create) and return a compact receipt.',
     inputSchema: {
       type: 'object',
       properties: {
-        scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Target scope name.' },
+        scope: { type: 'string', minLength: 1, maxLength: MAX_SCOPE_CHARS, description: 'Target scope.' },
         expected_version: {
           type: 'integer',
           minimum: 0,
-          description: 'Required expected current version for optimistic lock check (pass 0 when creating a new SSOT).'
+          description: 'Expected current version (0 for new SSOT).'
         },
-        goal: { type: 'string', maxLength: MAX_SSOT_GOAL_CHARS, description: 'Replace the current goal text.' },
+        goal: { type: 'string', maxLength: MAX_SSOT_GOAL_CHARS, description: 'Replace goal text.' },
         add_decisions: { type: 'array', maxItems: MAX_SSOT_LIST_ITEMS, items: { type: 'string', minLength: 1, maxLength: MAX_SSOT_ITEM_CHARS } },
         remove_decisions: { type: 'array', maxItems: MAX_SSOT_LIST_ITEMS, items: { type: 'string', minLength: 1 } },
         add_constraints: { type: 'array', maxItems: MAX_SSOT_LIST_ITEMS, items: { type: 'string', minLength: 1, maxLength: MAX_SSOT_ITEM_CHARS } },
@@ -153,8 +152,7 @@ export const TOOLS = [
   },
   {
     name: 'skill_search',
-    description:
-      'For a named rare workflow or a skill absent from resident metadata, first use skill_search(source="vault"), then skill_get by returned ID and section. Search across archived Vault and Global skills by English keywords, Chinese/CJK literals, or category, returning compact metadata summaries without full SKILL.md bodies.',
+    description: 'Search Vault/Global skills by keyword, CJK, or category; returns metadata only. For rare skills, search source="vault" then skill_get.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -162,29 +160,29 @@ export const TOOLS = [
           type: 'string',
           minLength: 1,
           maxLength: MAX_QUERY_CHARS,
-          description: 'Search query (supports English keywords, Chinese/CJK literals, and skill IDs).'
+          description: 'Search query (keywords, CJK, or skill ID).'
         },
         source: {
           type: 'string',
           enum: ['all', 'vault', 'global'],
-          description: 'Optional inventory source filter (default "all").'
+          description: 'Inventory filter (default "all").'
         },
         category: {
           type: 'string',
           enum: Array.from(SKILL_CATEGORIES),
-          description: 'Optional skill category filter.'
+          description: 'Category filter.'
         },
         limit: {
           type: 'integer',
           minimum: 1,
           maximum: 10,
-          description: 'Maximum hits to return (default 5, max 10).'
+          description: 'Max hits (default 5, max 10).'
         },
         offset: {
           type: 'integer',
           minimum: 0,
           maximum: Number.MAX_SAFE_INTEGER,
-          description: 'Optional pagination offset (default 0).'
+          description: 'Pagination offset (default 0).'
         }
       },
       required: ['query'],
@@ -193,8 +191,7 @@ export const TOOLS = [
   },
   {
     name: 'skill_get',
-    description:
-      'For non-resident or infrequent workflows, first skill_search(source="vault"), then skill_get by returned ID and section. Load a specific skill SKILL.md or references/<rel>.md file on demand from Vault or Global storage by 1-based section integer, heading keyword, or UTF-16 offset with hard output budget truncation.',
+    description: 'Load a Vault/Global SKILL.md or references/<rel>.md on demand by section, heading, or offset (budgeted).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -203,37 +200,37 @@ export const TOOLS = [
           minLength: 1,
           maxLength: 128,
           pattern: SKILL_ID_RE.source,
-          description: 'Skill directory slug ID (e.g., "principle-fix-root-causes").'
+          description: 'Skill slug ID.'
         },
         source: {
           type: 'string',
           enum: ['auto', 'vault', 'global'],
-          description: 'Where to resolve the skill from (default "auto": vault first, then global).'
+          description: 'Resolution order (default "auto": vault then global).'
         },
         section: {
           oneOf: [
             { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
             { type: 'string', minLength: 1, maxLength: MAX_QUERY_CHARS }
           ],
-          description: 'Optional 1-based section integer or heading keyword string.'
+          description: '1-based section index or heading keyword.'
         },
         reference_path: {
           type: 'string',
           minLength: 1,
           maxLength: MAX_REFERENCE_PATH_CHARS,
-          description: 'Optional relative Markdown path inside the skill references/ directory (e.g., "references/guide.md").'
+          description: 'Relative path under references/ (e.g., "references/guide.md").'
         },
         offset: {
           type: 'integer',
           minimum: 0,
           maximum: Number.MAX_SAFE_INTEGER,
-          description: 'Optional UTF-16 character offset within the document or selected section.'
+          description: 'UTF-16 char offset.'
         },
         max_chars: {
           type: 'integer',
           minimum: 1,
           maximum: HARD_MAX_CHARS,
-          description: `Maximum characters to return (default ${DEFAULT_MAX_CHARS}, hard cap ${HARD_MAX_CHARS}).`
+          description: `Max chars (default ${DEFAULT_MAX_CHARS}, cap ${HARD_MAX_CHARS}).`
         }
       },
       required: ['skill_id'],

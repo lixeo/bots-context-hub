@@ -58,6 +58,7 @@ export interface EntryDetail {
   truncation_notice: string | null
   byte_budget?: number
   truncated_by_bytes?: boolean
+  smart_toc_preview?: boolean
   sections: MarkdownSection[]
   total_sections: number
   sections_truncated: boolean
@@ -183,6 +184,7 @@ export class ContextHubStore {
     section?: number | string
     offset?: number
     max_chars?: number
+    full?: boolean
   }): EntryDetail
   searchEntries(params: { scope?: string; query: string; limit?: number; offset?: number }): {
     query: string

@@ -113,4 +113,41 @@ export {
   type KeepWarmBootstrapOptions
 } from './worker/keep-warm'
 
+export {
+  applyContextGuardToLaunchEvent,
+  computeLaunchGuardEnv,
+  CONTEXT_GUARD_PRESETS,
+  getPresetDefaults,
+  isLargeWindowClaudeModel,
+  readContextGuardPolicy,
+  summarizeToolLogs,
+  writeContextGuardPolicy,
+  type AgentLaunchBeforeEvent,
+  type ContextGuardPathOptions
+} from './worker/context-guard'
+
+export {
+  applyToolGuardHookAction,
+  buildContextGuardStatus,
+  buildToolGuardCommand,
+  inspectToolGuardHookState,
+  invalidateGuardPlanToken,
+  mergeToolGuardIntoSettings,
+  previewToolGuardHookAction,
+  resetActiveGuardPlan,
+  setContextGuardPolicyAction,
+  TOOL_GUARD_SCRIPT_MARKER,
+  type ToolGuardInstallOptions
+} from './worker/tool-guard-install'
+
+export {
+  buildContextHealthSummary,
+  detectLowCacheHitBots,
+  INFLATION_250K_THRESHOLD,
+  INFLATION_500K_THRESHOLD,
+  LOW_CACHE_HIT_THRESHOLD,
+  scanSessionInflation,
+  type ContextHealthOptions
+} from './worker/context-health'
+
 export { default } from './worker/register'

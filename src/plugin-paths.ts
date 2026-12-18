@@ -17,6 +17,10 @@ export function resolveMcpServerPath(): string {
   return path.join(resolvePluginRootDir(), 'mcp', 'server.mjs')
 }
 
+export function resolveToolOutputGuardSourcePath(): string {
+  return path.join(resolvePluginRootDir(), 'mcp', 'tool-output-guard.mjs')
+}
+
 export function resolveBundledDisciplineDir(): string {
   return path.join(resolvePluginRootDir(), 'skills', 'bots-group-context-discipline')
 }

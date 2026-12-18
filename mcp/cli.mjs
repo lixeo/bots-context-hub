@@ -3,8 +3,8 @@
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
-const help = `bots-context-hub 0.6.1 · read only
-get <handle> [--section <int|keyword>] [--offset <int>] [--max-chars <int>]
+const help = `bots-context-hub 0.7.0 · read only
+get <handle> [--section <int|keyword>] [--offset <int>] [--max-chars <int>] [--full]
 index [--scope <scope>] [--limit <int>] [--offset <int>]
 search <query> [--scope <scope>] [--limit <int>] [--offset <int>]
 ssot-get <scope> [--list-offset <int>] [--list-limit <int>]
@@ -12,7 +12,7 @@ skill-search <query> [--source <all|global|vault>] [--category <cat>] [--limit <
 skill-get <skill_id> [--source <auto|vault|global>] [--section <int|keyword>] [--offset <int>] [--max-chars <int>] [--ref <path>]`
 
 const commands = new Map([
-  ['get', ['ctx_get', 'handle', ['section', 'offset', 'max-chars']]],
+  ['get', ['ctx_get', 'handle', ['section', 'offset', 'max-chars', 'full']]],
   ['index', ['ctx_index', null, ['scope', 'limit', 'offset']]],
   ['search', ['ctx_search', 'query', ['scope', 'limit', 'offset']]],
   ['ssot-get', ['ctx_ssot_get', 'scope', ['list-offset', 'list-limit']]],
@@ -22,6 +22,7 @@ const commands = new Map([
 
 const ZERO_ALLOWED_INT_FLAGS = new Set(['offset', 'list-offset'])
 const POSITIVE_INT_FLAGS = new Set(['limit', 'list-limit', 'max-chars'])
+const BOOLEAN_FLAGS = new Set(['full'])
 
 function fail(code, message, details = undefined) {
   const err = Object.assign(new Error(message), { code })
@@ -71,6 +72,10 @@ function parse([command, ...rest]) {
     }
     if (Object.hasOwn(args, field)) {
       fail('INVALID_PARAMS', `Repeated option "--${key}". Each option may only be provided once.`, { field: key })
+    }
+    if (BOOLEAN_FLAGS.has(key)) {
+      args[field] = true
+      continue
     }
     const value = takeValue(`--${key}`)
     if (ZERO_ALLOWED_INT_FLAGS.has(key) || POSITIVE_INT_FLAGS.has(key) || (key === 'section' && /^\d+$/.test(value))) {
