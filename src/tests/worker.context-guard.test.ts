@@ -77,7 +77,7 @@ test('agent.launch.before injects balanced/aggressive env for claude, protects 2
   for (const cmd of [
     'claude --model deepseek-v4.1-flash',
     'claude --model=claude-opus-4-6[1m]',
-    'claude -m custom-1000k-preview'
+    'claude --model custom-1000k-preview'
   ]) {
     const bigEv = applyContextGuardToLaunchEvent(makeLaunchEvent({ command: cmd }), opts)
     assert.equal(bigEv.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, '35', cmd)
@@ -230,7 +230,7 @@ test('non-destructive PostToolUse install/uninstall backs up 0600, deploys 0755 
   assert.equal(idempotentPreview.alreadyInTargetState, true)
   assert.equal(idempotentPreview.planToken, null)
 
-  // Concurrent settings mutation between preview and apply is rejected with conflict
+  // Concurrent settings mutation between preview and apply is rejected with PREVIEW_STALE contract
   const conflictPreview = previewToolGuardHookAction({ action: 'uninstall' }, opts)
   assert.ok(conflictPreview.planToken)
   fs.writeFileSync(
@@ -240,7 +240,10 @@ test('non-destructive PostToolUse install/uninstall backs up 0600, deploys 0755 
   )
   assert.throws(
     () => applyToolGuardHookAction({ planToken: conflictPreview.planToken! }, opts),
-    (err: unknown) => (err as { code?: string })?.code === 'conflict'
+    (err: unknown) => {
+      const e = err as { code?: string; message?: string }
+      return e?.code === 'conflict' && Boolean(e?.message?.startsWith('PREVIEW_STALE:'))
+    }
   )
 
   // Clean uninstall removes ONLY tool-output-guard.mjs and keeps Orca PostToolUse hook & all settings intact
@@ -394,4 +397,174 @@ test('context-health detects <80% low cache hit bots and >250k / >500k session i
   assert.equal(summary.guardStatus.toolLogs.totalBytes, 2048)
   assert.ok(!JSON.stringify(summary).includes('/private/user/path'))
   assert.ok(!JSON.stringify(summary).includes(root))
+})
+
+test('Stage 2 B1 & NB3: respects event.env model/CLAUDE_CONFIG_DIR, last --model before -p/--, preserves user env, and penetrates proxy alias', () => {
+  const root = makeTempDir('bch-stage2-b1-')
+  const policyPath = path.join(root, 'policy.json')
+  const globalSettingsPath = path.join(root, 'global-settings.json')
+  const isolatedConfigDir = path.join(root, 'isolated-claude')
+  fs.mkdirSync(isolatedConfigDir, { recursive: true })
+
+  // Global settings defaults to deepseek (1M window), isolated config defaults to 200k sonnet
+  fs.writeFileSync(globalSettingsPath, JSON.stringify({ model: 'deepseek-v4.1-flash' }), 'utf8')
+  fs.writeFileSync(path.join(isolatedConfigDir, 'settings.json'), JSON.stringify({ model: 'claude-sonnet-4-6' }), 'utf8')
+  const opts = { policyPath, claudeSettingsPath: globalSettingsPath }
+
+  // 1. event.env.ANTHROPIC_MODEL=claude-sonnet-4-6 overrides global settings deepseek -> 200k protected
+  const envOverride = applyContextGuardToLaunchEvent(
+    makeLaunchEvent({
+      command: 'claude',
+      env: { ORCA_PANE_KEY: 'pane-1', ANTHROPIC_MODEL: 'claude-sonnet-4-6' }
+    }),
+    opts
+  )
+  assert.equal(envOverride.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, undefined)
+
+  // 2. event.env.CLAUDE_CONFIG_DIR points to 200k isolated settings -> 200k protected
+  const configDirEv = applyContextGuardToLaunchEvent(
+    makeLaunchEvent({
+      command: 'claude',
+      env: { ORCA_PANE_KEY: 'pane-1', CLAUDE_CONFIG_DIR: isolatedConfigDir }
+    }),
+    opts
+  )
+  assert.equal(configDirEv.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, undefined)
+
+  // 3. Prompt text containing `-m 'fix deepseek'` or `-- --model deepseek` MUST NOT trigger 1M auto-compact
+  const sonnetSettingsPath = path.join(isolatedConfigDir, 'settings.json')
+  const promptWithM = applyContextGuardToLaunchEvent(
+    makeLaunchEvent({ command: `claude -p "git commit -m 'fix deepseek crash'"` }),
+    { policyPath, claudeSettingsPath: sonnetSettingsPath }
+  )
+  assert.equal(promptWithM.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, undefined)
+
+  const afterDoubleDash = applyContextGuardToLaunchEvent(
+    makeLaunchEvent({ command: 'claude -- --model deepseek-v4.1-flash' }),
+    { policyPath, claudeSettingsPath: sonnetSettingsPath }
+  )
+  assert.equal(afterDoubleDash.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, undefined)
+
+  // 4. Repeated --model takes the LAST occurrence before -p/--
+  const lastWinsSonnet = applyContextGuardToLaunchEvent(
+    makeLaunchEvent({ command: 'claude --model deepseek-v4.1-flash --model claude-sonnet-4-6' }),
+    opts
+  )
+  assert.equal(lastWinsSonnet.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, undefined)
+
+  const lastWinsDeepseek = applyContextGuardToLaunchEvent(
+    makeLaunchEvent({ command: 'claude --model claude-sonnet-4-6 --model deepseek-v4.1-flash' }),
+    { policyPath, claudeSettingsPath: sonnetSettingsPath }
+  )
+  assert.equal(lastWinsDeepseek.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, '35')
+
+  // 5. NB3: Never overwrite explicit user/upstream BASH_MAX_OUTPUT_LENGTH / MAX_MCP_OUTPUT_TOKENS / CLAUDE_AUTOCOMPACT_PCT_OVERRIDE
+  const preservedUserEnv = applyContextGuardToLaunchEvent(
+    makeLaunchEvent({
+      command: 'claude --model deepseek-v4.1-flash',
+      env: {
+        ORCA_PANE_KEY: 'pane-1',
+        BASH_MAX_OUTPUT_LENGTH: '50000',
+        MAX_MCP_OUTPUT_TOKENS: '16000',
+        CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '80'
+      }
+    }),
+    opts
+  )
+  assert.equal(preservedUserEnv.env.BASH_MAX_OUTPUT_LENGTH, '50000')
+  assert.equal(preservedUserEnv.env.MAX_MCP_OUTPUT_TOKENS, '16000')
+  assert.equal(preservedUserEnv.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, '80')
+
+  // 6. NB3: Proxy alias penetration (model: "sonnet" + env.ANTHROPIC_DEFAULT_SONNET_MODEL: "deepseek-v4.1-flash")
+  const proxySettingsPath = path.join(root, 'proxy-settings.json')
+  fs.writeFileSync(
+    proxySettingsPath,
+    JSON.stringify({
+      model: 'sonnet',
+      env: { ANTHROPIC_DEFAULT_SONNET_MODEL: 'deepseek-v4.1-flash' }
+    }),
+    'utf8'
+  )
+  const proxyEv = applyContextGuardToLaunchEvent(
+    makeLaunchEvent({ command: 'claude' }),
+    { policyPath, claudeSettingsPath: proxySettingsPath }
+  )
+  assert.equal(proxyEv.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, '35')
+})
+
+test('Stage 2 B3, NB5 & NB6: rejects symlink backupDir/parent dirs, detects Node path change for refresh, and enforces claudeDoc.sessions deadline', () => {
+  const root = makeTempDir('bch-stage2-b3-')
+  const policyPath = path.join(root, 'policy.json')
+  const claudeSettingsPath = path.join(root, 'settings.json')
+  const deployedScriptPath = path.join(root, 'bin', 'tool-output-guard.mjs')
+  const outsideTarget = path.join(root, 'outside-target')
+  const symlinkBackupDir = path.join(root, 'backup-symlink')
+  fs.mkdirSync(outsideTarget, { recursive: true })
+  fs.symlinkSync(outsideTarget, symlinkBackupDir)
+  fs.writeFileSync(claudeSettingsPath, JSON.stringify({ theme: 'dark' }), 'utf8')
+
+  const baseOpts = {
+    policyPath,
+    claudeSettingsPath,
+    deployedScriptPath,
+    backupDir: symlinkBackupDir,
+    nodeRuntime: FAKE_NODE_RUNTIME,
+    now: () => 1_800_000_000_000
+  }
+
+  // 1. B3: Symlink backupDir MUST be rejected with ZERO files written into outsideTarget
+  const symPrev = previewToolGuardHookAction({ action: 'install' }, baseOpts)
+  assert.ok(symPrev.planToken)
+  assert.throws(() => applyToolGuardHookAction({ planToken: symPrev.planToken! }, baseOpts))
+  assert.deepEqual(fs.readdirSync(outsideTarget), [])
+
+  // 2. B3: Replayed / expired token throws PREVIEW_STALE contract
+  assert.throws(
+    () => applyToolGuardHookAction({ planToken: symPrev.planToken! }, baseOpts),
+    (err: unknown) => {
+      const e = err as { code?: string; message?: string }
+      return e?.code === 'conflict' && Boolean(e?.message?.startsWith('PREVIEW_STALE:'))
+    }
+  )
+
+  // 3. NB6: Changing Node runtime path causes commandUpToDate=false & alreadyInTargetState=false so user can refresh
+  const realBackupDir = path.join(root, 'real-backups')
+  const installOpts = { ...baseOpts, backupDir: realBackupDir }
+  const p1 = previewToolGuardHookAction({ action: 'install' }, installOpts)
+  assert.ok(p1.planToken)
+  applyToolGuardHookAction({ planToken: p1.planToken! }, installOpts)
+  assert.equal(inspectToolGuardHookState(installOpts).commandUpToDate, true)
+
+  const upgradedNodeRuntime: ResolvedNodeRuntime = {
+    ...FAKE_NODE_RUNTIME,
+    executablePath: '/opt/node24-upgraded/bin/node'
+  }
+  const upgradedOpts = { ...installOpts, nodeRuntime: upgradedNodeRuntime }
+  assert.equal(inspectToolGuardHookState(upgradedOpts).commandUpToDate, false)
+  const refreshPrev = previewToolGuardHookAction({ action: 'install' }, upgradedOpts)
+  assert.equal(refreshPrev.alreadyInTargetState, false)
+  assert.ok(refreshPrev.planToken)
+  applyToolGuardHookAction({ planToken: refreshPrev.planToken! }, upgradedOpts)
+  assert.equal(inspectToolGuardHookState(upgradedOpts).commandUpToDate, true)
+
+  // 4. NB5: claudeDoc.sessions loop honors deadline budget
+  const orcaDir = path.join(root, 'orca-budget')
+  fs.mkdirSync(orcaDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(orcaDir, 'orca-claude-usage.json'),
+    JSON.stringify({
+      processedFiles: [],
+      sessions: Array.from({ length: 50 }, (_, i) => ({
+        sessionId: `s-${i}`,
+        turnCount: 1,
+        totalInputTokens: 300_000,
+        totalCacheReadTokens: 0,
+        totalCacheWriteTokens: 0
+      }))
+    }),
+    'utf8'
+  )
+  const budgeted = scanSessionInflation(orcaDir, { budgetMs: -1 })
+  assert.equal(budgeted.truncated, true)
+  assert.equal(budgeted.scannedSessions, 0)
 })

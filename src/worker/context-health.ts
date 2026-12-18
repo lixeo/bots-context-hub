@@ -153,6 +153,10 @@ export function scanSessionInflation(
     const sessions = Array.isArray(claudeDoc.sessions) ? claudeDoc.sessions : []
     let sessIdx = 0
     for (const rawSess of sessions) {
+      if (Date.now() > deadline) {
+        truncated = true
+        break
+      }
       if (!isRecord(rawSess)) continue
       sessIdx += 1
       const sid = typeof rawSess.sessionId === 'string' && rawSess.sessionId.trim()

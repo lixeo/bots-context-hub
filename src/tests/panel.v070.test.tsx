@@ -127,6 +127,7 @@ test('v0.7.0 MetricsTab: guard preset switch, PostToolUse hook preview/install/u
   }
 
   let appliedTokens: string[] = []
+  let failNextApply = false
   const host = mockHost({
     requests: {
       'groups.overview': () => emptyGroupsFixture,
@@ -172,6 +173,14 @@ test('v0.7.0 MetricsTab: guard preset switch, PostToolUse hook preview/install/u
         warning: null
       }),
       'guard.applyHook': (input: { planToken: string }) => {
+        if (failNextApply) {
+          failNextApply = false
+          const err = new Error('PREVIEW_STALE: Claude settings.json 在预览后发生变化，已中止写入，请重新预览。') as Error & {
+            code: string
+          }
+          err.code = 'conflict'
+          throw err
+        }
         appliedTokens.push(input.planToken)
         const action = input.planToken === 'tok-install' ? 'install' : 'uninstall'
         hookInstalled = action === 'install'
@@ -226,7 +235,14 @@ test('v0.7.0 MetricsTab: guard preset switch, PostToolUse hook preview/install/u
   assert.ok(view.find({ type: 'Badge', text: '已装' }))
   assert.ok(view.find({ type: 'Button', text: '卸钩子' }))
 
-  // 4. Preview & uninstall PostToolUse hook
+  // 4. Preview & uninstall PostToolUse hook, plus NB4: PREVIEW_STALE failure immediately clears stale preview UI
+  await view.press({ type: 'Button', text: '卸钩子' })
+  assert.ok(view.find({ type: 'Button', text: '确认' }))
+  failNextApply = true
+  await view.press({ type: 'Button', text: '确认' })
+  assert.equal(view.find({ type: 'Button', text: '确认' }), null, 'Stale preview confirm button must be cleared on failure')
+  assert.ok(view.find({ type: 'Callout', text: /护栏操作失败/ }))
+
   await view.press({ type: 'Button', text: '卸钩子' })
   assert.ok(view.find({ type: 'Button', text: '确认' }))
   await view.press({ type: 'Button', text: '确认' })

@@ -15,6 +15,7 @@ export interface ToolGuardHookState {
   installed: boolean
   scriptDeployed: boolean
   scriptUpToDate: boolean
+  commandUpToDate?: boolean
   hookEntryCount: number
   settingsExists: boolean
   settingsLabel: string

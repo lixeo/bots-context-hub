@@ -54,6 +54,7 @@ export async function previewGuardHook(action: 'install' | 'uninstall'): Promise
     set(pendingGuardHookPreview, preview)
     set(guardPreviewSeqAtom, read(guardPreviewSeqAtom) + 1)
   } catch (err) {
+    set(pendingGuardHookPreview, null)
     set(guardError, toErrorMessage(err))
   } finally {
     set(guardBusy, false)
@@ -80,6 +81,8 @@ export async function applyGuardHook(): Promise<void> {
     set(guardStatusAtom, status)
     void loadUsageMetrics()
   } catch (err) {
+    // Worker consumes activeGuardPlan on apply attempt; always clear stale preview so UI never keeps a dead Confirm button.
+    set(pendingGuardHookPreview, null)
     set(guardError, toErrorMessage(err))
   } finally {
     set(guardBusy, false)

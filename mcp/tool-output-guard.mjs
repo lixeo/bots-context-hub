@@ -47,12 +47,17 @@ function safeHeadSlice(text, maxChars) {
   return text.slice(0, end)
 }
 
-function safeTailSlice(text, maxChars, minStart = 0) {
+function safeTailSliceWithStart(text, maxChars, minStart = 0) {
   let start = Math.max(minStart, text.length - maxChars)
-  if (start > minStart && start < text.length && isLowSurrogate(text.charCodeAt(start)) && isHighSurrogate(text.charCodeAt(start - 1))) {
+  if (
+    start > minStart &&
+    start < text.length &&
+    isLowSurrogate(text.charCodeAt(start)) &&
+    isHighSurrogate(text.charCodeAt(start - 1))
+  ) {
     start += 1
   }
-  return text.slice(start)
+  return { start, text: text.slice(start) }
 }
 
 export function resolvePolicyPath(options = {}) {
@@ -162,30 +167,36 @@ export function pruneToolLogs(logsDir, options = {}) {
 }
 
 export function writeExternalToolLog(rawText, options = {}) {
-  const logsDir = resolveToolLogsDir(options)
-  const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? Math.trunc(options.nowMs) : Date.now()
-  fs.mkdirSync(logsDir, { recursive: true, mode: 0o700 })
   try {
+    const logsDir = resolveToolLogsDir(options)
+    const nowMs =
+      typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? Math.trunc(options.nowMs) : Date.now()
+    const existingDir = fs.lstatSync(logsDir, { throwIfNoEntry: false })
+    if (existingDir && (existingDir.isSymbolicLink() || !existingDir.isDirectory())) {
+      return null
+    }
+    fs.mkdirSync(logsDir, { recursive: true, mode: 0o700 })
     const dirStat = fs.lstatSync(logsDir)
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null
+
+    const rand = crypto.randomBytes(4).toString('hex')
+    const fileName = `${nowMs}-${rand}.log`
+    const logPath = path.join(logsDir, fileName)
+    fs.writeFileSync(logPath, rawText, { encoding: 'utf8', mode: 0o600 })
+    try {
+      if (process.platform !== 'win32') fs.chmodSync(logPath, 0o600)
+    } catch {
+      // Best-effort permission tightening.
+    }
+    try {
+      pruneToolLogs(logsDir, { ...options, nowMs, keepFileName: fileName })
+    } catch {
+      // Best-effort log pruning.
+    }
+    return logPath
   } catch {
     return null
   }
-  const rand = crypto.randomBytes(4).toString('hex')
-  const fileName = `${nowMs}-${rand}.log`
-  const logPath = path.join(logsDir, fileName)
-  fs.writeFileSync(logPath, rawText, { encoding: 'utf8', mode: 0o600 })
-  try {
-    if (process.platform !== 'win32') fs.chmodSync(logPath, 0o600)
-  } catch {
-    // Best-effort permission tightening.
-  }
-  try {
-    pruneToolLogs(logsDir, { ...options, nowMs, keepFileName: fileName })
-  } catch {
-    // Best-effort log pruning.
-  }
-  return logPath
 }
 
 function shellQuoteHint(filePath) {
@@ -203,9 +214,19 @@ export function buildHighFidelitySummary(text, logPath, options = {}) {
   const totalLines = totalChars === 0 ? 0 : text.split(/\r?\n/).length
 
   const head = safeHeadSlice(text, headChars)
-  const tailStart = Math.max(head.length, totalChars - tailChars)
-  const tail = safeTailSlice(text, tailChars, head.length)
-  const middle = tailStart > head.length ? text.slice(head.length, tailStart) : ''
+  const tailSlice = safeTailSliceWithStart(text, tailChars, head.length)
+  const tail = tailSlice.text
+  // Keep middleEnd strictly aligned with UTF-16 surrogate pairs so middle never ends on a lone high surrogate.
+  let middleEnd = tailSlice.start
+  if (
+    middleEnd > head.length &&
+    middleEnd <= text.length &&
+    isHighSurrogate(text.charCodeAt(middleEnd - 1)) &&
+    (middleEnd === text.length || isLowSurrogate(text.charCodeAt(middleEnd)))
+  ) {
+    middleEnd -= 1
+  }
+  const middle = middleEnd > head.length ? text.slice(head.length, middleEnd) : ''
 
   const diagnosticLines = []
   if (middle.length > 0 && maxDiagLines > 0) {
@@ -226,7 +247,7 @@ export function buildHighFidelitySummary(text, logPath, options = {}) {
   }
 
   const parts = [head]
-  const omittedChars = Math.max(0, tailStart - head.length)
+  const omittedChars = Math.max(0, middleEnd - head.length)
   if (diagnosticLines.length > 0) {
     parts.push(
       `\n... [trimmed ${omittedChars} middle chars; ${diagnosticLines.length} diagnostic lines preserved] ...\n` +
@@ -292,7 +313,7 @@ export function processPostToolUsePayload(payload, options = {}) {
           : options
       nextResponse.stderr = buildHighFidelitySummary(stderr, logPath, stderrSummaryOpts)
     }
-    // Guarantee combined shrinkage if both fields were medium-sized and individually under sub-budgets.
+    // Guarantee combined shrinkage; never inflate output over original length.
     if (
       (typeof nextResponse.stdout === 'string' ? nextResponse.stdout.length : 0) +
         (typeof nextResponse.stderr === 'string' ? nextResponse.stderr.length : 0) >=
@@ -302,14 +323,21 @@ export function processPostToolUsePayload(payload, options = {}) {
         nextResponse.stdout = buildHighFidelitySummary(stdout, logPath, {
           headChars: Math.min(HEAD_KEEP_CHARS, Math.floor(stdout.length / 4)),
           tailChars: Math.min(TAIL_KEEP_CHARS, Math.floor(stdout.length / 3)),
-          maxDiagnosticLines: MAX_DIAGNOSTIC_LINES
+          maxDiagnosticLines: Math.min(MAX_DIAGNOSTIC_LINES, 10)
         })
       } else if (hasStderr) {
         nextResponse.stderr = buildHighFidelitySummary(stderr, logPath, {
           headChars: Math.min(HEAD_KEEP_CHARS, Math.floor(stderr.length / 4)),
           tailChars: Math.min(TAIL_KEEP_CHARS, Math.floor(stderr.length / 3)),
-          maxDiagnosticLines: MAX_DIAGNOSTIC_LINES
+          maxDiagnosticLines: Math.min(MAX_DIAGNOSTIC_LINES, 10)
         })
+      }
+      if (
+        (typeof nextResponse.stdout === 'string' ? nextResponse.stdout.length : 0) +
+          (typeof nextResponse.stderr === 'string' ? nextResponse.stderr.length : 0) >=
+        totalLen
+      ) {
+        return null
       }
     }
 
@@ -321,15 +349,27 @@ export function processPostToolUsePayload(payload, options = {}) {
     }
   }
 
-  // Case 2: String fallback tool_response / tool_output.
+  // Case 2: String fallback tool_response / tool_output (with shrinkage guard against high-density inflation).
   if (typeof response === 'string') {
     if (response.length <= thresholdChars) return null
     const logPath = writeExternalToolLog(response, options)
     if (!logPath) return null
+    let summary = buildHighFidelitySummary(response, logPath, options)
+    if (summary.length >= response.length) {
+      summary = buildHighFidelitySummary(response, logPath, {
+        ...options,
+        headChars: Math.min(HEAD_KEEP_CHARS, Math.max(200, Math.floor(response.length * 0.2))),
+        tailChars: Math.min(TAIL_KEEP_CHARS, Math.max(400, Math.floor(response.length * 0.3))),
+        maxDiagnosticLines: Math.min(MAX_DIAGNOSTIC_LINES, 8)
+      })
+    }
+    if (summary.length >= response.length) {
+      return null
+    }
     return {
       hookSpecificOutput: {
         hookEventName: 'PostToolUse',
-        updatedToolOutput: buildHighFidelitySummary(response, logPath, options)
+        updatedToolOutput: summary
       }
     }
   }

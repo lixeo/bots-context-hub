@@ -50,7 +50,8 @@ export function ContextGuardSection({ status }: ContextGuardSectionProps) {
 
   const preset = status.policy.preset
   const hookInstalled = status.hook.installed
-  const hookNeedsUpdate = hookInstalled && !status.hook.scriptUpToDate
+  const hookNeedsUpdate =
+    hookInstalled && (!status.hook.scriptUpToDate || status.hook.commandUpToDate === false)
   const previewTriggerKey = preview ? `${preview.action}:${previewSeq}` : ''
 
   return (

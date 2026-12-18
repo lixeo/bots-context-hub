@@ -53,6 +53,12 @@ const MAX_POLICY_FILE_BYTES = 64 * 1024
 const MAX_CLAUDE_SETTINGS_BYTES = 512 * 1024
 const MAX_TOOL_LOG_SCAN_ENTRIES = 500
 
+const MODEL_ALIAS_ENV_KEY: Readonly<Record<string, string>> = Object.freeze({
+  sonnet: 'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  opus: 'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  haiku: 'ANTHROPIC_DEFAULT_HAIKU_MODEL'
+})
+
 export function isValidGuardPreset(value: unknown): value is ContextGuardPreset {
   return value === 'balanced' || value === 'aggressive' || value === 'off'
 }
@@ -69,7 +75,14 @@ export function resolveContextGuardPolicyPath(options?: ContextGuardPathOptions)
   return path.join(os.homedir(), '.orca', 'context-hub', 'context-guard-policy.json')
 }
 
-export function resolveClaudeSettingsPath(options?: ContextGuardPathOptions): string {
+export function resolveClaudeSettingsPath(
+  options?: ContextGuardPathOptions,
+  eventEnv?: Record<string, string>
+): string {
+  const eventConfigDir = eventEnv?.CLAUDE_CONFIG_DIR?.trim()
+  if (eventConfigDir) {
+    return path.join(path.resolve(eventConfigDir), 'settings.json')
+  }
   if (options?.claudeSettingsPath?.trim()) return path.resolve(options.claudeSettingsPath.trim())
   const envPath = process.env.BOTS_CONTEXT_HUB_CLAUDE_SETTINGS_PATH?.trim()
   if (envPath) return path.resolve(envPath)
@@ -172,58 +185,190 @@ export function writeContextGuardPolicy(
   return nextPolicy
 }
 
-function extractModelFromCommand(command: string): string | null {
-  if (!command) return null
-  const patterns = [
-    /(?:^|\s)--model(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/i,
-    /(?:^|\s)-m\s+(?:"([^"]+)"|'([^']+)'|(\S+))/,
-    /(?:^|\s)(?:ANTHROPIC_MODEL|CLAUDE_MODEL)=(?:"([^"]+)"|'([^']+)'|(\S+))/
-  ]
-  for (const re of patterns) {
-    const match = re.exec(command)
-    if (match) {
-      const candidate = (match[1] ?? match[2] ?? match[3] ?? '').trim()
-      if (candidate) return candidate
+function tokenizeCommandLine(command: string): string[] {
+  const tokens: string[] = []
+  let current = ''
+  let inToken = false
+  let quote: "'" | '"' | null = null
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null
+      } else {
+        current += ch
+      }
+      continue
     }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < command.length) {
+        const next = command[i + 1]
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          current += next
+          i += 1
+          continue
+        }
+      }
+      if (ch === '"') {
+        quote = null
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current)
+        current = ''
+        inToken = false
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      inToken = true
+      continue
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      current += command[i + 1]
+      i += 1
+      inToken = true
+      continue
+    }
+    current += ch
+    inToken = true
   }
-  return null
+  if (inToken) tokens.push(current)
+  return tokens
 }
 
-function readClaudeSettingsModel(claudeSettingsPath: string): string | null {
+interface ParsedLaunchCommandHints {
+  cliModel: string | null
+  inlineEnvModel: string | null
+  inlineConfigDir: string | null
+}
+
+function parseLaunchCommandHints(command: string): ParsedLaunchCommandHints {
+  if (!command) return { cliModel: null, inlineEnvModel: null, inlineConfigDir: null }
+  const tokens = tokenizeCommandLine(command)
+  let cliModel: string | null = null
+  let inlineEnvModel: string | null = null
+  let inlineConfigDir: string | null = null
+  let seenCommandWord = false
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]
+    if (tok === '--' || tok === '-p' || tok === '--print' || tok.startsWith('--print=')) {
+      break
+    }
+    if (!seenCommandWord) {
+      const envMatch = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tok)
+      if (envMatch) {
+        const key = envMatch[1]
+        const val = envMatch[2].trim()
+        if ((key === 'ANTHROPIC_MODEL' || key === 'CLAUDE_MODEL') && val) {
+          inlineEnvModel = val
+        } else if (key === 'CLAUDE_CONFIG_DIR' && val) {
+          inlineConfigDir = val
+        }
+        continue
+      }
+      if (tok === 'env') continue
+      seenCommandWord = true
+    }
+
+    if (tok === '--model') {
+      const next = tokens[i + 1]?.trim()
+      if (next && !next.startsWith('-')) {
+        cliModel = next
+        i += 1
+      }
+      continue
+    }
+    if (tok.startsWith('--model=')) {
+      const val = tok.slice('--model='.length).trim()
+      if (val) cliModel = val
+    }
+  }
+  return { cliModel, inlineEnvModel, inlineConfigDir }
+}
+
+interface ClaudeSettingsModelInfo {
+  model: string | null
+  env: Record<string, string>
+}
+
+function readClaudeSettingsModelInfo(claudeSettingsPath: string): ClaudeSettingsModelInfo {
+  const empty: ClaudeSettingsModelInfo = { model: null, env: {} }
   const raw = readRegularFileText(claudeSettingsPath, MAX_CLAUDE_SETTINGS_BYTES)
-  if (!raw) return null
+  if (!raw) return empty
   try {
     const parsed: unknown = JSON.parse(raw)
-    if (!isRecord(parsed)) return null
-    if (typeof parsed.model === 'string' && parsed.model.trim()) {
-      return parsed.model.trim()
-    }
+    if (!isRecord(parsed)) return empty
+    const model = typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : null
+    const env: Record<string, string> = {}
     if (isRecord(parsed.env)) {
-      for (const key of ['ANTHROPIC_MODEL', 'CLAUDE_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL']) {
-        const val = parsed.env[key]
-        if (typeof val === 'string' && val.trim()) return val.trim()
+      for (const [k, v] of Object.entries(parsed.env)) {
+        if (typeof v === 'string' && v.trim()) env[k] = v.trim()
       }
     }
-    return null
+    return { model, env }
   } catch {
-    return null
+    return empty
   }
 }
 
-export function isLargeWindowClaudeModel(command: string, claudeSettingsPath: string): boolean {
-  const cliModel = extractModelFromCommand(command)
-  if (cliModel !== null) {
-    return LARGE_WINDOW_MODEL_RE.test(cliModel)
+function resolveModelAliasTarget(
+  model: string,
+  eventEnv: Record<string, string> | undefined,
+  settingsEnv: Record<string, string>
+): string {
+  const aliasKey = MODEL_ALIAS_ENV_KEY[model.trim().toLowerCase()]
+  if (!aliasKey) return model
+  const fromEvent = eventEnv?.[aliasKey]?.trim()
+  if (fromEvent) return fromEvent
+  const fromSettings = settingsEnv[aliasKey]?.trim()
+  if (fromSettings) return fromSettings
+  return model
+}
+
+export function isLargeWindowClaudeModel(
+  command: string,
+  claudeSettingsPath: string,
+  eventEnv?: Record<string, string>
+): boolean {
+  const hints = parseLaunchCommandHints(command)
+  const effectiveSettingsPath =
+    hints.inlineConfigDir && !eventEnv?.CLAUDE_CONFIG_DIR?.trim()
+      ? path.join(path.resolve(hints.inlineConfigDir), 'settings.json')
+      : claudeSettingsPath
+  const settingsInfo = readClaudeSettingsModelInfo(effectiveSettingsPath)
+
+  // Real Claude CLI priority: last --model (before -- / -p / --print) > event.env model > settings.json.
+  const explicitEventModel =
+    eventEnv?.ANTHROPIC_MODEL?.trim() || eventEnv?.CLAUDE_MODEL?.trim() || hints.inlineEnvModel || null
+  let selectedModel = hints.cliModel ?? explicitEventModel ?? settingsInfo.model
+  if (!selectedModel) {
+    selectedModel =
+      settingsInfo.env.ANTHROPIC_MODEL ||
+      settingsInfo.env.CLAUDE_MODEL ||
+      settingsInfo.env.ANTHROPIC_DEFAULT_SONNET_MODEL ||
+      settingsInfo.env.ANTHROPIC_DEFAULT_OPUS_MODEL ||
+      settingsInfo.env.ANTHROPIC_DEFAULT_HAIKU_MODEL ||
+      null
   }
-  const settingsModel = readClaudeSettingsModel(claudeSettingsPath)
-  if (settingsModel !== null) {
-    return LARGE_WINDOW_MODEL_RE.test(settingsModel)
-  }
-  return false
+  if (!selectedModel) return false
+  const resolved = resolveModelAliasTarget(selectedModel, eventEnv, settingsInfo.env)
+  return LARGE_WINDOW_MODEL_RE.test(resolved)
+}
+
+function hasExplicitEnvValue(env: Record<string, string> | undefined, key: string): boolean {
+  return Boolean(env && Object.hasOwn(env, key) && typeof env[key] === 'string' && env[key].trim().length > 0)
 }
 
 export function computeLaunchGuardEnv(
-  event: Pick<AgentLaunchBeforeEvent, 'agent' | 'command'>,
+  event: Pick<AgentLaunchBeforeEvent, 'agent' | 'command'> & { env?: Record<string, string> },
   options?: ContextGuardPathOptions
 ): Record<string, string> {
   if (typeof event?.agent !== 'string' || event.agent.trim().toLowerCase() !== 'claude') {
@@ -232,15 +377,24 @@ export function computeLaunchGuardEnv(
   const policy = readContextGuardPolicy(options)
   if (policy.preset === 'off') return {}
 
-  const env: Record<string, string> = {
-    BASH_MAX_OUTPUT_LENGTH: String(policy.bashMaxOutputChars),
-    MAX_MCP_OUTPUT_TOKENS: String(policy.maxMcpOutputTokens)
+  const existingEnv = event.env
+  const additions: Record<string, string> = {}
+  if (!hasExplicitEnvValue(existingEnv, 'BASH_MAX_OUTPUT_LENGTH')) {
+    additions.BASH_MAX_OUTPUT_LENGTH = String(policy.bashMaxOutputChars)
   }
-  const settingsPath = resolveClaudeSettingsPath(options)
-  if (policy.applyAutoCompactToAllModels || isLargeWindowClaudeModel(event.command ?? '', settingsPath)) {
-    env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(policy.largeWindowAutoCompactPct)
+  if (!hasExplicitEnvValue(existingEnv, 'MAX_MCP_OUTPUT_TOKENS')) {
+    additions.MAX_MCP_OUTPUT_TOKENS = String(policy.maxMcpOutputTokens)
   }
-  return env
+  if (!hasExplicitEnvValue(existingEnv, 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE')) {
+    const settingsPath = resolveClaudeSettingsPath(options, existingEnv)
+    if (
+      policy.applyAutoCompactToAllModels ||
+      isLargeWindowClaudeModel(event.command ?? '', settingsPath, existingEnv)
+    ) {
+      additions.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(policy.largeWindowAutoCompactPct)
+    }
+  }
+  return additions
 }
 
 export function applyContextGuardToLaunchEvent<T extends AgentLaunchBeforeEvent>(
@@ -254,6 +408,7 @@ export function applyContextGuardToLaunchEvent<T extends AgentLaunchBeforeEvent>
     const nextEnv: Record<string, string> = { ...(event.env ?? {}) }
     for (const key of keys) {
       if (key.toUpperCase().startsWith('ORCA_')) continue
+      if (hasExplicitEnvValue(nextEnv, key)) continue
       nextEnv[key] = additions[key]
     }
     return { ...event, env: nextEnv }

@@ -197,4 +197,92 @@ describe('mcp/tool-output-guard.mjs', () => {
     assert.match(parsed.hookSpecificOutput.updatedToolOutput, /HEAD_MARKER_START/)
     assert.match(parsed.hookSpecificOutput.updatedToolOutput, /TAIL_MARKER_END/)
   })
+
+  test('B2/NB1/NB2: surrogate pair on tailStart boundary produces zero lone surrogates, string fallback never inflates, and library calls fail-open on read-only/symlink log dir', (t) => {
+    const { root, policyPath, toolLogsDir } = makeFixture(t)
+
+    // 1. B2: Construct Bash output so totalChars - 4000 lands directly between high/low surrogates of 𠀀 (U+20000) and 🚀
+    const headPart = 'H'.repeat(2500) + '\n'
+    const diagPrefix = 'Error: 中文诊断'
+    const tailBody = 'T'.repeat(3999) // 1 low surrogate + 3999 'T' = 4000 chars from end!
+    const boundaryInput = headPart + diagPrefix + '𠀀' + tailBody
+    assert.ok(boundaryInput.length > 6000)
+    writePolicy(policyPath, { preset: 'aggressive', bashMaxOutputChars: 6000 })
+
+    const b2Res = processPostToolUsePayload(
+      {
+        tool_name: 'Bash',
+        tool_response: { stdout: boundaryInput, stderr: '', interrupted: false, isImage: false }
+      },
+      { policyPath, toolLogsDir }
+    )
+    assert.ok(b2Res)
+    const trimmedStdout = b2Res.hookSpecificOutput.updatedToolOutput.stdout
+    assert.equal(Buffer.from(trimmedStdout, 'utf8').toString('utf8'), trimmedStdout, 'Must not contain lone surrogates')
+    assert.ok(trimmedStdout.includes('Error: 中文诊断𠀀'), 'Diagnostic line with Ext-B Han must remain intact')
+
+    // Also test emoji 🚀 right on head & tail boundary
+    const emojiInput = 'A'.repeat(1999) + '🚀' + '\nFAIL: 🚀boundary🚀' + 'B'.repeat(3999)
+    const emojiRes = processPostToolUsePayload(
+      {
+        tool_name: 'Bash',
+        tool_response: { stdout: emojiInput, stderr: '', interrupted: false, isImage: false }
+      },
+      { policyPath, toolLogsDir }
+    )
+    assert.ok(emojiRes)
+    const emojiOut = emojiRes.hookSpecificOutput.updatedToolOutput.stdout
+    assert.equal(Buffer.from(emojiOut, 'utf8').toString('utf8'), emojiOut)
+
+    // 2. NB2: String fallback path with high-density errors must NEVER inflate over original length
+    writePolicy(policyPath, { preset: 'aggressive', bashMaxOutputChars: 8000 })
+    const denseErrors =
+      'H'.repeat(2000) +
+      '\n' +
+      Array.from({ length: 18 }, (_, i) => `Error #${i}: failure details ${'e'.repeat(140)}`).join('\n') +
+      '\n' +
+      'T'.repeat(3800)
+    assert.ok(denseErrors.length > 8000 && denseErrors.length < 10000)
+    const denseRes = processPostToolUsePayload(
+      { tool_name: 'Bash', tool_response: denseErrors },
+      { policyPath, toolLogsDir }
+    )
+    if (denseRes !== null) {
+      assert.ok(
+        denseRes.hookSpecificOutput.updatedToolOutput.length < denseErrors.length,
+        `String fallback must shrink output (${denseRes.hookSpecificOutput.updatedToolOutput.length} vs ${denseErrors.length})`
+      )
+    }
+
+    // Custom small threshold (3000) with 5000-char string must shrink or pass through untouched
+    writePolicy(policyPath, { preset: 'aggressive', bashMaxOutputChars: 3000 })
+    const midStr = 'E'.repeat(5000)
+    const midRes = processPostToolUsePayload({ tool_name: 'Bash', tool_response: midStr }, { policyPath, toolLogsDir })
+    if (midRes !== null) {
+      assert.ok(midRes.hookSpecificOutput.updatedToolOutput.length < midStr.length)
+    }
+
+    // 3. NB1: Direct library call fail-open on dangling symlink and read-only (0500) log directory
+    const danglingLink = path.join(root, 'dangling-logs')
+    fs.symlinkSync(path.join(root, 'nonexistent-target'), danglingLink)
+    const symRes = processPostToolUsePayload(
+      { tool_name: 'Bash', tool_response: { stdout: 'X'.repeat(15000), stderr: '' } },
+      { policyPath, toolLogsDir: danglingLink }
+    )
+    assert.equal(symRes, null)
+
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const roDir = path.join(root, 'ro-logs')
+      fs.mkdirSync(roDir, { mode: 0o500 })
+      try {
+        const roRes = processPostToolUsePayload(
+          { tool_name: 'Bash', tool_response: { stdout: 'X'.repeat(15000), stderr: '' } },
+          { policyPath, toolLogsDir: roDir }
+        )
+        assert.equal(roRes, null)
+      } finally {
+        fs.chmodSync(roDir, 0o700)
+      }
+    }
+  })
 })

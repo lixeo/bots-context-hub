@@ -91,22 +91,24 @@ function isManagedHookEntry(entry: unknown): boolean {
   return isRecord(entry) && typeof entry.command === 'string' && entry.command.includes(TOOL_GUARD_SCRIPT_MARKER)
 }
 
-function countManagedHookEntries(settings: Record<string, unknown>): number {
+function getManagedHookCommands(settings: Record<string, unknown>): string[] {
   const hooks = isRecord(settings.hooks) ? settings.hooks : null
   const postToolUse = hooks && Array.isArray(hooks.PostToolUse) ? hooks.PostToolUse : []
-  let count = 0
+  const commands: string[] = []
   for (const group of postToolUse) {
     if (isManagedHookEntry(group)) {
-      count += 1
+      commands.push((group as { command: string }).command)
       continue
     }
     if (isRecord(group) && Array.isArray(group.hooks)) {
       for (const item of group.hooks) {
-        if (isManagedHookEntry(item)) count += 1
+        if (isManagedHookEntry(item)) {
+          commands.push((item as { command: string }).command)
+        }
       }
     }
   }
-  return count
+  return commands
 }
 
 function readClaudeSettingsForEdit(settingsPath: string): {
@@ -215,11 +217,16 @@ export function inspectToolGuardHookState(options?: ToolGuardInstallOptions): To
   const runtime = options?.nodeRuntime ?? resolveMcpNodeRuntime()
 
   const settings = readClaudeSettingsForEdit(settingsPath)
-  const hookEntryCount = settings.issue ? 0 : countManagedHookEntries(settings.data)
+  const hookCommands = settings.issue ? [] : getManagedHookCommands(settings.data)
+  const hookEntryCount = hookCommands.length
   const sourceText = readRegularFileText(sourcePath, 256 * 1024)
   const deployedText = readRegularFileText(deployedPath, 256 * 1024)
   const scriptDeployed = deployedText !== null
   const scriptUpToDate = Boolean(sourceText && deployedText && sha256Text(sourceText) === sha256Text(deployedText))
+  const expectedCommand = runtime.meetsRequirement ? buildToolGuardCommand(runtime, deployedPath) : null
+  const commandUpToDate = Boolean(
+    expectedCommand && hookCommands.length === 1 && hookCommands[0] === expectedCommand
+  )
 
   let issue = settings.issue
   if (!issue && !sourceText) issue = '插件内置裁剪脚本不可读'
@@ -229,6 +236,7 @@ export function inspectToolGuardHookState(options?: ToolGuardInstallOptions): To
     installed: hookEntryCount > 0 && scriptDeployed,
     scriptDeployed,
     scriptUpToDate,
+    commandUpToDate,
     hookEntryCount,
     settingsExists: settings.exists,
     settingsLabel: SETTINGS_LABEL,
@@ -306,7 +314,10 @@ export function previewToolGuardHookAction(
 
   const alreadyInTargetState =
     action === 'install'
-      ? hookState.installed && hookState.scriptUpToDate && hookState.hookEntryCount === 1
+      ? hookState.installed &&
+        hookState.scriptUpToDate &&
+        hookState.commandUpToDate === true &&
+        hookState.hookEntryCount === 1
       : hookState.hookEntryCount === 0
 
   const changes: string[] = []
@@ -318,6 +329,8 @@ export function previewToolGuardHookAction(
       changes.push(`向 ${SETTINGS_LABEL} 合并 Bash PostToolUse 裁剪项（保留全部既有配置与 Orca hooks）`)
     } else if (hookState.hookEntryCount > 1) {
       changes.push(`去重并刷新 ${SETTINGS_LABEL} 中的 Bash PostToolUse 裁剪项`)
+    } else if (hookState.commandUpToDate === false) {
+      changes.push(`更新 ${SETTINGS_LABEL} 中 Bash PostToolUse 钩子的 Node/脚本路径`)
     }
   } else if (hookState.hookEntryCount > 0) {
     changes.push(`仅从 ${SETTINGS_LABEL} 移除 tool-output-guard.mjs 项（保留全部既有配置与 Orca hooks）`)
@@ -368,9 +381,42 @@ export function previewToolGuardHookAction(
   }
 }
 
+function createPreviewStaleError(detail: string): Error & { code: 'conflict' } {
+  // Preserve Orca HostErrorCode 'conflict' while prefixing PREVIEW_STALE: to match skill-preview.ts contract.
+  return Object.assign(new Error(`PREVIEW_STALE: ${detail}`), { code: 'conflict' as const })
+}
+
+function assertSafeTargetDir(dir: string): void {
+  const existing = fs.lstatSync(dir, { throwIfNoEntry: false })
+  if (existing) {
+    if (existing.isSymbolicLink() || !existing.isDirectory()) {
+      throw Object.assign(new Error('目标目录为符号链接或非普通目录，已拒绝写入。'), { code: 'action_failed' })
+    }
+    return
+  }
+  const tmpRoot = path.resolve(os.tmpdir())
+  const homeRoot = path.resolve(os.homedir())
+  let cur = path.dirname(dir)
+  while (cur && cur !== path.dirname(cur) && cur !== tmpRoot && cur !== homeRoot) {
+    const parentStat = fs.lstatSync(cur, { throwIfNoEntry: false })
+    if (parentStat) {
+      if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+        throw Object.assign(new Error('目标父目录为符号链接或非普通目录，已拒绝写入。'), { code: 'action_failed' })
+      }
+      break
+    }
+    cur = path.dirname(cur)
+  }
+}
+
 function writeFileAtomic(filePath: string, content: string, mode: number): void {
   const dir = path.dirname(filePath)
+  assertSafeTargetDir(dir)
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const dirStat = fs.lstatSync(dir)
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw Object.assign(new Error('目标目录为符号链接或非普通目录，已拒绝写入。'), { code: 'action_failed' })
+  }
   const existing = fs.lstatSync(filePath, { throwIfNoEntry: false })
   if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
     throw Object.assign(new Error('目标路径为符号链接或非普通文件'), { code: 'action_failed' })
@@ -396,14 +442,14 @@ export function applyToolGuardHookAction(
 ): ToolGuardHookApplyResult {
   const planToken = typeof input?.planToken === 'string' ? input.planToken.trim() : ''
   if (!planToken || !activeGuardPlan || activeGuardPlan.token !== planToken) {
-    throw Object.assign(new Error('预览令牌无效或已失效，请重新预览。'), { code: 'conflict' })
+    throw createPreviewStaleError('预览令牌无效或已失效，请重新预览。')
   }
   const plan = activeGuardPlan
   activeGuardPlan = null
   const options = overrideOptions ?? plan.options
   const nowMs = options.now ? options.now() : Date.now()
   if (nowMs > plan.expiresAt) {
-    throw Object.assign(new Error('预览已过期，请重新预览。'), { code: 'conflict' })
+    throw createPreviewStaleError('预览已过期，请重新预览。')
   }
 
   const settingsPath = resolveClaudeSettingsPath(options)
@@ -412,9 +458,7 @@ export function applyToolGuardHookAction(
     throw Object.assign(new Error(settings.issue), { code: 'action_failed' })
   }
   if (sha256Text(settings.rawText) !== plan.settingsHash) {
-    throw Object.assign(new Error('Claude settings.json 在预览后发生变化，已中止写入，请重新预览。'), {
-      code: 'conflict'
-    })
+    throw createPreviewStaleError('Claude settings.json 在预览后发生变化，已中止写入，请重新预览。')
   }
 
   let scriptDeployed = false
@@ -438,6 +482,7 @@ export function applyToolGuardHookAction(
   let backupCreated = false
   if (settings.exists) {
     const backupDir = resolveBackupDir(options)
+    assertSafeTargetDir(backupDir)
     fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 })
     const backupName = `claude-settings-${Math.trunc(nowMs)}-${crypto.randomBytes(3).toString('hex')}.json`
     writeFileAtomic(path.join(backupDir, backupName), settings.rawText, 0o600)
