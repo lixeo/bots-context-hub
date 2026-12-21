@@ -501,7 +501,13 @@ test('detectCacheCollapseDays aggregates per day across project/model rows and i
       { day: '2026-02-30', model: 'sonnet', projectKey: 'p9', turnCount: 500, zeroCacheReadTurnCount: 500, cacheReadTokens: 10_000, cacheWriteTokens: 0, inputTokens: 0 },
       { day: 'bad-day', turnCount: 500, zeroCacheReadTurnCount: 500, cacheReadTokens: 10_000, cacheWriteTokens: 0, inputTokens: 0 },
       { day: '2026-12-21', model: 'sonnet', projectKey: 'p10', turnCount: -1, zeroCacheReadTurnCount: 10, cacheReadTokens: 10_000, cacheWriteTokens: 0, inputTokens: 0 },
-      { day: '2026-12-21', model: 'sonnet', projectKey: 'p11', turnCount: 200, zeroCacheReadTurnCount: 10, cacheReadTokens: 900_000, cacheWriteTokens: 0, inputTokens: 100_000 }
+      { day: '2026-12-21', model: 'sonnet', projectKey: 'p11', turnCount: 200, zeroCacheReadTurnCount: 10, cacheReadTokens: 900_000, cacheWriteTokens: 0, inputTokens: 100_000 },
+      { day: '2026-12-22', turnCount: 200, zeroCacheReadTurnCount: 0, cacheWriteTokens: 0, inputTokens: 1_000_000 },
+      { day: '2026-12-23', turnCount: 100, zeroCacheReadTurnCount: 0, cacheReadTokens: 900_000, cacheWriteTokens: 0, inputTokens: 100_000 },
+      { day: '2026-12-23', zeroCacheReadTurnCount: 500, cacheReadTokens: 0, cacheWriteTokens: 0, inputTokens: 0 },
+      { day: '2026-12-24', turnCount: 200, zeroCacheReadTurnCount: 0, cacheReadTokens: 900_000, inputTokens: 100_000 },
+      { day: '2026-12-25', turnCount: 200, zeroCacheReadTurnCount: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      { day: '2026-12-26', turnCount: 200, zeroCacheReadTurnCount: 100, cacheReadTokens: 900_000, cacheWriteTokens: 0 }
     ]
   }), 'utf8')
   assert.equal(CACHE_COLLAPSE_MIN_TURNS, 100)
@@ -525,6 +531,31 @@ test('detectCacheCollapseDays aggregates per day across project/model rows and i
   })
   assert.deepEqual(summary.cacheCollapseDays.map((d) => d.day), ['2026-12-15', '2026-12-17'])
   assert.ok(!JSON.stringify(summary).includes(root))
+})
+
+test('detectCacheCollapseDays supports legacy zero-count/alias fields and keeps newest tail rows within cap', () => {
+  const root = makeTempDir('bch-cache-compat-')
+  const orcaDir = path.join(root, 'orca')
+  fs.mkdirSync(orcaDir, { recursive: true })
+  const usagePath = path.join(orcaDir, 'orca-claude-usage.json')
+  fs.writeFileSync(usagePath, JSON.stringify({
+    dailyAggregates: [
+      { day: '2026-12-27', turnCount: 100, cacheReadTokens: 300_000, cacheWriteTokens: 0, inputTokens: 700_000 },
+      { day: '2026-12-28', turnCount: 100, zeroCacheReadTurnCount: 0, cachedInputTokens: 300_000, cacheWriteTokens: 0, inputTokens: 700_000 }
+    ]
+  }), 'utf8')
+  const compat = detectCacheCollapseDays(orcaDir)
+  assert.deepEqual(compat.map((d) => [d.day, d.cacheReadTokens, d.zeroCacheReadTurnCount]), [
+    ['2026-12-27', 300_000, 0],
+    ['2026-12-28', 300_000, 0]
+  ])
+  const rows = Array.from({ length: 5001 }, (_, i) => i === 5000
+    ? { day: '2026-12-31', turnCount: 100, zeroCacheReadTurnCount: 0, cacheReadTokens: 300_000, cacheWriteTokens: 0, inputTokens: 700_000 }
+    : { day: '2026-12-01', turnCount: 100, zeroCacheReadTurnCount: 0, cacheReadTokens: 900_000, cacheWriteTokens: 0, inputTokens: 100_000 })
+  fs.writeFileSync(usagePath, JSON.stringify({ dailyAggregates: rows }), 'utf8')
+  const tail = detectCacheCollapseDays(orcaDir, { maxUsageJsonBytes: 4 * 1024 * 1024 })
+  assert.deepEqual(tail.map((d) => d.day), ['2026-12-31'])
+  assert.ok(!JSON.stringify(tail).includes(root))
 })
 
 test('custom balanced policy largeWindowAutoCompactPct=28 injects 28 only for large-window models and deletion restores 35 default', () => {

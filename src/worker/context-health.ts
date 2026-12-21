@@ -120,13 +120,26 @@ function isValidDayString(day: unknown): day is string {
   return dt.getFullYear() === y && dt.getMonth() + 1 === m && dt.getDate() === d
 }
 
-function readDayCount(row: Record<string, unknown>, field: string): number | null {
+function readDayCount(
+  row: Record<string, unknown>,
+  field: string,
+  fallback?: number
+): number | null {
   const raw = row[field]
-  if (raw === undefined || raw === null) return 0
+  if (raw === undefined || raw === null) return fallback ?? null
   if (typeof raw !== 'number' && typeof raw !== 'string') return null
   if (typeof raw === 'string' && raw.trim() === '') return null
   const value = Number(raw)
   return Number.isFinite(value) && value >= 0 ? value : null
+}
+
+function readAliasedDayCount(
+  row: Record<string, unknown>,
+  field: string,
+  alias: string
+): number | null {
+  if (row[field] !== undefined && row[field] !== null) return readDayCount(row, field)
+  return readDayCount(row, alias)
 }
 
 export function scanSessionInflation(
@@ -291,15 +304,17 @@ export function detectCacheCollapseDays(
     { turnCount: number; zeroCacheReadTurnCount: number; cacheReadTokens: number; cacheWriteTokens: number; inputTokens: number }
   >()
   const rows = claudeDoc.dailyAggregates
-  for (let i = 0; i < rows.length && i < MAX_DAILY_AGGREGATE_ROWS; i += 1) {
+  // Keep the newest tail rows within the cap; dailyAggregates is ordered by ascending day.
+  const start = Math.max(0, rows.length - MAX_DAILY_AGGREGATE_ROWS)
+  for (let i = start; i < rows.length; i += 1) {
     const row = rows[i]
     if (!isRecord(row)) continue
     const rawDay = row.day
     if (!isValidDayString(rawDay)) continue
     const day = rawDay.trim()
     const turnCount = readDayCount(row, 'turnCount')
-    const zeroCacheReadTurnCount = readDayCount(row, 'zeroCacheReadTurnCount')
-    const cacheReadTokens = readDayCount(row, 'cacheReadTokens')
+    const zeroCacheReadTurnCount = readDayCount(row, 'zeroCacheReadTurnCount', 0)
+    const cacheReadTokens = readAliasedDayCount(row, 'cacheReadTokens', 'cachedInputTokens')
     const cacheWriteTokens = readDayCount(row, 'cacheWriteTokens')
     const inputTokens = readDayCount(row, 'inputTokens')
     if (
