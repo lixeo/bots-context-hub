@@ -8,6 +8,7 @@ import {
   CodeView,
   Collapsible,
   EmptyState,
+  Input,
   KeyValue,
   List,
   ListItem,
@@ -25,11 +26,16 @@ import { formatCompactNumber, formatNumber } from '../format'
 import {
   handleEntriesNextPage,
   handleEntriesPrevPage,
+  handleHandleInputChange,
   handleNextPage,
+  handleOpenHandle,
   handlePrevPage,
   handleScopeChange,
+  handleSearchInputChange,
+  handleSearchSubmit,
   handleSelectEntry,
   handleSelectSection,
+  HUB_SEARCH_LIMIT,
   loadEntryDetail,
   loadHubOverview
 } from '../hub-actions'
@@ -46,7 +52,13 @@ import {
   groupsOverviewAtom,
   handleBoxOpen,
   hubError,
+  hubHandleError,
+  hubHandleInput,
   hubLoading,
+  hubSearchError,
+  hubSearchLoading,
+  hubSearchQuery,
+  hubSearchResult,
   isSectionOpen,
   overviewAtom,
   pageHistory,
@@ -77,6 +89,12 @@ export function renderHubTab() {
   const sectionVal = read(selectedSection)
   const hist = read(pageHistory)
   const entryHist = read(entryOffsetStack)
+  const handleValue = read(hubHandleInput)
+  const handleErr = read(hubHandleError)
+  const searchQuery = read(hubSearchQuery)
+  const searchLoading = read(hubSearchLoading)
+  const searchErr = read(hubSearchError)
+  const searchResult = read(hubSearchResult)
 
   const validOverview =
     overview &&
@@ -85,12 +103,10 @@ export function renderHubTab() {
       ? overview
       : null
 
-  const validDetail =
-    detail &&
-    detail.handle === currentHandle &&
-    (scopeName === null || detail.scope === scopeName)
-      ? detail
-      : null
+  const validDetail = detail && detail.handle === currentHandle ? detail : null
+  const validSearchResult =
+    searchResult && searchResult.query === searchQuery.trim() ? searchResult : null
+  const searchHits = validSearchResult ? validSearchResult.hits.slice(0, HUB_SEARCH_LIMIT) : []
 
   const showEntriesPagination = Boolean(
     validOverview && (validOverview.entriesHasMore || validOverview.entriesOffset > 0 || entryHist.length > 1)
@@ -200,6 +216,100 @@ export function renderHubTab() {
               ) : null}
             </CompactSection>
           ) : null}
+
+          <CompactSection title="句柄直达">
+            <Stack gap="xs">
+              <Row gap="xs" align="center">
+                <Box grow minWidth={0}>
+                  <Input
+                    label="ctx:// handle"
+                    labelHidden
+                    placeholder="粘贴 ctx:// handle"
+                    value={handleValue}
+                    onChange={handleHandleInputChange}
+                    onSubmit={(val) => handleOpenHandle(val)}
+                  />
+                </Box>
+                <Box shrink={false}>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={!handleValue.trim()}
+                    onPress={() => handleOpenHandle(read(hubHandleInput))}
+                  >
+                    打开
+                  </Button>
+                </Box>
+              </Row>
+              {handleErr ? (
+                <Callout tone="danger" title="句柄无法打开">
+                  <Text size="xs">{handleErr}</Text>
+                </Callout>
+              ) : null}
+            </Stack>
+          </CompactSection>
+
+          <CompactSection title="全文搜索">
+            <Stack gap="xs">
+              <Row gap="xs" align="center">
+                <Box grow minWidth={0}>
+                  <Input
+                    label="搜索知识"
+                    labelHidden
+                    type="search"
+                    placeholder="搜索标题/正文/句柄"
+                    value={searchQuery}
+                    onChange={handleSearchInputChange}
+                    onSubmit={(val) => handleSearchSubmit(val)}
+                  />
+                </Box>
+                <Box shrink={false}>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={!searchQuery.trim() || searchLoading}
+                    onPress={() => handleSearchSubmit(read(hubSearchQuery))}
+                  >
+                    搜索
+                  </Button>
+                </Box>
+              </Row>
+              {searchLoading ? (
+                <Row gap="xs" align="center">
+                  <Spinner label="搜索知识" />
+                  <Text muted size="xs">搜索中...</Text>
+                </Row>
+              ) : null}
+              {searchErr ? (
+                <Callout tone="warning" title="搜索不可用">
+                  <Text size="xs">{searchErr}</Text>
+                </Callout>
+              ) : null}
+              {validSearchResult ? (
+                searchHits.length > 0 ? (
+                  <Stack gap="xs">
+                    <List label="搜索结果">
+                      {searchHits.map((hit) => (
+                        <ListItem
+                          key={hit.handle}
+                          icon="search"
+                          title={truncateText(hit.title || hit.handle, 40, hit.handle)}
+                          description={truncateText(hit.snippet, 64)}
+                          current={hit.handle === currentHandle}
+                          onPress={() => handleSelectEntry(hit.handle)}
+                        />
+                      ))}
+                    </List>
+                    <Text muted size="xs">
+                      {`命中 ${searchHits.length}/${validSearchResult.total_count}${validSearchResult.has_more ? ' · 可缩小范围' : ''}`}
+                    </Text>
+                  </Stack>
+                ) : (
+                  <Text muted size="xs">未找到匹配条目</Text>
+                )
+              ) : null}
+            </Stack>
+          </CompactSection>
 
           <KpiGrid
             items={[

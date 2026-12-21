@@ -1,7 +1,7 @@
 // Worker RPC handler registration using shared RPC_ACTIONS wire constants.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { RPC_ACTIONS } from '../rpc-actions'
-import { buildHubOverview, readHubEntryDetail } from './hub-overview'
+import { buildHubOverview, readHubEntryDetail, searchHubEntries } from './hub-overview'
 import { buildGroupsOverview } from './groups'
 import { confirmGroupApplyAction, invalidateGroupPlanToken, previewGroupApplyAction } from './group-apply'
 import { buildUsageMetrics } from './usage'
@@ -46,6 +46,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle(RPC_ACTIONS.GROUPS_APPLY_CONFIRM, async (input) => confirmGroupApplyAction(input))
   orca.panels.handle(RPC_ACTIONS.HUB_OVERVIEW, async (input) => buildHubOverview(input))
   orca.panels.handle(RPC_ACTIONS.HUB_ENTRY_DETAIL, async (input) => readHubEntryDetail(input))
+  orca.panels.handle(RPC_ACTIONS.HUB_SEARCH, async (input) => searchHubEntries(input))
   orca.panels.handle(RPC_ACTIONS.METRICS_USAGE, async () => buildUsageMetrics())
   orca.panels.handle(RPC_ACTIONS.GUARD_STATUS, async () => buildContextGuardStatus())
   orca.panels.handle(RPC_ACTIONS.GUARD_SET_POLICY, async (input) => setContextGuardPolicyAction(input))

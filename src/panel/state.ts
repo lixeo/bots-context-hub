@@ -10,6 +10,7 @@ import type {
   GroupsOverview,
   HubEntryDetail,
   HubOverview,
+  HubSearchResult,
   LocalCommandRequest,
   SkillArchivePreview,
   SkillClearProjectionPreview,
@@ -112,6 +113,12 @@ export const hubLoading = atom<boolean>(true)
 export const detailLoading = atom<boolean>(false)
 export const hubError = atom<string | null>(null)
 export const detailError = atom<string | null>(null)
+export const hubHandleInput = atom<string>('')
+export const hubHandleError = atom<string | null>(null)
+export const hubSearchQuery = atom<string>('')
+export const hubSearchLoading = atom<boolean>(false)
+export const hubSearchError = atom<string | null>(null)
+export const hubSearchResult = atom<HubSearchResult | null>(null)
 
 export const usageLoading = atom<boolean>(true)
 export const usageError = atom<string | null>(null)

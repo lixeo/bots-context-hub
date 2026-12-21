@@ -36,7 +36,8 @@ export {
 
 export {
   buildHubOverview,
-  readHubEntryDetail
+  readHubEntryDetail,
+  searchHubEntries
 } from './worker/hub-overview'
 
 export {

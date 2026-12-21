@@ -5,12 +5,59 @@ import path from 'node:path'
 import {
   formatHandle,
   openStore,
+  parseHandle,
   parseMarkdownSections,
   resolveDbPath,
   type ContextHubStore
 } from '../../mcp/store.mjs'
-import type { HubEntryDetail, HubOverview, Phase1ContextFile } from '../protocol'
+import {
+  HUB_SEARCH_QUERY_EMPTY_MESSAGE,
+  validateHubHandleParts,
+  validateHubSearchQueryInput
+} from '../hub-input'
+import type { HubEntryDetail, HubOverview, HubSearchResult, Phase1ContextFile } from '../protocol'
 import { resolveBotsDir } from '../plugin-paths'
+
+const HUB_SEARCH_DEFAULT_LIMIT = 20
+const HUB_SEARCH_MAX_LIMIT = 20
+
+function hubError(message: string, code: string): Error {
+  const err = new Error(message) as Error & { code?: string }
+  err.code = code
+  return err
+}
+
+function errorCode(err: unknown): string {
+  return err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+    ? (err as { code: string }).code
+    : ''
+}
+
+function normalizeWorkerHandle(raw: unknown): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : ''
+  if (!trimmed) throw hubError('请输入 ctx://<scope>/<key> 句柄。', 'INVALID_HANDLE')
+  let parsed: { scope: string; key: string }
+  try {
+    parsed = parseHandle(trimmed)
+  } catch {
+    throw hubError('句柄格式无效：应为 ctx://<scope>/<key>。', 'INVALID_HANDLE')
+  }
+  const problem = validateHubHandleParts(trimmed, parsed.scope, parsed.key)
+  if (problem) throw hubError(problem, 'INVALID_HANDLE')
+  return `ctx://${parsed.scope}/${parsed.key}`
+}
+
+function sanitizeHubReadError(err: unknown): Error {
+  const code = errorCode(err)
+  if (code === 'NOT_FOUND') return hubError('未找到该条目，请检查 handle 是否正确。', code)
+  if (code === 'INVALID_PARAMS') return hubError('句柄或读取参数无效。', code)
+  if (code === 'SECTION_NOT_FOUND') return hubError('未找到指定章节。', code)
+  if (code === 'BUDGET_TOO_SMALL') return hubError('读取预算不足。', code)
+  if (code === 'READ_FAILED' || code === 'INVALID_HANDLE' || code === 'SEARCH_FAILED') {
+    return hubError('读取条目失败，请稍后重试。', code)
+  }
+  return hubError('读取只读快照失败或条目不可用，请稍后重试。', code || 'HUB_READ_FAILED')
+}
 
 function extractMarkdownTitle(filePath: string, fallback: string): string {
   try {
@@ -144,25 +191,63 @@ export function readHubEntryDetail(params: {
   offset?: number
   max_chars?: number
 }): HubEntryDetail {
+  const handle = normalizeWorkerHandle(params?.handle)
   const store = openStore({ dbPath: resolveDbPath(), readonly: true })
   try {
     try {
-      return store.getEntry(params)
+      return store.getEntry({ ...params, handle })
     } catch (err) {
-      const code =
-        err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
-          ? (err as { code: string }).code
-          : ''
-      if (params.section !== undefined && code === 'SECTION_NOT_FOUND') {
-        const fallback = store.getEntry({
-          handle: params.handle,
-          offset: 0,
-          max_chars: params.max_chars
-        })
-        return { ...fallback, section_fallback: true }
+      const code = errorCode(err)
+      if (params?.section !== undefined && code === 'SECTION_NOT_FOUND') {
+        try {
+          const fallback = store.getEntry({ handle, offset: 0, max_chars: params.max_chars })
+          return { ...fallback, section_fallback: true }
+        } catch (fallbackErr) {
+          throw sanitizeHubReadError(fallbackErr)
+        }
       }
-      throw err
+      throw sanitizeHubReadError(err)
     }
+  } finally {
+    store.close()
+  }
+}
+
+export function searchHubEntries(params?: {
+  query?: unknown
+  scope?: unknown
+  limit?: unknown
+  offset?: unknown
+}): HubSearchResult {
+  const validated = validateHubSearchQueryInput(params?.query)
+  if (!validated.ok) throw hubError(validated.message, 'INVALID_PARAMS')
+  if (!validated.query) throw hubError(HUB_SEARCH_QUERY_EMPTY_MESSAGE, 'INVALID_PARAMS')
+
+  const requestedLimit = params?.limit
+  const limit =
+    typeof requestedLimit === 'number' && Number.isSafeInteger(requestedLimit) && requestedLimit >= 1
+      ? Math.min(HUB_SEARCH_MAX_LIMIT, requestedLimit)
+      : HUB_SEARCH_DEFAULT_LIMIT
+  const requestedOffset = params?.offset
+  const offset =
+    typeof requestedOffset === 'number' && Number.isSafeInteger(requestedOffset) && requestedOffset >= 0
+      ? requestedOffset
+      : 0
+  const scope = typeof params?.scope === 'string' && params.scope.trim() ? params.scope.trim() : undefined
+  const searchArgs: { query: string; scope?: string; limit: number; offset: number } = {
+    query: validated.query,
+    limit,
+    offset
+  }
+  if (scope) searchArgs.scope = scope
+
+  const store = openStore({ dbPath: resolveDbPath(), readonly: true })
+  try {
+    return store.searchEntries(searchArgs) as HubSearchResult
+  } catch (err) {
+    const code = errorCode(err)
+    if (code === 'INVALID_PARAMS') throw hubError('搜索参数无效。', code)
+    throw hubError('搜索不可用：读取只读快照失败，请稍后重试。', code || 'SEARCH_FAILED')
   } finally {
     store.close()
   }

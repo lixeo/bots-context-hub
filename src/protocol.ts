@@ -143,6 +143,30 @@ export interface HubEntryDetail {
   updated_at: number
 }
 
+export interface HubSearchHit {
+  handle: string
+  scope: string
+  key: string
+  title: string
+  matched_section: { index: number; heading: string } | null
+  snippet: string
+  char_count: number
+  updated_at: number
+}
+
+export interface HubSearchResult {
+  query: string
+  scope: string | null
+  mode: 'hybrid' | 'literal' | 'fts5' | 'empty'
+  count: number
+  total_count: number
+  offset: number
+  has_more: boolean
+  next_offset: number | null
+  truncated_by_budget: boolean
+  hits: HubSearchHit[]
+}
+
 export interface ProviderUsageSummary {
   provider: 'claude' | 'codex' | 'opencode'
   available: boolean
@@ -656,6 +680,10 @@ declare module 'orca' {
     'hub.entryDetail': {
       input: { handle: string; section?: number | string; offset?: number; max_chars?: number }
       output: HubEntryDetail
+    }
+    'hub.search': {
+      input: { query: string; scope?: string; limit?: number; offset?: number }
+      output: HubSearchResult
     }
     'metrics.usage': { output: UsageMetrics }
     'compliance.audit': { input: { refresh?: boolean } | undefined; output: ComplianceAudit }
