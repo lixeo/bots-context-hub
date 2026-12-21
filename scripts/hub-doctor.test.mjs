@@ -117,8 +117,16 @@ test('clean fixture: all checks ok, exit 0, contract fields present and no conte
   }
   assert.equal(findCheck(report, 'fts_smoke').details.matches > 0, true)
   assert.equal(findCheck(report, 'ssot_caps').details.scopes[0].scope, 'clean-scope')
+  const storageMeta = findCheck(report, 'storage_meta').details
+  assert.equal(storageMeta.acl_checked, false)
   if (process.platform !== 'win32') {
-    assert.equal(findCheck(report, 'storage_meta').details.files.find((f) => f.name === 'hub.sqlite').mode, '600')
+    assert.equal(storageMeta.permission_check, 'posix_mode_bits')
+    assert.equal(storageMeta.files.find((f) => f.name === 'hub.sqlite').mode, '600')
+  } else {
+    assert.equal(storageMeta.permission_check, 'skipped_windows_acl')
+    assert.equal(storageMeta.permission_checked, false)
+    assert.equal(storageMeta.files.find((f) => f.name === 'hub.sqlite').mode, null)
+    assert.deepEqual(storageMeta.unsafe_permissions, [])
   }
   assert.equal(exitCodeForReport(report), 0)
   const json = JSON.stringify(report)
@@ -302,11 +310,21 @@ test('permissions 644 warn, missing backups warn, backup sha mismatch/stale warn
   const fx = makeFixture(t, { mode: 0o644, backups: false })
   let report = runHubDoctor({ dbPath: fx.dbPath, backupsDir: fx.backupsDir, now: NOW })
   const meta = findCheck(report, 'storage_meta')
-  assert.equal(meta.severity, 'warn')
-  assert.equal(meta.code, 'STORAGE_PERMISSIONS_WIDE')
-  assert.ok(meta.details.unsafe_permissions.includes('hub.sqlite'))
   if (process.platform !== 'win32') {
+    assert.equal(meta.severity, 'warn')
+    assert.equal(meta.code, 'STORAGE_PERMISSIONS_WIDE')
+    assert.ok(meta.details.unsafe_permissions.includes('hub.sqlite'))
+    assert.equal(meta.details.permission_check, 'posix_mode_bits')
     assert.equal(meta.details.files.find((f) => f.name === 'hub.sqlite').mode, '644')
+  } else {
+    // Windows stat.mode is synthesized (0666/0444), so POSIX permission checks are skipped and documented.
+    assert.equal(meta.severity, 'ok')
+    assert.equal(meta.code, 'STORAGE_META_OK')
+    assert.equal(meta.details.permission_check, 'skipped_windows_acl')
+    assert.equal(meta.details.permission_checked, false)
+    assert.equal(meta.details.acl_checked, false)
+    assert.deepEqual(meta.details.unsafe_permissions, [])
+    assert.equal(meta.details.files.find((f) => f.name === 'hub.sqlite').mode, null)
   }
   const backups = findCheck(report, 'backups')
   assert.equal(backups.severity, 'warn')

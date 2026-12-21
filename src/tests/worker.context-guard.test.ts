@@ -702,7 +702,7 @@ test('Stage 2 B3, NB5 & NB6: rejects symlink backupDir/parent dirs, detects Node
   const outsideTarget = path.join(root, 'outside-target')
   const symlinkBackupDir = path.join(root, 'backup-symlink')
   fs.mkdirSync(outsideTarget, { recursive: true })
-  fs.symlinkSync(outsideTarget, symlinkBackupDir)
+  fs.symlinkSync(outsideTarget, symlinkBackupDir, process.platform === 'win32' ? 'junction' : 'dir')
   fs.writeFileSync(claudeSettingsPath, JSON.stringify({ theme: 'dark' }), 'utf8')
 
   const baseOpts = {

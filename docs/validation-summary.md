@@ -22,7 +22,23 @@
 | `orca plugin validate . --json` | **exit 0，`valid: true`** | 清单 v2 校验（`version: 0.10.0`、`engines.orca: ">=1.4.248"`、`license: "MIT"`、`capabilities: []`、`statusBarItems`、`hooks: [agent.launch.before]`） |
 | `orca plugin test . --json` | **全绿（0 fail, 0 skipped）** | `mcp/*.test.mjs`（含 `tool-output-guard.test.mjs`）+ `scripts/*.test.mjs` + `src/tests/worker.*.test.ts`（含 `worker.context-guard.test.ts`）+ `src/tests/panel.*.test.tsx`（含 `panel.v070.test.tsx`） |
 | `orca plugin check . --json` | **`ok: true`，3/3，0 issues / 0 warnings** | 侧边栏面板 `loaded` / `empty` / `error` 三态场景渲染检查 |
-| `orca plugin types .` + `tsc --noEmit` | **0 errors** | 严格 TypeScript 类型检查 |
+| `orca plugin types .` + `tsc --noEmit` | **0 errors（项目代码；见下方 Windows 记录）** | 严格 TypeScript 类型检查 |
+
+### Windows 11 适配与验收记录（2026-12-21，Windows 11 Pro for Workstations 10.0.26300 / Node v24.16.0 / Orca 1.4.316）
+
+- **基线复现**：干净克隆在 Windows 上运行门禁共有 21 项失败（`orca plugin test . --json` 基线 21 fail；其中 `node --test --test-timeout=15000 mcp/*.test.mjs scripts/*.test.mjs` 18 fail）。根因与修复：
+  1. **快照临时目录残留（`mcp/cli.test.mjs` 12 项 + `worker.usage.test.ts` 1 项）**：原 `resolveSnapshotTempParent` 在 `win32` 下把临时目录放到 `<BOTS_CONTEXT_HUB_HOME 或 db 所在目录>/.tmp-snapshots`，且关闭快照只删 `context-hub-read-*`，导致源目录列表变化、未存在的 `BOTS_CONTEXT_HUB_HOME` 被创建。现 Windows 落于 `%TEMP%\.tmp-snapshots`（仅当 `BOTS_CONTEXT_HUB_HOME` 已存在时使用其下 `.tmp-snapshots`），关闭快照后回收空 `.tmp-snapshots` 父目录；`ENOENT` 竞态重试且缺失临时基目录仍映射 `SNAPSHOT_IO_ERROR`。
+  2. **`hub-doctor` `storage_meta` 权限误报（3 项）**：Windows `stat.mode` 为合成 0666/0444 位，不能代表 POSIX 权限或 ACL。Windows 下跳过该子判断并在报告中标记 `permission_check: "skipped_windows_acl"`、`permission_checked: false`、`acl_checked: false`、`mode: null`、`unsafe_permissions: []`；POSIX 下 644 过宽告警仍保持有效。
+  3. **测试 symlink 创建 EPERM（3 项）**：`worker.context-guard.test.ts` 目录符号链接在 Windows 改用 `junction`；`worker.orca-db.test.ts` 优先尝试文件符号链接，无特权时回退目录 `junction` 验证 reparse 拒绝；`mcp/tool-output-guard.test.mjs` 悬空 symlink 在无特权时跳过该 symlink 子断言并以普通文件日志路径继续验证 fail-open。
+  4. **`hub-backup` 并发写入 `DB_UNSTABLE`（1 项）**：并发 writer 每 2ms 提交时，Windows 快照校验窗口内 WAL 频繁变化，原 8 次固定重试在 writer 结束前耗尽。`backupDatabase` 改为在 8s 预算内抖动退避重试 `DB_UNSTABLE` / `SNAPSHOT_BUSY`，源 DB/WAL/shm 保持只读不变。
+- **Windows 门禁实测结果**：
+  - `node scripts/check-structure.mjs --json`：**exit 0，0 violations**（131 files，最大 772 行）。
+  - `node --test --test-timeout=15000 mcp/*.test.mjs scripts/*.test.mjs`：**scripts 22 pass + mcp 64 pass（合计 86 pass）/ 0 fail / 0 skipped**（连续 3 轮全绿）。
+  - `orca plugin validate . --json`：**exit 0，`ok: true` / `valid: true`**（manifest 保持 `execution: "trusted-worker"`、`capabilities: []`）。
+  - `orca plugin test . --json`：**exit 0，144 pass / 0 fail / 0 skipped**（30 个测试文件）。
+  - `orca plugin check . --json`：**exit 0，`ok: true`，3 个面板场景（loaded / empty / error）0 issues / 0 panel warnings**。
+  - `orca plugin types .`：**exit 0**，生成 `.orca/types` 类型；本机无独立 `tsc`/`@types/node`，零依赖仓库仅有 Orca 生成类型时 `tsc --noEmit` 因缺少 Node 环境类型沿用基线 TS2591/TS2503；在 Orca 候选环境提供 `@types/node 24.19.2` 并使用 `skipLibCheck` 时项目代码 **0 errors**。
+- **未覆盖边界**：Windows 上未做 NTFS ACL 实际权限校验（`storage_meta` 已显式标注跳过）；无 symlink 特权的 Windows 主机未实际创建文件/悬空 symlink（仅覆盖 junction 或按平台跳过子断言）；8s 并发重试为有界等待，持续高频写入超过预算仍会返回 `DB_UNSTABLE`。
 
 ---
 

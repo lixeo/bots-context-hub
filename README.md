@@ -5,7 +5,7 @@
 - **L1（群聊表达纪律）**：面向用户的低噪群聊硬闸门（角色字数硬预算 200/150/80/`NO_REPLY` + 四项发送前自检 + 先落盘后发句柄 + 句柄/链接格式规范 M1–M5：`ctx://` 只作纯文本或行内代码、绑定事项用原生 item 链接）、受管投影通用协作 Skill（[SKILL.md](skills/bots-group-context-discipline/SKILL.md)）与可选 `SOUL.md` 条款（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
 - **L2（会话与缓存护航）**：Prompt Cache 护航、`host-idle-compaction`、里程碑 `/compact` 与全局 Skills 瘦身（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
 - **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（8 个固定顺序工具：6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.10.0**（运行时源头护栏 `agent.launch.before` 与可选 Claude `PostToolUse` Bash 大输出外置裁剪 + `ctx_get` 智能按段防灌入 + 上下文效率与缓存健康诊断（metricBasis 口径区分、按日缓存坍塌告警与自定义大窗口压缩阈值）+ 面向 280px 窄侧栏的紧凑 Box 与 2×2 KPI 视觉层次 + 默认「群组」首屏与整组规则对齐 + 按 Bot/Group 精确 Token 归因 + 稳定自动升级 Shim + Keep-Warm 状态栏自检 + 知识 Tab 粘贴 `ctx://` handle 直达与全文搜索），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
-- **v0.10.0（当前）**：F1+F2a 集成发布——F1：插件「知识」Tab 新增粘贴 `ctx://` handle 直达（校验、Enter/打开、只读详情/章节/2400 字符分页/复制句柄/元信息）与只读全文搜索（CJK/英文/句柄、300ms 防抖、结果≤20、点击打开、安全错误降级）；F2a：群消息句柄/链接格式规范 M1–M5（`ctx://` 只作纯文本或行内代码、绑定事项用原生 item 链接、1 证据句柄 + 1 绑定 item 链接预算豁免、模板反引号修复）与配套协议技能 2.2.0 规范引用，并同步 README/手册/技能文档；本版本不扩展 MCP 8 工具、CLI 6 白名单或 schema。
+- **v0.10.0（当前）**：F1+F2a 集成发布——F1：插件「知识」Tab 新增粘贴 `ctx://` handle 直达（校验、Enter/打开、只读详情/章节/2400 字符分页/复制句柄/元信息）与只读全文搜索（CJK/英文/句柄、300ms 防抖、结果≤20、点击打开、安全错误降级）；既有条目列表按 `updated_at` 倒序展示最近更新条目（不新增独立「最近条目」区块）；F2a：群消息句柄/链接格式规范 M1–M5（`ctx://` 只作纯文本或行内代码、绑定事项用原生 item 链接、1 证据句柄 + 1 绑定 item 链接预算豁免、模板反引号修复）与配套协议技能 2.2.0 规范引用（orca-bots-group 仓库同步更新，运行态投影另立 F2b），并同步 README/手册/技能文档；本版本不扩展 MCP 8 工具、CLI 6 白名单或 schema。
 - **v0.9.0**：D2 Hub 一致性与备份治理——新增只读 `scripts/hub-doctor.mjs`（`integrity` / `fts_drift` / `fts_smoke` / `authors` / `ssot_caps` / `storage_meta` / `backups` 7 项检查，支持 `--deep` 私有副本 FTS integrity-check，退出码 0/1/2）与 `backupDatabase` / `scripts/hub-backup.mjs`（快照 `VACUUM INTO` 单文件备份、0600 + `.sha256` 侧车、默认保留最近 7 份）；运行态记录：hub 文件权限收紧至 0600，并以单事务补插缺失 FTS 行 / 清理孤儿行（不改 schema / SSOT，不扩展 MCP 8 工具或 CLI 6 白名单）。
 - **v0.8.0**：D1+D4 上下文健康与成本治理——`metricBasis` 区分单回合峰值 / 会话均值 / 混合 / 无样本，`MetricsTab` 新增按日缓存坍塌告警 Callout，并支持策略文件自定义 `largeWindowAutoCompactPct`（代码默认仍为 35）。
 
@@ -19,6 +19,11 @@
 - **Orca >= 1.4.248**（支持 `statusBarItems` Keep-Warm 自检、加载侧边栏插件与运行 `orca plugin` 门禁命令）。
 - **跨平台 SQLite 只读快照**：默认 WAL 与非 WAL（5 种回滚日志模式）均使用内置 `node:sqlite` 完成隔离快照读取，无需 `/usr/bin/python3`，支持 Linux / macOS / Windows。
 - **Skill 治理写操作**：采用跨文件系统可移植的原子 `mkdir` 锁目录；独占目录发布须在同一卷内完成，Windows 目录别名统一使用 `junction`（无需 Developer Mode 或 PowerShell 探测）。不支持稳定 inode（`ino === 0`）的卷在只读盘点中显式标为 `UNSUPPORTED_FILESYSTEM`，写操作安全拦截。
+- **Windows 11 适配与验收（Node 24.16.0 / Orca 1.4.316）**：
+  - 只读快照临时目录在 Windows 落于用户私有 `%TEMP%\.tmp-snapshots`（若 `BOTS_CONTEXT_HUB_HOME` 已存在则使用其 `.tmp-snapshots`），关闭快照时清理 `context-hub-read-*` 子目录并在父目录为空时回收 `.tmp-snapshots`，不在源数据库目录创建临时目录；
+  - `hub-doctor` 的 `storage_meta` 不再把 Windows 合成的 `stat.mode` 位（0666/0444）当作 POSIX 权限判断，报告显式记录 `permission_check: "skipped_windows_acl"`、`permission_checked: false`、`acl_checked: false`，POSIX 下 644 过宽告警保持有效；
+  - `backupDatabase` 在并发写入造成 `DB_UNSTABLE` / `SNAPSHOT_BUSY` 时在 8s 预算内抖动重试只读快照获取，不修改源 DB / WAL / `-shm`；
+  - 无 Windows symlink 特权时，目录符号链接测试改用 `junction`，无法创建 reparse/文件 symlink 的子断言按平台跳过并用只读的非目录路径继续验证 fail-open。
 
 ---
 
@@ -99,7 +104,7 @@ bots-context-hub/                # 独立公开仓库根（github.com/lixeo/bots
 
 用 `-h` 或 `--help` 查看参数。成功时查询结果为 JSON，失败时退出码非零并在 stderr 返回结构化错误（包含动作化诊断：候选句柄、章节目录与参数范围提示）。两个技能命令不打开 SQLite。父子进程如使用自定义库或 Vault，应使用相同的路径配置。
 
-CLI、Tab 1 和 L3 的 SQLite 只读连接只打开私有临时快照（Windows 落于用户私有目录，关闭连接即清理）。主库与 WAL 文件合计上限为 256 MiB。WAL 与 5 种非 WAL 回滚日志模式均通过 Node 24+ 子进程内置 `node:sqlite` 执行 `VACUUM INTO` 完成跨平台隔离快照，不依赖 `/usr/bin/python3`。若运行时缺少 `node:sqlite` 返回 `SNAPSHOT_UNSUPPORTED`；临时目录不可写或磁盘 I/O 失败返回 `SNAPSHOT_IO_ERROR`。文件变化或锁冲突时最多尝试三次，遇到 `ROLLBACK_JOURNAL_ACTIVE` 或 `SNAPSHOT_BUSY` 请等待写事务结束后重试。
+CLI、Tab 1 和 L3 的 SQLite 只读连接只打开私有临时快照（Windows 落于用户私有 `%TEMP%\.tmp-snapshots`；若 `BOTS_CONTEXT_HUB_HOME` 已存在则落于其 `.tmp-snapshots`；关闭连接即清理临时子目录并在空目录时回收 `.tmp-snapshots`）。主库与 WAL 文件合计上限为 256 MiB。WAL 与 5 种非 WAL 回滚日志模式均通过 Node 24+ 子进程内置 `node:sqlite` 执行 `VACUUM INTO` 完成跨平台隔离快照，不依赖 `/usr/bin/python3`。若运行时缺少 `node:sqlite` 返回 `SNAPSHOT_UNSUPPORTED`；临时目录不可写或磁盘 I/O 失败返回 `SNAPSHOT_IO_ERROR`。文件变化或锁冲突时最多尝试三次；`backupDatabase` 在并发写入期间对 `DB_UNSTABLE` / `SNAPSHOT_BUSY` 在 8s 预算内抖动重试。遇到 `ROLLBACK_JOURNAL_ACTIVE` 或 `SNAPSHOT_BUSY` 请等待写事务结束后重试。
 
 ### 1. MCP 工具（`mcp/server.mjs`）
 

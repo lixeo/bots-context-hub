@@ -94,12 +94,36 @@ test('openReadonlyOrcaDb: large clean non-WAL DB uses immutable URI read-only op
   assert.ok(capWarnings.some((w) => /安全上限/.test(w)))
   assert.ok(!JSON.stringify(capWarnings).includes(root))
 
-  // Symlinked DB path is strictly refused with sanitized warning
+  // Symlinked DB path is strictly refused with sanitized warning.
+  // On Windows without symlink privilege, a directory junction (also a reparse point) is refused the same way.
   const symPath = path.join(root, 'link.db')
-  fs.symlinkSync(dbPath, symPath)
-  const symWarnings: string[] = []
-  const symDb = openReadonlyOrcaDb(symPath, 'link.db', symWarnings, { maxSnapshotBytes: 1024 })
-  assert.equal(symDb, null)
-  assert.ok(symWarnings.some((w) => /符号链接/.test(w)))
-  assert.ok(!JSON.stringify(symWarnings).includes(root))
+  let symlinkPathAvailable = true
+  try {
+    fs.symlinkSync(dbPath, symPath)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code ?? ''
+    if (process.platform === 'win32' && ['EPERM', 'EACCES', 'ENOTSUP', 'ENOSYS'].includes(code)) {
+      const junctionTarget = path.join(root, 'link-target')
+      fs.mkdirSync(junctionTarget, { recursive: true })
+      try {
+        fs.symlinkSync(junctionTarget, symPath, 'junction')
+      } catch (junctionErr) {
+        const junctionCode = (junctionErr as NodeJS.ErrnoException | undefined)?.code ?? ''
+        if (['EPERM', 'EACCES', 'ENOTSUP', 'ENOSYS'].includes(junctionCode)) {
+          symlinkPathAvailable = false
+        } else {
+          throw junctionErr
+        }
+      }
+    } else {
+      throw err
+    }
+  }
+  if (symlinkPathAvailable) {
+    const symWarnings: string[] = []
+    const symDb = openReadonlyOrcaDb(symPath, 'link.db', symWarnings, { maxSnapshotBytes: 1024 })
+    assert.equal(symDb, null)
+    assert.ok(symWarnings.some((w) => /符号链接/.test(w)))
+    assert.ok(!JSON.stringify(symWarnings).includes(root))
+  }
 })

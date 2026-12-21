@@ -262,7 +262,7 @@ test('non-WAL reads work without Python via Node sqlite helper and fail closed w
   assert.equal(run(['index'], false, missingNodeHelper).code, 'SNAPSHOT_UNSUPPORTED')
   assert.deepEqual(fs.readdirSync(path.dirname(dbPath)), ['hub.sqlite'])
 
-  // Windows resolves snapshot temp directory under a user-private directory rather than shared os.tmpdir().
+  // Windows stages snapshots in a private .tmp-snapshots directory (honoring an existing hub home) instead of using os.tmpdir() directly.
   const winDir = resolveSnapshotTempParent('C:\\Users\\demo\\.orca\\context-hub\\hub.sqlite', 'win32', {})
   assert.ok(winDir.endsWith('.tmp-snapshots'))
   assert.notEqual(winDir, os.tmpdir())

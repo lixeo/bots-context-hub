@@ -403,6 +403,8 @@ function checkSsotCaps(db) {
 }
 
 function checkStorageMeta(db, dbPath) {
+  // Windows exposes synthesized 0666/0444 bits in stat.mode instead of POSIX permissions or real ACLs.
+  const windows = process.platform === 'win32'
   const details = {
     journal_mode: String(firstColumnValue(db.prepare('PRAGMA journal_mode').get()) ?? 'unknown'),
     user_version: Number(firstColumnValue(db.prepare('PRAGMA user_version').get()) ?? 0),
@@ -411,7 +413,10 @@ function checkStorageMeta(db, dbPath) {
     freelist_count: Number(firstColumnValue(db.prepare('PRAGMA freelist_count').get()) ?? 0),
     wal_bytes: 0,
     files: [],
-    unsafe_permissions: []
+    unsafe_permissions: [],
+    permission_check: windows ? 'skipped_windows_acl' : 'posix_mode_bits',
+    permission_checked: !windows,
+    acl_checked: false
   }
   const specs = [
     { name: DB_LABEL, file: dbPath },
@@ -421,18 +426,25 @@ function checkStorageMeta(db, dbPath) {
   for (const spec of specs) {
     const stat = fs.lstatSync(spec.file, { throwIfNoEntry: false })
     if (!stat) {
-      details.files.push({ name: spec.name, exists: false, mode: null, safe: true })
+      details.files.push({
+        name: spec.name,
+        exists: false,
+        mode: null,
+        safe: true,
+        permission_checked: !windows
+      })
       continue
     }
-    const mode = stat.mode & 0o777
-    const safe = (mode & 0o077) === 0
+    const rawMode = stat.mode & 0o777
+    const safe = windows ? true : (rawMode & 0o077) === 0
     if (!safe) details.unsafe_permissions.push(spec.name)
     if (spec.name === 'hub.sqlite-wal' && stat.isFile()) details.wal_bytes = stat.size
     details.files.push({
       name: spec.name,
       exists: true,
-      mode: mode.toString(8).padStart(3, '0'),
+      mode: windows ? null : rawMode.toString(8).padStart(3, '0'),
       safe,
+      permission_checked: !windows,
       size_bytes: stat.size
     })
   }
@@ -445,7 +457,10 @@ function checkStorageMeta(db, dbPath) {
       details
     )
   }
-  return makeCheck('storage_meta', 'ok', 'STORAGE_META_OK', '存储元数据与权限正常', details)
+  const summary = windows
+    ? '存储元数据正常（Windows 跳过 POSIX 权限位与 ACL 校验）'
+    : '存储元数据与权限正常'
+  return makeCheck('storage_meta', 'ok', 'STORAGE_META_OK', summary, details)
 }
 
 function sha256File(filePath) {

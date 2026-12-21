@@ -264,12 +264,33 @@ describe('mcp/tool-output-guard.mjs', () => {
 
     // 3. NB1: Direct library call fail-open on dangling symlink and read-only (0500) log directory
     const danglingLink = path.join(root, 'dangling-logs')
-    fs.symlinkSync(path.join(root, 'nonexistent-target'), danglingLink)
-    const symRes = processPostToolUsePayload(
-      { tool_name: 'Bash', tool_response: { stdout: 'X'.repeat(15000), stderr: '' } },
-      { policyPath, toolLogsDir: danglingLink }
-    )
-    assert.equal(symRes, null)
+    let symlinkSupported = true
+    try {
+      fs.symlinkSync(path.join(root, 'nonexistent-target'), danglingLink)
+    } catch (err) {
+      const code = err && typeof err === 'object' ? err.code : ''
+      if (process.platform === 'win32' && ['EPERM', 'EACCES', 'ENOTSUP', 'ENOSYS'].includes(code)) {
+        symlinkSupported = false
+      } else {
+        throw err
+      }
+    }
+    if (symlinkSupported) {
+      const symRes = processPostToolUsePayload(
+        { tool_name: 'Bash', tool_response: { stdout: 'X'.repeat(15000), stderr: '' } },
+        { policyPath, toolLogsDir: danglingLink }
+      )
+      assert.equal(symRes, null)
+    } else {
+      // Without Windows symlink privilege, still verify fail-open for a non-directory log path.
+      const fileLogs = path.join(root, 'file-logs')
+      fs.writeFileSync(fileLogs, 'not a directory')
+      const invalidRes = processPostToolUsePayload(
+        { tool_name: 'Bash', tool_response: { stdout: 'X'.repeat(15000), stderr: '' } },
+        { policyPath, toolLogsDir: fileLogs }
+      )
+      assert.equal(invalidRes, null)
+    }
 
     if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
       const roDir = path.join(root, 'ro-logs')
