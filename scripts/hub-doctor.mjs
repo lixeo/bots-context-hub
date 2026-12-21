@@ -58,16 +58,21 @@ function quoteFtsPhrase(value) {
   return `"${String(value).replaceAll('"', '""')}"`
 }
 
-function appendHandle(handles, seen, scope, key, fallbackId) {
-  if (handles.length >= MAX_REPORTED_HANDLES) return
-  const safeScope = typeof scope === 'string' && scope.trim() ? scope.trim() : 'unknown'
-  const safeKey = typeof key === 'string' && key.trim()
-    ? key.trim()
-    : String(fallbackId ?? 'unknown').slice(0, 36)
-  const handle = formatHandle(safeScope, safeKey)
-  if (seen.has(handle)) return
-  seen.add(handle)
-  handles.push(handle)
+function createHandleBudget(limit = MAX_REPORTED_HANDLES) {
+  const seen = new Set()
+  return {
+    claim(scope, key, fallbackId) {
+      const safeScope = typeof scope === 'string' && scope.trim() ? scope.trim() : 'unknown'
+      const safeKey = typeof key === 'string' && key.trim()
+        ? key.trim()
+        : String(fallbackId ?? 'unknown').slice(0, 36)
+      const handle = formatHandle(safeScope, safeKey)
+      if (seen.has(handle)) return { handle, allowed: true, added: false }
+      if (seen.size >= limit) return { handle, allowed: false, added: false }
+      seen.add(handle)
+      return { handle, allowed: true, added: true }
+    }
+  }
 }
 
 function checkIntegrity(db) {
@@ -85,7 +90,7 @@ function checkIntegrity(db) {
   )
 }
 
-function checkFtsDrift(db) {
+function checkFtsDrift(db, handleBudget) {
   const hasEntries = tableExists(db, 'entries')
   const hasFts = tableExists(db, 'entries_fts')
   if (!hasEntries || !hasFts) {
@@ -125,33 +130,36 @@ function checkFtsDrift(db) {
   )
 
   const handles = []
-  const seen = new Set()
+  const record = (row) => {
+    const claimed = handleBudget.claim(row.scope, row.key, row.entry_id)
+    if (claimed.added) handles.push(claimed.handle)
+  }
   for (const row of db.prepare(
     `SELECT e.scope AS scope, e.key AS key FROM entries e
      LEFT JOIN entries_fts f ON f.entry_id = e.id
      WHERE f.entry_id IS NULL ORDER BY e.scope, e.key LIMIT ?`
   ).all(MAX_REPORTED_HANDLES)) {
-    appendHandle(handles, seen, row.scope, row.key)
+    record(row)
   }
   for (const row of db.prepare(
     `SELECT f.scope AS scope, f.key AS key, f.entry_id AS entry_id FROM entries_fts f
      LEFT JOIN entries e ON e.id = f.entry_id
      WHERE e.id IS NULL ORDER BY f.scope, f.key, f.entry_id LIMIT ?`
   ).all(MAX_REPORTED_HANDLES)) {
-    appendHandle(handles, seen, row.scope, row.key, row.entry_id)
+    record(row)
   }
   for (const row of db.prepare(
     `SELECT f.scope AS scope, f.key AS key, f.entry_id AS entry_id FROM entries_fts f
      WHERE f.entry_id IN (SELECT entry_id FROM entries_fts GROUP BY entry_id HAVING COUNT(*) > 1)
      ORDER BY f.scope, f.key, f.entry_id LIMIT ?`
   ).all(MAX_REPORTED_HANDLES)) {
-    appendHandle(handles, seen, row.scope, row.key, row.entry_id)
+    record(row)
   }
   for (const row of db.prepare(
     `SELECT e.scope AS scope, e.key AS key FROM entries e JOIN entries_fts f ON f.entry_id = e.id
      WHERE ${mismatchWhere} ORDER BY e.scope, e.key LIMIT ?`
   ).all(MAX_REPORTED_HANDLES)) {
-    appendHandle(handles, seen, row.scope, row.key)
+    record(row)
   }
 
   const drift = entriesCount !== ftsCount || missingCount > 0 || orphanCount > 0 ||
@@ -203,7 +211,7 @@ function runDeepFtsIntegrityCheck(db) {
   }
 }
 
-function checkFtsSmoke(db, deep) {
+function checkFtsSmoke(db, deep, handleBudget) {
   if (!tableExists(db, 'entries') || !tableExists(db, 'entries_fts')) {
     return makeCheck('fts_smoke', 'fail', 'FTS_SCHEMA_MISSING', 'entries 或 entries_fts 表缺失', {
       tested: false,
@@ -218,10 +226,17 @@ function checkFtsSmoke(db, deep) {
       deep
     })
   }
-  const candidates = db.prepare(
-    "SELECT scope, key FROM entries WHERE key IS NOT NULL AND TRIM(key) <> '' ORDER BY scope, key LIMIT 5"
+  const healthyCandidates = db.prepare(
+    `SELECT DISTINCT e.scope AS scope, e.key AS key FROM entries e
+     JOIN entries_fts f ON f.entry_id = e.id
+     WHERE e.key IS NOT NULL AND TRIM(e.key) <> '' ORDER BY e.scope, e.key LIMIT 5`
   ).all()
-  let sampleHandle = null
+  const candidates = healthyCandidates.length > 0
+    ? healthyCandidates
+    : db.prepare(
+      "SELECT scope, key FROM entries WHERE key IS NOT NULL AND TRIM(key) <> '' ORDER BY scope, key LIMIT 5"
+    ).all()
+  let sampleRow = null
   let matches = 0
   let tried = 0
   for (const row of candidates) {
@@ -232,7 +247,7 @@ function checkFtsSmoke(db, deep) {
       )
       const count = Number(hit?.count ?? 0)
       if (count > 0) {
-        sampleHandle = formatHandle(row.scope, row.key)
+        sampleRow = row
         matches = count
         break
       }
@@ -240,7 +255,7 @@ function checkFtsSmoke(db, deep) {
       // Try the next candidate key if this phrase is not a valid FTS query.
     }
   }
-  if (sampleHandle === null) {
+  if (sampleRow === null) {
     return makeCheck('fts_smoke', 'fail', 'FTS_SMOKE_NO_HIT', 'FTS 冒烟查询未命中任何现有条目', {
       tested: true,
       candidates: tried,
@@ -248,7 +263,15 @@ function checkFtsSmoke(db, deep) {
       deep
     })
   }
-  const details = { tested: true, candidates: tried, matches, handle: sampleHandle, deep: Boolean(deep) }
+  const claimed = handleBudget.claim(sampleRow.scope, sampleRow.key)
+  const details = {
+    tested: true,
+    candidates: tried,
+    matches,
+    handle: claimed.allowed ? claimed.handle : null,
+    deep: Boolean(deep)
+  }
+  if (!claimed.allowed) details.handle_omitted = true
   if (deep) {
     try {
       runDeepFtsIntegrityCheck(db)
@@ -290,12 +313,13 @@ function checkAuthors(db) {
   })
 }
 
-function parseListLength(raw) {
+function parseListField(raw) {
+  if (typeof raw !== 'string') return { count: 0, valid: false }
   try {
     const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed.length : 0
+    return Array.isArray(parsed) ? { count: parsed.length, valid: true } : { count: 0, valid: false }
   } catch {
-    return 0
+    return { count: 0, valid: false }
   }
 }
 
@@ -316,20 +340,35 @@ function maxSeverity(a, b) {
 function checkSsotCaps(db) {
   const base = { warn_threshold: SSOT_WARN_THRESHOLD, fail_threshold: SSOT_FAIL_THRESHOLD }
   if (!tableExists(db, 'ssot')) {
-    return makeCheck('ssot_caps', 'ok', 'SSOT_CAPS_OK', '未发现 ssot 表', { ...base, scopes: [] })
+    return makeCheck('ssot_caps', 'warn', 'SSOT_TABLE_MISSING', '未发现 ssot 表', {
+      ...base,
+      invalid_scopes: 0,
+      scopes: []
+    })
   }
   const rows = db.prepare(
     'SELECT scope, decisions_json, constraints_json, open_questions_json FROM ssot ORDER BY scope'
   ).all()
   const scopes = rows.map((row) => {
-    const decisions = parseListLength(row.decisions_json)
-    const constraints = parseListLength(row.constraints_json)
-    const openQuestions = parseListLength(row.open_questions_json)
-    const severity = maxSeverity(
-      maxSeverity(ssotSeverityForCount(decisions), ssotSeverityForCount(constraints)),
-      ssotSeverityForCount(openQuestions)
-    )
-    return { scope: String(row.scope), decisions, constraints, open_questions: openQuestions, severity }
+    const fields = [
+      ['decisions', row.decisions_json],
+      ['constraints', row.constraints_json],
+      ['open_questions', row.open_questions_json]
+    ].map(([name, raw]) => [name, parseListField(raw)])
+    const invalidLists = fields.filter(([, parsed]) => !parsed.valid).map(([name]) => name)
+    let severity = 'ok'
+    for (const [, parsed] of fields) severity = maxSeverity(severity, ssotSeverityForCount(parsed.count))
+    if (invalidLists.length > 0) severity = maxSeverity(severity, 'warn')
+    const counts = Object.fromEntries(fields.map(([name, parsed]) => [name, parsed.count]))
+    const item = {
+      scope: String(row.scope),
+      decisions: counts.decisions,
+      constraints: counts.constraints,
+      open_questions: counts.open_questions,
+      severity
+    }
+    if (invalidLists.length > 0) item.invalid_lists = invalidLists
+    return item
   })
   scopes.sort((a, b) => {
     const maxA = Math.max(a.decisions, a.constraints, a.open_questions)
@@ -338,17 +377,27 @@ function checkSsotCaps(db) {
   })
   const failScopes = scopes.filter((item) => item.severity === 'fail').length
   const warnScopes = scopes.filter((item) => item.severity === 'warn').length
+  const invalidScopes = scopes.filter((item) => Array.isArray(item.invalid_lists) && item.invalid_lists.length > 0).length
   const severity = failScopes > 0 ? 'fail' : warnScopes > 0 ? 'warn' : 'ok'
-  const code = failScopes > 0 ? 'SSOT_CAP_EXCEEDED' : warnScopes > 0 ? 'SSOT_CAP_NEAR' : 'SSOT_CAPS_OK'
-  const summary = failScopes > 0
-    ? `SSOT 列表达到上限：fail scope ${failScopes} 个，warn scope ${warnScopes} 个`
-    : warnScopes > 0
-      ? `SSOT 列表接近上限：warn scope ${warnScopes} 个`
-      : 'SSOT 列表计数均在阈值内'
+  const code = failScopes > 0
+    ? 'SSOT_CAP_EXCEEDED'
+    : invalidScopes > 0
+      ? 'SSOT_LIST_INVALID'
+      : warnScopes > 0
+        ? 'SSOT_CAP_NEAR'
+        : 'SSOT_CAPS_OK'
+  const summaryParts = []
+  if (failScopes > 0) summaryParts.push(`fail scope ${failScopes} 个`)
+  if (warnScopes > 0) summaryParts.push(`warn scope ${warnScopes} 个`)
+  if (invalidScopes > 0) summaryParts.push(`非法列表 JSON scope ${invalidScopes} 个`)
+  const summary = summaryParts.length > 0
+    ? `SSOT 检查异常：${summaryParts.join('，')}`
+    : 'SSOT 列表计数均在阈值内'
   return makeCheck('ssot_caps', severity, code, summary, {
     ...base,
     fail_scopes: failScopes,
     warn_scopes: warnScopes,
+    invalid_scopes: invalidScopes,
     scopes
   })
 }
@@ -528,9 +577,10 @@ export function runHubDoctor(options = {}) {
         checks.push(makeCheck(id, 'fail', 'CHECK_FAILED', `检查 ${id} 执行失败`, { error_code: code }))
       }
     }
+    const handleBudget = createHandleBudget(MAX_REPORTED_HANDLES)
     run('integrity', () => checkIntegrity(db))
-    run('fts_drift', () => checkFtsDrift(db))
-    run('fts_smoke', () => checkFtsSmoke(db, deep))
+    run('fts_drift', () => checkFtsDrift(db, handleBudget))
+    run('fts_smoke', () => checkFtsSmoke(db, deep, handleBudget))
     run('authors', () => checkAuthors(db))
     run('ssot_caps', () => checkSsotCaps(db))
     run('storage_meta', () => checkStorageMeta(db, dbPath))

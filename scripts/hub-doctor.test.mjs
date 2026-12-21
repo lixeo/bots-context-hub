@@ -117,7 +117,9 @@ test('clean fixture: all checks ok, exit 0, contract fields present and no conte
   }
   assert.equal(findCheck(report, 'fts_smoke').details.matches > 0, true)
   assert.equal(findCheck(report, 'ssot_caps').details.scopes[0].scope, 'clean-scope')
-  assert.equal(findCheck(report, 'storage_meta').details.files.find((f) => f.name === 'hub.sqlite').mode, '600')
+  if (process.platform !== 'win32') {
+    assert.equal(findCheck(report, 'storage_meta').details.files.find((f) => f.name === 'hub.sqlite').mode, '600')
+  }
   assert.equal(exitCodeForReport(report), 0)
   const json = JSON.stringify(report)
   assert.ok(!json.includes(fx.root))
@@ -167,13 +169,52 @@ test('fts_drift caps reported handle list at 10', (t) => {
   assert.ok(drift.details.handles.every((handle) => handle.startsWith('ctx://')))
 })
 
+test('report-level handles: 10 drift handles plus healthy smoke stay within 10 distinct ctx:// handles', (t) => {
+  const fx = makeFixture(t, { entries: 15 })
+  mutate(fx.dbPath, (db) => {
+    db.prepare("DELETE FROM entries_fts WHERE entry_id IN (SELECT id FROM entries WHERE key >= 'entry-05')").run()
+  })
+  const report = runHubDoctor({ dbPath: fx.dbPath, backupsDir: fx.backupsDir, now: NOW })
+  const drift = findCheck(report, 'fts_drift')
+  assert.equal(drift.severity, 'fail')
+  assert.equal(drift.details.missing, 10)
+  assert.equal(drift.details.handles.length, 10)
+  const smoke = findCheck(report, 'fts_smoke')
+  assert.equal(smoke.severity, 'ok')
+  assert.equal(smoke.code, 'FTS_SMOKE_OK')
+  assert.ok(smoke.details.matches > 0)
+  assert.equal(smoke.details.handle, null)
+  assert.equal(smoke.details.handle_omitted, true)
+  const distinct = [...new Set(JSON.stringify(report).match(/ctx:\/\/[^"\\\s]+/g) ?? [])]
+  assert.equal(distinct.length, 10)
+  assert.equal(exitCodeForReport(report), 2)
+})
+
+test('fts_smoke samples indexed healthy entries when earliest keys lack FTS rows', (t) => {
+  const fx = makeFixture(t, { entries: 12 })
+  mutate(fx.dbPath, (db) => {
+    db.prepare("DELETE FROM entries_fts WHERE entry_id IN (SELECT id FROM entries WHERE key < 'entry-05')").run()
+  })
+  const report = runHubDoctor({ dbPath: fx.dbPath, backupsDir: fx.backupsDir, now: NOW })
+  const smoke = findCheck(report, 'fts_smoke')
+  assert.equal(smoke.severity, 'ok')
+  assert.equal(smoke.code, 'FTS_SMOKE_OK')
+  assert.ok(smoke.details.handle && smoke.details.handle.startsWith('ctx://scope-a/entry-'))
+  const sampleKey = smoke.details.handle.split('/')[3]
+  assert.ok(!['entry-00', 'entry-01', 'entry-02', 'entry-03', 'entry-04'].includes(sampleKey))
+  assert.equal(findCheck(report, 'fts_drift').details.missing, 5)
+  assert.equal(findCheck(report, 'fts_drift').details.handles.length, 5)
+  const distinct = [...new Set(JSON.stringify(report).match(/ctx:\/\/[^"\\\s]+/g) ?? [])]
+  assert.equal(distinct.length, 6)
+})
+
 test('snapshot immutability: db/wal/shm sha256 and mtime unchanged even with --deep', (t) => {
   const fx = makeFixture(t, { keepOpen: true, entries: 2 })
   const files = [fx.dbPath, `${fx.dbPath}-wal`, `${fx.dbPath}-shm`]
   for (const file of files) {
+    assert.ok(fs.existsSync(file), `missing before doctor: ${path.basename(file)}`)
     if (process.platform !== 'win32') fs.chmodSync(file, 0o600)
   }
-  assert.ok(fs.existsSync(`${fx.dbPath}-wal`))
   const before = new Map(files.map((file) => [file, {
     sha: sha256(file),
     mtimeNs: fs.statSync(file, { bigint: true }).mtimeNs
@@ -183,7 +224,7 @@ test('snapshot immutability: db/wal/shm sha256 and mtime unchanged even with --d
   assert.equal(findCheck(report, 'fts_smoke').details.fts_integrity, 'ok')
   assert.equal(exitCodeForReport(report), 0)
   for (const file of files) {
-    if (!fs.existsSync(file)) continue
+    assert.ok(fs.existsSync(file), `missing after doctor: ${path.basename(file)}`)
     assert.equal(sha256(file), before.get(file).sha, file)
     assert.equal(fs.statSync(file, { bigint: true }).mtimeNs, before.get(file).mtimeNs, file)
   }
@@ -220,6 +261,43 @@ test('SSOT boundaries: 80 decisions warn, 100 decisions fail, constraints and op
   assert.ok(!JSON.stringify(report).includes('SECRET_CONSTRAINT_FAIL'))
 })
 
+test('ssot_caps warns on missing ssot table and malformed list JSON', (t) => {
+  const fx = makeFixture(t, { entries: 1, ssot: { 'bad-scope': { decisions: 2 } } })
+  mutate(fx.dbPath, (db) => {
+    db.prepare("UPDATE ssot SET decisions_json = 'not-json', constraints_json = '{\"x\":1}' WHERE scope = 'bad-scope'").run()
+  })
+  let report = runHubDoctor({ dbPath: fx.dbPath, backupsDir: fx.backupsDir, now: NOW })
+  let caps = findCheck(report, 'ssot_caps')
+  assert.equal(caps.severity, 'warn')
+  assert.equal(caps.code, 'SSOT_LIST_INVALID')
+  const bad = caps.details.scopes.find((s) => s.scope === 'bad-scope')
+  assert.equal(bad.severity, 'warn')
+  assert.deepEqual(bad.invalid_lists, ['decisions', 'constraints'])
+  assert.equal(bad.decisions, 0)
+  assert.equal(bad.constraints, 0)
+  assert.equal(exitCodeForReport(report), 1)
+
+  const fx2 = makeFixture(t, { entries: 1 })
+  mutate(fx2.dbPath, (db) => { db.exec('DROP TABLE ssot') })
+  report = runHubDoctor({ dbPath: fx2.dbPath, backupsDir: fx2.backupsDir, now: NOW })
+  caps = findCheck(report, 'ssot_caps')
+  assert.equal(caps.severity, 'warn')
+  assert.equal(caps.code, 'SSOT_TABLE_MISSING')
+  assert.deepEqual(caps.details.scopes, [])
+  assert.equal(exitCodeForReport(report), 1)
+})
+
+test('authors missing author_bot warns with counts', (t) => {
+  const fx = makeFixture(t, { entries: 3, authors: false })
+  const report = runHubDoctor({ dbPath: fx.dbPath, backupsDir: fx.backupsDir, now: NOW })
+  const authors = findCheck(report, 'authors')
+  assert.equal(authors.severity, 'warn')
+  assert.equal(authors.code, 'AUTHORS_MISSING')
+  assert.equal(authors.details.total_entries, 3)
+  assert.equal(authors.details.missing_authors, 3)
+  assert.equal(exitCodeForReport(report), 1)
+})
+
 test('permissions 644 warn, missing backups warn, backup sha mismatch/stale warn', (t) => {
   const fx = makeFixture(t, { mode: 0o644, backups: false })
   let report = runHubDoctor({ dbPath: fx.dbPath, backupsDir: fx.backupsDir, now: NOW })
@@ -227,7 +305,9 @@ test('permissions 644 warn, missing backups warn, backup sha mismatch/stale warn
   assert.equal(meta.severity, 'warn')
   assert.equal(meta.code, 'STORAGE_PERMISSIONS_WIDE')
   assert.ok(meta.details.unsafe_permissions.includes('hub.sqlite'))
-  assert.equal(meta.details.files.find((f) => f.name === 'hub.sqlite').mode, '644')
+  if (process.platform !== 'win32') {
+    assert.equal(meta.details.files.find((f) => f.name === 'hub.sqlite').mode, '644')
+  }
   const backups = findCheck(report, 'backups')
   assert.equal(backups.severity, 'warn')
   assert.equal(backups.code, 'BACKUP_MISSING')
