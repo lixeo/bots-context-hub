@@ -264,8 +264,46 @@ function journalMode(file, source = false) {
   }
 }
 
+function removeEmptySnapshotTempParent(dirOrParent) {
+  if (process.platform !== 'win32') return
+  const candidate = path.basename(dirOrParent) === '.tmp-snapshots'
+    ? dirOrParent
+    : path.dirname(dirOrParent)
+  if (path.basename(candidate) !== '.tmp-snapshots') return
+  try {
+    fs.rmdirSync(candidate)
+  } catch {
+    // Missing or non-empty (another live snapshot); leave it alone.
+  }
+}
+
 function removeSnapshot(dir) {
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 })
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 })
+  } finally {
+    removeEmptySnapshotTempParent(dir)
+  }
+}
+
+function createSnapshotTempDir(tempParent) {
+  if (process.platform !== 'win32') {
+    return fs.mkdtempSync(path.join(tempParent, 'context-hub-read-'))
+  }
+  const baseStat = fs.statSync(path.dirname(tempParent))
+  if (!baseStat.isDirectory()) {
+    const err = Object.assign(new Error('Snapshot temp base is not a directory.'), { code: 'ENOTDIR' })
+    throw err
+  }
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.mkdirSync(tempParent, { recursive: true, mode: 0o700 })
+      return fs.mkdtempSync(path.join(tempParent, 'context-hub-read-'))
+    } catch (err) {
+      // Another process may remove the empty .tmp-snapshots parent between mkdir and mkdtemp.
+      if (err?.code === 'ENOENT' && attempt < 2) continue
+      throw err
+    }
+  }
 }
 
 class ReadonlySnapshot extends DatabaseSync {
@@ -297,10 +335,25 @@ export function resolveSnapshotTempParent(source, platform = process.platform, e
     const hubHome = typeof env?.BOTS_CONTEXT_HUB_HOME === 'string' && env.BOTS_CONTEXT_HUB_HOME.trim()
       ? path.resolve(env.BOTS_CONTEXT_HUB_HOME.trim())
       : null
-    const baseDir = hubHome ?? path.dirname(source)
-    return path.join(baseDir, '.tmp-snapshots')
+    if (hubHome) return path.join(hubHome, '.tmp-snapshots')
+    // Stage under the per-user temp directory rather than creating a temp tree beside the source DB.
+    return path.join(os.tmpdir(), '.tmp-snapshots')
   }
   return os.tmpdir()
+}
+
+function resolveEffectiveSnapshotTempParent(source) {
+  const tempParent = resolveSnapshotTempParent(source)
+  if (process.platform !== 'win32' || path.basename(tempParent) !== '.tmp-snapshots') return tempParent
+  const hubHome = typeof process.env.BOTS_CONTEXT_HUB_HOME === 'string' && process.env.BOTS_CONTEXT_HUB_HOME.trim()
+    ? path.resolve(process.env.BOTS_CONTEXT_HUB_HOME.trim())
+    : null
+  // Never create a not-yet-existing hub home just to stage a read-only snapshot.
+  if (hubHome && path.dirname(tempParent) === hubHome &&
+      !fs.statSync(hubHome, { throwIfNoEntry: false })?.isDirectory()) {
+    return path.join(os.tmpdir(), '.tmp-snapshots')
+  }
+  return tempParent
 }
 
 function openSnapshotAttempt(source) {
@@ -322,15 +375,14 @@ function openSnapshotAttempt(source) {
   }
 
   let dir
+  let tempParent
   try {
-    const tempParent = resolveSnapshotTempParent(source)
-    if (process.platform === 'win32') {
-      fs.mkdirSync(tempParent, { recursive: true, mode: 0o700 })
-    }
-    dir = fs.mkdtempSync(path.join(tempParent, 'context-hub-read-'))
+    tempParent = resolveEffectiveSnapshotTempParent(source)
+    dir = createSnapshotTempDir(tempParent)
     fs.chmodSync(dir, 0o700)
   } catch (err) {
     if (dir) removeSnapshot(dir)
+    else if (tempParent) removeEmptySnapshotTempParent(tempParent)
     throw snapshotIoError(sanitizeFsErrorCode(err))
   }
   const file = path.join(dir, 'hub.sqlite')
@@ -486,6 +538,8 @@ function verifyBackupFile(filePath, expected) {
   }
 }
 
+const BACKUP_SNAPSHOT_RETRY_BUDGET_MS = 8_000
+
 export function backupDatabase(dbPath, destDir, options = {}) {
   const opts = options ?? {}
   const sourceStat = fs.lstatSync(dbPath, { throwIfNoEntry: false })
@@ -513,14 +567,16 @@ export function backupDatabase(dbPath, destDir, options = {}) {
   let vacuumDb = null
   const tempPaths = []
   try {
+    const retryStartedAt = Date.now()
     for (let attempt = 0; ; attempt += 1) {
       try {
         snap = openReadonlyDatabase(dbPath)
         break
       } catch (err) {
         const transient = err?.code === 'DB_UNSTABLE' || err?.code === 'SNAPSHOT_BUSY'
-        if (!transient || attempt >= 7) throw err
-        sleepSync(Math.min(20, (attempt + 1) * 5))
+        const exhausted = Date.now() - retryStartedAt >= BACKUP_SNAPSHOT_RETRY_BUDGET_MS
+        if (!transient || exhausted) throw err
+        sleepSync(Math.min(25, 5 + attempt * 2 + Math.floor(Math.random() * 5)))
       }
     }
     if (!snap) throw createStoreError('BACKUP_SOURCE_MISSING', 'Backup source database is missing or not a regular file.')
