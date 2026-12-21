@@ -2,7 +2,7 @@
 
 面向 Orca 多 Bot / 多运行时协作的 **L1 + L2 + L3 上下文与 Token 治理套件**：
 
-- **L1（群聊表达纪律）**：面向用户的低噪群聊硬闸门（角色字数硬预算 200/150/80/`NO_REPLY` + 四项发送前自检 + 先落盘后发句柄）、受管投影通用协作 Skill（[SKILL.md](skills/bots-group-context-discipline/SKILL.md)）与可选 `SOUL.md` 条款（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
+- **L1（群聊表达纪律）**：面向用户的低噪群聊硬闸门（角色字数硬预算 200/150/80/`NO_REPLY` + 四项发送前自检 + 先落盘后发句柄 + 句柄/链接格式规范 M1–M5：`ctx://` 只作纯文本或行内代码、绑定事项用原生 item 链接）、受管投影通用协作 Skill（[SKILL.md](skills/bots-group-context-discipline/SKILL.md)）与可选 `SOUL.md` 条款（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
 - **L2（会话与缓存护航）**：Prompt Cache 护航、`host-idle-compaction`、里程碑 `/compact` 与全局 Skills 瘦身（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
 - **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（8 个固定顺序工具：6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.9.0**（运行时源头护栏 `agent.launch.before` 与可选 Claude `PostToolUse` Bash 大输出外置裁剪 + `ctx_get` 智能按段防灌入 + 上下文效率与缓存健康诊断（metricBasis 口径区分、按日缓存坍塌告警与自定义大窗口压缩阈值）+ 面向 280px 窄侧栏的紧凑 Box 与 2×2 KPI 视觉层次 + 默认「群组」首屏与整组规则对齐 + 按 Bot/Group 精确 Token 归因 + 稳定自动升级 Shim + Keep-Warm 状态栏自检），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
 - **v0.9.0（当前）**：D2 Hub 一致性与备份治理——新增只读 `scripts/hub-doctor.mjs`（`integrity` / `fts_drift` / `fts_smoke` / `authors` / `ssot_caps` / `storage_meta` / `backups` 7 项检查，支持 `--deep` 私有副本 FTS integrity-check，退出码 0/1/2）与 `backupDatabase` / `scripts/hub-backup.mjs`（快照 `VACUUM INTO` 单文件备份、0600 + `.sha256` 侧车、默认保留最近 7 份）；运行态记录：hub 文件权限收紧至 0600，并以单事务补插缺失 FTS 行 / 清理孤儿行（不改 schema / SSOT，不扩展 MCP 8 工具或 CLI 6 白名单）。
@@ -119,7 +119,7 @@ CLI、Tab 1 和 L3 的 SQLite 只读连接只打开私有临时快照（Windows 
 - **Tab 2 · 用量**：首屏呈现 2×2 KPI 栅格、紧凑「上下文护栏」档位与 Claude `PostToolUse` 钩子一键预览安装/卸载区（`balanced` / `aggressive` / `off`；对 200k 模型自动防误压，仅 1M/deepseek 窗口注入 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`），以及紧凑「群组用量」「Bot 用量」行；自动识别低缓存命中异常 Bot（`<80%`）、缓存坍塌日（Claude `dailyAggregates` 按日跨 project/model 行汇总：`turnCount >= 100` 且 `cacheReadRatio < 0.75` 或 `zeroCacheReadTurnCount / turnCount >= 0.15`）与高膨胀会话（`>250k` / `>500k`，按实际口径标注为单回合峰值或会话均值）并入 `口径与告警` 折叠提醒。通过 `agent-session-domain.db` 的 `providerHandleChain` 将 Claude / Codex / Pi（仅读 `message.usage` 元数据）精确归因至 Bot 与 Group，Antigravity 与缺失来源诚实标注盲区绝不虚报。
 - **Tab 3 · 技能** 与 **Tab 4 · 知识**（顶部提供按当前选中群组匹配 Scope 快捷切换入口）：保持 2×2 KPI + 紧凑行 + 渐进披露布局与完整治理能力。
   - 默认别名追踪根对齐 Orca `1.4.311` 全部 11 个受管 provider 全局根及 OpenCode / Muse / Hermes / DSH / Qwen / Codex / Gemini / Droid / Pi / OMP / Qoder / Prime Agent / Copilot 等运行时根（严格排除 `~/.agents/skills` 与 workspace 根）。
-  - 新增「托管纪律技能一键刷新」：当内置 `skills/bots-group-context-discipline/SKILL.md` 更新时，状态栏与 Tab 4 提示预览差异（旧→新哈希与受影响 Bot），确认后通过两阶段 Vault 事务更新 Vault 并同步刷新所有已投影 Bot（全程绝不修改 `SOUL.md`）。
+  - 「同步纪律」一键刷新：当已安装插件携带的 `skills/bots-group-context-discipline/SKILL.md` 更新时，状态栏与 Tab 4「同步纪律」提示预览差异（旧→新哈希与受影响 Bot），确认后通过两阶段 Vault 事务更新 Vault 并同步刷新所有受管已投影 Bot（全程绝不修改 `SOUL.md`）。前提是已安装携带新版内置 SKILL.md 的插件（仅改仓库文件不改变运行态），否则预览仍显示已是最新；未登记的手工同名副本不会被自动覆盖。
   - 按分类与 ID 或名称前缀筛选，分组选取或取消，跨筛选保留选择并显示隐藏数量。对被活跃 Bot 投影或角色 Profile 引用的全局技能标注「受引用保护」并默认排除出批量一键勾选。即时估算剩余项和每轮元数据节省。核对实际可归档数、已核验别名与冲突后再确认。预览令牌五分钟内单次有效。勾选变化、刷新或生成新预览时，Worker 会作废旧令牌。
   - **可辨识目标选择与防误投**：下拉与 Dry-Run 预览均展示真实 Bot 名称、目录名与稳定注册表 ID（如 `Builder-Bot (builder · <bot-id>)`）；切换目标 Bot 时自动同步其已保存的 Profile，未分配时显式留空不再静默固定为 `builder`；预览前即展示各 Profile 的期望技能与缺失技能源（如 `plan` / `blast-radius` / `benchmark-checklist`）。
   - **三层治理模型**：Tier 0 全局核心（≤12 健康 / 13–30 提醒 / >30 超标）、Tier 1 Bot 角色受管实目录副本投影（`<botDir>/skills/<skill-id>/` + `.orca-skill-managed.json`，兼容 Windows Antigravity `agy`）、Tier 2 `~/.orca/skill-vault` 归档和预览后还原。还原核验文件相对路径、字节与完整目录树，包括空目录，并重建已登记且可核验的别名。权限、ACL、所有者和时间戳不在指纹范围内。
@@ -189,7 +189,7 @@ orca bot tools add '''<node24-absolute-path>'' ''$HOME\.orca\context-hub\bin\mcp
 
 1. **安装并启用插件**：运行 `orca plugin install lixeo/bots-context-hub` 并审批，状态栏自动显示 `Hub` 健康状态，并自动落盘稳定 Shim。
 2. **一键接入或迁移至稳定 Shim**：在 **Tab 3 · 规范与接入** 勾选参与群聊协作的活跃 Bot，预览并执行一键迁移/接入（新会话生效）；后续插件升级零手工重挂。
-3. **投影 L1 技能与按需刷新**：在 **Tab 4 · Skill 治理** 按角色模板投影受管副本（`l1Status === 'matched'` 即 L1 合规）；内置纪律技能更新时点击「预览刷新纪律技能」同步更新 Vault 与已投影 Bot。
+3. **投影 L1 技能与按需刷新**：在 **Tab 4 · Skill 治理** 按角色模板投影受管副本（`l1Status === 'matched'` 即 L1 合规）；升级到携带新版内置纪律技能的插件后，在 Tab 4 点击「同步纪律」（先预览差异 → 确认）同步更新 Vault 与受管已投影 Bot（仅改仓库文件不会生效）。
 4. **瘦身全局技能**：全局技能超标时，将低频非引用技能归档至 Vault 并通过 `skill_search` / `skill_get` 按需加载。
 
 ---
