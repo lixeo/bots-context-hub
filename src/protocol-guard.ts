@@ -1,4 +1,4 @@
-// Shared v0.9.0 Context Guard & Context Health protocol types.
+// Shared v0.10.0 Context Guard & Context Health protocol types.
 
 export type ContextGuardPreset = 'balanced' | 'aggressive' | 'off'
 

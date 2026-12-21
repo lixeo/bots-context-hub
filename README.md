@@ -4,8 +4,9 @@
 
 - **L1（群聊表达纪律）**：面向用户的低噪群聊硬闸门（角色字数硬预算 200/150/80/`NO_REPLY` + 四项发送前自检 + 先落盘后发句柄 + 句柄/链接格式规范 M1–M5：`ctx://` 只作纯文本或行内代码、绑定事项用原生 item 链接）、受管投影通用协作 Skill（[SKILL.md](skills/bots-group-context-discipline/SKILL.md)）与可选 `SOUL.md` 条款（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
 - **L2（会话与缓存护航）**：Prompt Cache 护航、`host-idle-compaction`、里程碑 `/compact` 与全局 Skills 瘦身（[L1+L2 治理手册](docs/bots-group-l1-l2-playbook.md)）。
-- **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（8 个固定顺序工具：6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.9.0**（运行时源头护栏 `agent.launch.before` 与可选 Claude `PostToolUse` Bash 大输出外置裁剪 + `ctx_get` 智能按段防灌入 + 上下文效率与缓存健康诊断（metricBasis 口径区分、按日缓存坍塌告警与自定义大窗口压缩阈值）+ 面向 280px 窄侧栏的紧凑 Box 与 2×2 KPI 视觉层次 + 默认「群组」首屏与整组规则对齐 + 按 Bot/Group 精确 Token 归因 + 稳定自动升级 Shim + Keep-Warm 状态栏自检），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
-- **v0.9.0（当前）**：D2 Hub 一致性与备份治理——新增只读 `scripts/hub-doctor.mjs`（`integrity` / `fts_drift` / `fts_smoke` / `authors` / `ssot_caps` / `storage_meta` / `backups` 7 项检查，支持 `--deep` 私有副本 FTS integrity-check，退出码 0/1/2）与 `backupDatabase` / `scripts/hub-backup.mjs`（快照 `VACUUM INTO` 单文件备份、0600 + `.sha256` 侧车、默认保留最近 7 份）；运行态记录：hub 文件权限收紧至 0600，并以单事务补插缺失 FTS 行 / 清理孤儿行（不改 schema / SSOT，不扩展 MCP 8 工具或 CLI 6 白名单）。
+- **L3（共享上下文中枢与三层 Skill 治理）**：零第三方依赖的 **Stdio MCP Server**（8 个固定顺序工具：6 个 `ctx_*` + 2 个 `skill_*` 懒加载工具）+ **Orca `worker-panel` 侧边栏插件 v0.10.0**（运行时源头护栏 `agent.launch.before` 与可选 Claude `PostToolUse` Bash 大输出外置裁剪 + `ctx_get` 智能按段防灌入 + 上下文效率与缓存健康诊断（metricBasis 口径区分、按日缓存坍塌告警与自定义大窗口压缩阈值）+ 面向 280px 窄侧栏的紧凑 Box 与 2×2 KPI 视觉层次 + 默认「群组」首屏与整组规则对齐 + 按 Bot/Group 精确 Token 归因 + 稳定自动升级 Shim + Keep-Warm 状态栏自检 + 知识 Tab 粘贴 `ctx://` handle 直达与全文搜索），基于 **Node.js 24** 原生 `node:sqlite`（WAL + FTS5）与 `node:test`。
+- **v0.10.0（当前）**：F1+F2a 集成发布——F1：插件「知识」Tab 新增粘贴 `ctx://` handle 直达（校验、Enter/打开、只读详情/章节/2400 字符分页/复制句柄/元信息）与只读全文搜索（CJK/英文/句柄、300ms 防抖、结果≤20、点击打开、安全错误降级）；F2a：群消息句柄/链接格式规范 M1–M5（`ctx://` 只作纯文本或行内代码、绑定事项用原生 item 链接、1 证据句柄 + 1 绑定 item 链接预算豁免、模板反引号修复）与配套协议技能 2.2.0 规范引用，并同步 README/手册/技能文档；本版本不扩展 MCP 8 工具、CLI 6 白名单或 schema。
+- **v0.9.0**：D2 Hub 一致性与备份治理——新增只读 `scripts/hub-doctor.mjs`（`integrity` / `fts_drift` / `fts_smoke` / `authors` / `ssot_caps` / `storage_meta` / `backups` 7 项检查，支持 `--deep` 私有副本 FTS integrity-check，退出码 0/1/2）与 `backupDatabase` / `scripts/hub-backup.mjs`（快照 `VACUUM INTO` 单文件备份、0600 + `.sha256` 侧车、默认保留最近 7 份）；运行态记录：hub 文件权限收紧至 0600，并以单事务补插缺失 FTS 行 / 清理孤儿行（不改 schema / SSOT，不扩展 MCP 8 工具或 CLI 6 白名单）。
 - **v0.8.0**：D1+D4 上下文健康与成本治理——`metricBasis` 区分单回合峰值 / 会话均值 / 混合 / 无样本，`MetricsTab` 新增按日缓存坍塌告警 Callout，并支持策略文件自定义 `largeWindowAutoCompactPct`（代码默认仍为 35）。
 
 > 实测数据与已知边界见 [实测验证摘要](docs/validation-summary.md)（8 工具 MCP 固定顺序清单、多运行时协作压测与自动化门禁覆盖）。
@@ -45,9 +46,10 @@ bots-context-hub/                # 独立公开仓库根（github.com/lixeo/bots
 ├── src/
 │   ├── protocol.ts              # Panel <-> Worker 请求类型契约（含 Groups 总控、上下文护栏与健康诊断、按 Bot/Group Token 归因）
 │   ├── protocol-groups.ts       # v0.6.0 Groups 总控与按 Bot/Group Token 归因类型定义
-│   ├── protocol-guard.ts        # v0.9.0 运行时上下文护栏与缓存/膨胀健康诊断类型定义
+│   ├── protocol-guard.ts        # v0.10.0 运行时上下文护栏与缓存/膨胀健康诊断类型定义
+│   ├── hub-input.ts             # 面板/Worker 共用只读 ctx:// 句柄与搜索词校验规则
 │   ├── plugin-paths.ts          # 全局单点插件根目录与运行时路径解析
-│   ├── rpc-actions.ts           # 30 个 Panel <-> Worker RPC 线协议名称常量单一真源
+│   ├── rpc-actions.ts           # 31 个 Panel <-> Worker RPC 线协议名称常量单一真源
 │   ├── platform.ts              # 跨平台路径、Node 24+ sqlite/FTS5 能力探针、Electron 回退与 Windows .cmd 包装
 │   ├── migration.ts             # Shim/指针同步与 bot-tools.json 原子迁移/回滚薄门面（委托 src/migration/）
 │   ├── migration/               # shim-sync / bot-tools
@@ -71,7 +73,7 @@ bots-context-hub/                # 独立公开仓库根（github.com/lixeo/bots
 │   ├── bots-group-l1-l2-playbook.md  # L1+L2 治理手册
 │   └── validation-summary.md         # 去敏实测数据与已知边界
 ├── LICENSE                      # MIT License
-├── orca-plugin.json             # Orca 插件清单（v0.9.0，trusted-worker，capabilities: []，含 hub-status 状态栏与 agent.launch.before 护栏钩子）
+├── orca-plugin.json             # Orca 插件清单（v0.10.0，trusted-worker，capabilities: []，含 hub-status 状态栏与 agent.launch.before 护栏钩子）
 └── tsconfig.json
 ```
 
@@ -114,7 +116,7 @@ CLI、Tab 1 和 L3 的 SQLite 只读连接只打开私有临时快照（Windows 
 
 ### 2. 侧边栏面板（`src/panel.tsx`）
 
-- **权限与安全红线**：`orca-plugin.json`（v0.9.0）保持 `execution: "trusted-worker"` 与 `capabilities: []`、零 npm 运行时依赖，包含 `hub-status` Keep-Warm 状态栏与 `agent.launch.before`（`onError: "pass"`）运行时源头护栏钩子。严格数据隐私边界：只读本地 Orca SQLite 与用量元数据时，绝不读取对话/消息正文（含 `bot_group_sidebar.latest.text`）、`SOUL.md`、`MEMORY.md` 或凭据。针对 Orca 280px 默认右侧栏，面板采用紧凑 `Box` + 2×2 KPI 栅格 + 首屏零长文案与单行短徽标排版；四大标签精简为两字短词「群组（默认） / 用量 / 技能 / 知识」，旧持久化 `compliance` 标签自动兼容映射至 `groups`。
+- **权限与安全红线**：`orca-plugin.json`（v0.10.0）保持 `execution: "trusted-worker"` 与 `capabilities: []`、零 npm 运行时依赖，包含 `hub-status` Keep-Warm 状态栏与 `agent.launch.before`（`onError: "pass"`）运行时源头护栏钩子。严格数据隐私边界：只读本地 Orca SQLite 与用量元数据时，绝不读取对话/消息正文（含 `bot_group_sidebar.latest.text`）、`SOUL.md`、`MEMORY.md` 或凭据。针对 Orca 280px 默认右侧栏，面板采用紧凑 `Box` + 2×2 KPI 栅格 + 首屏零长文案与单行短徽标排版；四大标签精简为两字短词「群组（默认） / 用量 / 技能 / 知识」，旧持久化 `compliance` 标签自动兼容映射至 `groups`。
 - **Tab 1 · 群组（默认首屏）**：只读聚合本地 `orchestration.db`（`bot_groups`、`bot_group_sidebar.sidebar_order`、`tasks`、`worker_dispatches`、`dispatch_contexts`）、`bot-items.sqlite`（严格按 `chat_id` 反查 Group Items 与 `item_links`）与 `agent-session-domain.db`（仅推断活跃时间戳与未完成轮次计数，显式标注 `inferred`）。支持跨群切换、成员状态与多群共用标牌、整组规则对齐 Dry-Run 预览与逐 Bot 原子确认（「单 Bot 原子，跨 Bot 逐项回报」，绝不修改 `SOUL.md` 或远端/未选中 Bot）；底部默认折叠「未归组与高级运维」，完整保留单 Bot 迁移/回滚/自动开关/Worker CLI/增量接入能力。
 - **Tab 2 · 用量**：首屏呈现 2×2 KPI 栅格、紧凑「上下文护栏」档位与 Claude `PostToolUse` 钩子一键预览安装/卸载区（`balanced` / `aggressive` / `off`；对 200k 模型自动防误压，仅 1M/deepseek 窗口注入 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`），以及紧凑「群组用量」「Bot 用量」行；自动识别低缓存命中异常 Bot（`<80%`）、缓存坍塌日（Claude `dailyAggregates` 按日跨 project/model 行汇总：`turnCount >= 100` 且 `cacheReadRatio < 0.75` 或 `zeroCacheReadTurnCount / turnCount >= 0.15`）与高膨胀会话（`>250k` / `>500k`，按实际口径标注为单回合峰值或会话均值）并入 `口径与告警` 折叠提醒。通过 `agent-session-domain.db` 的 `providerHandleChain` 将 Claude / Codex / Pi（仅读 `message.usage` 元数据）精确归因至 Bot 与 Group，Antigravity 与缺失来源诚实标注盲区绝不虚报。
 - **Tab 3 · 技能** 与 **Tab 4 · 知识**（顶部提供按当前选中群组匹配 Scope 快捷切换入口）：保持 2×2 KPI + 紧凑行 + 渐进披露布局与完整治理能力。

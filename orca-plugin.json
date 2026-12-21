@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "bots-context-hub",
   "name": "Bots Context Hub",
-  "version": "0.9.0",
-  "description": "L3 Context Hub MCP Server and Orca sidebar panel for Groups command center, whole-group rule alignment, read-only hub doctor diagnostics, snapshot-based hub backup with 0600 sha256 sidecars & retention prune, runtime context guard (custom large-window auto-compact thresholds) & token control, metric-basis context health diagnostics with daily cache-collapse alerts, per-Bot/Group token attribution, shared ctx:// entries, SSOT, stable auto-upgrade shims, and 3-tier Skill Governance.",
+  "version": "0.10.0",
+  "description": "L3 Context Hub MCP Server and Orca sidebar panel for Groups command center, whole-group rule alignment, read-only knowledge tab direct ctx:// handle open and search, group-message handle/link formatting rules (M1-M5), read-only hub doctor diagnostics, snapshot-based hub backup with 0600 sha256 sidecars & retention prune, runtime context guard (custom large-window auto-compact thresholds) & token control, metric-basis context health diagnostics with daily cache-collapse alerts, per-Bot/Group token attribution, shared ctx:// entries, SSOT, stable auto-upgrade shims, and 3-tier Skill Governance.",
   "repository": "https://github.com/lixeo/bots-context-hub",
   "license": "MIT",
   "engines": {

@@ -261,7 +261,7 @@ describe('MCP real Stdio transport & skill_search/skill_get wire budget', () => 
     const client = createMcpClient(fx.dbPath, fx.env)
     try {
       const init = await client.request('initialize', VALID_INIT_2025)
-      assert.equal(init.msg.result.serverInfo.version, '0.9.0')
+      assert.equal(init.msg.result.serverInfo.version, '0.10.0')
       client.notify('notifications/initialized', {})
 
       const listRes = await client.request('tools/list', {})
