@@ -142,12 +142,18 @@ export {
 
 export {
   buildContextHealthSummary,
+  CACHE_COLLAPSE_MAX_READ_RATIO,
+  CACHE_COLLAPSE_MIN_TURNS,
+  CACHE_COLLAPSE_ZERO_READ_MIN_RATIO,
+  detectCacheCollapseDays,
   detectLowCacheHitBots,
   INFLATION_250K_THRESHOLD,
   INFLATION_500K_THRESHOLD,
   LOW_CACHE_HIT_THRESHOLD,
   scanSessionInflation,
-  type ContextHealthOptions
+  type CacheCollapseDay,
+  type ContextHealthOptions,
+  type InflationMetricBasis
 } from './worker/context-health'
 
 export { default } from './worker/register'

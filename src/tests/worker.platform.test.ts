@@ -655,7 +655,8 @@ test('v0.5.0 Pillar 2: platform paths, Electron fallback, Windows .cmd wrapper, 
   const root = createTempRoot()
   const appData = path.join(root, 'orca-appdata')
   fs.mkdirSync(appData, { recursive: true })
-  const today = new Date().toISOString().slice(0, 10)
+  const now = new Date()
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
   fs.writeFileSync(
     path.join(appData, 'orca-opencode-usage.json'),
     JSON.stringify({

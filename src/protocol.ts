@@ -23,6 +23,8 @@ export type {
   ContextHealthSummary,
   LowCacheHitBotAlert,
   SessionInflationSummary,
+  CacheCollapseDay,
+  InflationMetricBasis,
   ToolGuardHookApplyResult,
   ToolGuardHookPreview,
   ToolGuardHookState,

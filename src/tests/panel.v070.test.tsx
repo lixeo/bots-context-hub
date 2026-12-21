@@ -6,6 +6,7 @@ import type {
   ComplianceAudit,
   ContextGuardPreset,
   ContextGuardStatus,
+  InflationMetricBasis,
   ToolGuardHookPreview,
   UsageMetrics
 } from '../protocol'
@@ -49,6 +50,7 @@ afterEach(async () => {
 
 test('v0.7.0 MetricsTab: guard preset switch, PostToolUse hook preview/install/uninstall, low-cache & >500k alerts, and 280px discipline', async () => {
   let preset: ContextGuardPreset = 'balanced'
+  let inflationBasis: InflationMetricBasis = 'turn_peak'
   let hookInstalled = false
   let showAnomalies = false
 
@@ -98,12 +100,24 @@ test('v0.7.0 MetricsTab: guard preset switch, PostToolUse hook preview/install/u
           ]
         : [],
       inflation: {
+        metricBasis: inflationBasis,
         scannedSessions: 6,
         over250kCount: showAnomalies ? 5 : 0,
         over500kCount: showAnomalies ? 4 : 0,
         maxPeakTokens: showAnomalies ? 752_973 : 160_000,
         truncated: false
       },
+      cacheCollapseDays: showAnomalies
+        ? [{
+            day: '2026-12-15',
+            turnCount: 2555,
+            zeroCacheReadTurnCount: 806,
+            cacheReadRatio: 0.591,
+            zeroCacheReadRatio: 0.315,
+            cacheReadTokens: 3_000_000,
+            cacheWriteTokens: 0
+          }]
+        : [],
       guardStatus: makeGuardStatus(),
       refreshedAt: 1_800_000_000_000
     }
@@ -249,13 +263,18 @@ test('v0.7.0 MetricsTab: guard preset switch, PostToolUse hook preview/install/u
   assert.ok(view.find({ type: 'Badge', text: '未装' }))
   assert.deepEqual(appliedTokens, ['tok-install', 'tok-uninstall'])
 
-  // 5. Low cache hit (<80%) & >500k inflation alerts auto-expand 口径与告警 via alertsTriggerKey and allow manual collapse
+  // 5. Low cache hit (<80%), cache collapse day & >500k inflation alerts auto-expand 口径与告警 via alertsTriggerKey and allow manual collapse
   assert.equal(view.find({ type: 'Callout', text: /低缓存命中/ }), null)
+  inflationBasis = 'session_average'
   showAnomalies = true
   await view.press({ type: 'Button', text: '刷新' })
   assert.ok(view.find({ type: 'Callout', text: /低缓存命中/ }))
   assert.ok(view.find({ type: 'Text', text: /deepseek/ }))
+  assert.ok(view.find({ type: 'Callout', text: /缓存坍塌日/ }))
+  assert.ok(view.find({ type: 'Text', text: /2026-12-15/ }))
   assert.ok(view.find({ type: 'Callout', text: /会话高膨胀/ }))
+  assert.ok(view.find({ type: 'Text', text: /会话均值/ }))
+  assert.equal(view.find({ type: 'Text', text: /峰值/ }), null)
   await view.toggle({ type: 'Collapsible', label: /口径与告警/ })
   assert.equal(view.find({ type: 'Callout', text: /低缓存命中/ }), null)
 

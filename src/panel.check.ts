@@ -230,12 +230,14 @@ const sampleUsage: UsageMetrics = {
     lowCacheThreshold: 0.8,
     lowCacheHitBots: [],
     inflation: {
+      metricBasis: 'turn_peak',
       scannedSessions: 2,
       over250kCount: 0,
       over500kCount: 0,
       maxPeakTokens: 180000,
       truncated: false
     },
+    cacheCollapseDays: [],
     guardStatus: {
       policy: {
         preset: 'balanced',

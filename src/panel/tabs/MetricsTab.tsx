@@ -22,6 +22,7 @@ import type {
   AttributionConfidence,
   BotTokenMetrics,
   ProviderUsageSummary,
+  SessionInflationSummary,
   UsageMetrics
 } from '../../protocol'
 import { CompactRow, CompactSection, KpiGrid } from '../components/CompactUi'
@@ -142,6 +143,32 @@ function computeAvgCacheRatio(providers: readonly ProviderUsageSummary[]): numbe
   return valid.reduce((sum, p) => sum + (p.cacheReadRatio ?? 0), 0) / valid.length
 }
 
+function inflationBasisLabel(basis: SessionInflationSummary['metricBasis'] | undefined): string {
+  switch (basis) {
+    case 'turn_peak':
+      return '口径：单回合峰值。'
+    case 'session_average':
+      return '口径：会话均值。'
+    case 'mixed':
+      return '口径：混合（单回合峰值与会话均值并存）。'
+    default:
+      return '口径未标注。'
+  }
+}
+
+function inflationValueLabel(basis: SessionInflationSummary['metricBasis'] | undefined): string {
+  switch (basis) {
+    case 'turn_peak':
+      return '峰值'
+    case 'session_average':
+      return '最大会话均值'
+    case 'mixed':
+      return '最高值'
+    default:
+      return '最大值'
+  }
+}
+
 function renderProviderCollapsible(summary: ProviderUsageSummary, label: string) {
   const status = summary.freshnessStatus
   const fallback = summary.freshnessSource === 'fileMtimeMs'
@@ -237,6 +264,7 @@ export function renderMetricsTab() {
   const contextHealth = usage?.contextHealth
   const lowCacheBots = contextHealth?.lowCacheHitBots ?? []
   const inflation = contextHealth?.inflation
+  const cacheCollapseDays = contextHealth?.cacheCollapseDays ?? []
   const guardStatus = read(guardStatusAtom) ?? contextHealth?.guardStatus ?? null
 
   const providerTotalTokens = providers.reduce((sum, p) => sum + p.summary.totalTokens, 0)
@@ -280,11 +308,15 @@ export function renderMetricsTab() {
   if (inflation && inflation.over500kCount > 0) {
     alertTriggerParts.push(`inflate500k:${inflation.over500kCount}:${inflation.maxPeakTokens}`)
   }
+  if (cacheCollapseDays.length > 0) {
+    alertTriggerParts.push(`cachecollapse:${cacheCollapseDays.map((d) => d.day).join(',')}`)
+  }
   const alertsTriggerKey = alertTriggerParts.join('|')
   const totalAlertCount =
     attributionWarnings.length +
     lowCacheBots.length +
-    (inflation && inflation.over500kCount > 0 ? 1 : 0)
+    (inflation && inflation.over500kCount > 0 ? 1 : 0) +
+    cacheCollapseDays.length
 
   return (
     <Stack gap="sm">
@@ -481,13 +513,25 @@ export function renderMetricsTab() {
                 </Callout>
               ) : null}
 
+              {cacheCollapseDays.length > 0 ? (
+                <Callout tone="danger" title={`缓存坍塌日 (${cacheCollapseDays.length})`}>
+                  <Stack gap="xs">
+                    {cacheCollapseDays.map((d) => (
+                      <Text key={`cache-collapse-${d.day}`} size="xs">
+                        {`• ${d.day} 缓存读取率 ${formatPercent(d.cacheReadRatio)} · 零缓存 ${d.zeroCacheReadTurnCount}/${d.turnCount} 轮 (${formatPercent(d.zeroCacheReadRatio)})`}
+                      </Text>
+                    ))}
+                  </Stack>
+                </Callout>
+              ) : null}
+
               {inflation && (inflation.over500kCount > 0 || inflation.over250kCount > 0) ? (
                 <Callout
                   tone={inflation.over500kCount > 0 ? 'danger' : 'warning'}
                   title={`会话高膨胀 (>500k: ${inflation.over500kCount})`}
                 >
                   <Text size="xs">
-                    {`扫描 ${inflation.scannedSessions} 会话：>250k ${inflation.over250kCount} 个，>500k ${inflation.over500kCount} 个，峰值 ${formatCompactNumber(inflation.maxPeakTokens)}。`}
+                    {`${inflationBasisLabel(inflation.metricBasis)}扫描 ${inflation.scannedSessions} 会话：>250k ${inflation.over250kCount} 个，>500k ${inflation.over500kCount} 个，${inflationValueLabel(inflation.metricBasis)} ${formatCompactNumber(inflation.maxPeakTokens)}。`}
                   </Text>
                 </Callout>
               ) : null}
@@ -530,7 +574,7 @@ export function renderMetricsTab() {
 
               <Text size="xs" muted>{`全局技能目录：${usage.skillsDir}`}</Text>
               <Text size="xs" muted>
-                Provider 区读取全量 Orca 本地聚合文件（可能与原生 scope=orca 口径存在差异）；Bot 明细按会话精确归因并解析 Pi JSONL 用量元数据，Antigravity 未上报 Token 诚实标为盲区。
+                Provider 区读取全量 Orca 本地聚合文件（可能与原生 scope=orca 口径存在差异）；Bot 明细按会话精确归因并解析 Pi JSONL 用量元数据，Antigravity 未上报 Token 诚实标为盲区。缓存读取率 &lt;75% 或零缓存轮次占比 ≥15%（且轮次 ≥100）的日期标为缓存坍塌日；会话高膨胀按数据实际口径标注（单回合口径或会话均值）。
               </Text>
             </Stack>
           </Collapsible>

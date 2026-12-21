@@ -71,7 +71,10 @@ export interface LowCacheHitBotAlert {
   totalTokens: number
 }
 
+export type InflationMetricBasis = 'turn_peak' | 'session_average' | 'mixed' | 'none'
+
 export interface SessionInflationSummary {
+  metricBasis: InflationMetricBasis
   scannedSessions: number
   over250kCount: number
   over500kCount: number
@@ -79,10 +82,21 @@ export interface SessionInflationSummary {
   truncated: boolean
 }
 
+export interface CacheCollapseDay {
+  day: string
+  turnCount: number
+  zeroCacheReadTurnCount: number
+  cacheReadRatio: number
+  zeroCacheReadRatio: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+}
+
 export interface ContextHealthSummary {
   lowCacheThreshold: number
   lowCacheHitBots: LowCacheHitBotAlert[]
   inflation: SessionInflationSummary
+  cacheCollapseDays: CacheCollapseDay[]
   guardStatus: ContextGuardStatus
   refreshedAt: number
 }

@@ -7,6 +7,11 @@ import activate, {
   applyContextGuardToLaunchEvent,
   applyToolGuardHookAction,
   buildContextHealthSummary,
+  CACHE_COLLAPSE_MAX_READ_RATIO,
+  CACHE_COLLAPSE_MIN_TURNS,
+  CACHE_COLLAPSE_ZERO_READ_MIN_RATIO,
+  computeLaunchGuardEnv,
+  detectCacheCollapseDays,
   detectLowCacheHitBots,
   inspectToolGuardHookState,
   previewToolGuardHookAction,
@@ -381,6 +386,7 @@ test('context-health detects <80% low cache hit bots and >250k / >500k session i
   assert.ok(lowCache[0].cacheReadRatio < 0.8)
 
   const inflation = scanSessionInflation(orcaDir)
+  assert.equal(inflation.metricBasis, 'turn_peak')
   assert.equal(inflation.scannedSessions, 3)
   assert.equal(inflation.over250kCount, 2)
   assert.equal(inflation.over500kCount, 1)
@@ -393,10 +399,175 @@ test('context-health detects <80% low cache hit bots and >250k / >500k session i
   })
   assert.equal(summary.lowCacheHitBots.length, 1)
   assert.equal(summary.inflation.over500kCount, 1)
+  assert.equal(summary.cacheCollapseDays.length, 0)
   assert.equal(summary.guardStatus.toolLogs.fileCount, 1)
   assert.equal(summary.guardStatus.toolLogs.totalBytes, 2048)
   assert.ok(!JSON.stringify(summary).includes('/private/user/path'))
   assert.ok(!JSON.stringify(summary).includes(root))
+})
+
+test('context-health metricBasis reflects actual measurement basis for v7 sessions-only, explicit peaks, mixed sources, and empty input', () => {
+  const root = makeTempDir('bch-metric-basis-')
+  const orcaDir = path.join(root, 'orca')
+  const policyPath = path.join(root, 'policy.json')
+  const claudeSettingsPath = path.join(root, 'settings.json')
+  const toolLogsDir = path.join(root, 'tool-logs')
+  fs.mkdirSync(orcaDir, { recursive: true })
+  fs.mkdirSync(toolLogsDir, { recursive: true })
+  fs.writeFileSync(claudeSettingsPath, JSON.stringify({ model: 'claude-sonnet-4-6' }), 'utf8')
+  const usagePath = path.join(orcaDir, 'orca-claude-usage.json')
+
+  // v7 sessions-only fallback -> session_average
+  fs.writeFileSync(usagePath, JSON.stringify({
+    schemaVersion: 7,
+    sessions: [
+      { sessionId: 's-high', turnCount: 2, totalInputTokens: 200_000, totalCacheReadTokens: 1_000_000, totalCacheWriteTokens: 0 },
+      { sessionId: 's-mid', turnCount: 2, totalInputTokens: 100_000, totalCacheReadTokens: 500_000, totalCacheWriteTokens: 0 }
+    ]
+  }), 'utf8')
+  const avgInflation = scanSessionInflation(orcaDir)
+  assert.equal(avgInflation.metricBasis, 'session_average')
+  assert.equal(avgInflation.scannedSessions, 2)
+  assert.equal(avgInflation.over250kCount, 2)
+  assert.equal(avgInflation.over500kCount, 1)
+  assert.equal(avgInflation.maxPeakTokens, 600_000)
+
+  // processedFiles/ownedTokenMaxima explicit peak -> turn_peak
+  fs.writeFileSync(usagePath, JSON.stringify({
+    schemaVersion: 7,
+    processedFiles: [{
+      parseResumeState: {
+        projections: [{ sessionId: 's-peak' }, { sessionId: 's-other' }],
+        ownedTokenMaxima: [[200_000, 1_000, 400_000, 0, 0, 0], [100_000, 500, 100_000, 0, 0, 1]]
+      }
+    }],
+    sessions: []
+  }), 'utf8')
+  const peakInflation = scanSessionInflation(orcaDir)
+  assert.equal(peakInflation.metricBasis, 'turn_peak')
+  assert.equal(peakInflation.scannedSessions, 2)
+  assert.equal(peakInflation.over250kCount, 1)
+  assert.equal(peakInflation.over500kCount, 1)
+  assert.equal(peakInflation.maxPeakTokens, 600_000)
+
+  // mixed sources: one explicit peak session + one average session
+  fs.writeFileSync(usagePath, JSON.stringify({
+    schemaVersion: 7,
+    processedFiles: [],
+    sessions: [
+      { sessionId: 's-peak', peakContextTokens: 600_000, turnCount: 2, totalInputTokens: 0, totalCacheReadTokens: 0, totalCacheWriteTokens: 0 },
+      { sessionId: 's-avg', turnCount: 2, totalInputTokens: 100_000, totalCacheReadTokens: 500_000, totalCacheWriteTokens: 0 }
+    ]
+  }), 'utf8')
+  const mixedInflation = scanSessionInflation(orcaDir)
+  assert.equal(mixedInflation.metricBasis, 'mixed')
+  assert.equal(mixedInflation.scannedSessions, 2)
+  assert.equal(mixedInflation.over250kCount, 2)
+  assert.equal(mixedInflation.over500kCount, 1)
+  assert.equal(mixedInflation.maxPeakTokens, 600_000)
+
+  // empty usage -> none
+  fs.writeFileSync(usagePath, JSON.stringify({ schemaVersion: 7, sessions: [] }), 'utf8')
+  assert.equal(scanSessionInflation(orcaDir).metricBasis, 'none')
+})
+
+test('detectCacheCollapseDays aggregates per day across project/model rows and ignores malformed rows', () => {
+  const root = makeTempDir('bch-cache-collapse-')
+  const orcaDir = path.join(root, 'orca')
+  const policyPath = path.join(root, 'policy.json')
+  const claudeSettingsPath = path.join(root, 'settings.json')
+  const toolLogsDir = path.join(root, 'tool-logs')
+  fs.mkdirSync(orcaDir, { recursive: true })
+  fs.mkdirSync(toolLogsDir, { recursive: true })
+  fs.writeFileSync(claudeSettingsPath, JSON.stringify({ model: 'claude-sonnet-4-6', env: {} }), 'utf8')
+  const usagePath = path.join(orcaDir, 'orca-claude-usage.json')
+
+  fs.writeFileSync(usagePath, JSON.stringify({
+    schemaVersion: 7,
+    sessions: [
+      { sessionId: 's-peak', peakContextTokens: 600_000, turnCount: 2, totalInputTokens: 100_000, totalCacheReadTokens: 500_000, totalCacheWriteTokens: 0 },
+      { sessionId: 's-avg', turnCount: 2, totalInputTokens: 100_000, totalCacheReadTokens: 500_000, totalCacheWriteTokens: 0 }
+    ],
+    dailyAggregates: [
+      { day: '2026-12-15', model: 'deepseek-flash', projectKey: 'p1', turnCount: 1500, zeroCacheReadTurnCount: 500, cacheReadTokens: 1_800_000, cacheWriteTokens: 0, inputTokens: 1_200_000 },
+      { day: '2026-12-15', model: 'sonnet', projectKey: 'p2', turnCount: 1055, zeroCacheReadTurnCount: 306, cacheReadTokens: 1_200_000, cacheWriteTokens: 0, inputTokens: 875_000 },
+      { day: '2026-12-16', model: 'deepseek-flash', projectKey: 'p3', turnCount: 60, zeroCacheReadTurnCount: 5, cacheReadTokens: 900_000, cacheWriteTokens: 0, inputTokens: 100_000 },
+      { day: '2026-12-16', model: 'sonnet', projectKey: 'p4', turnCount: 40, zeroCacheReadTurnCount: 5, cacheReadTokens: 900_000, cacheWriteTokens: 0, inputTokens: 100_000 },
+      { day: '2026-12-17', model: 'deepseek-flash', projectKey: 'p5', turnCount: 100, zeroCacheReadTurnCount: 15, cacheReadTokens: 900_000, cacheWriteTokens: 0, inputTokens: 100_000 },
+      { day: '2026-12-18', model: 'deepseek-flash', projectKey: 'p6', turnCount: 99, zeroCacheReadTurnCount: 50, cacheReadTokens: 10_000, cacheWriteTokens: 0, inputTokens: 90_000 },
+      { day: '2026-12-19', model: 'deepseek-flash', projectKey: 'p7', turnCount: 100, zeroCacheReadTurnCount: 14, cacheReadTokens: 750_000, cacheWriteTokens: 0, inputTokens: 250_000 },
+      { day: '2026-12-20', model: 'deepseek-flash', projectKey: 'p8', turnCount: 200, zeroCacheReadTurnCount: 10, cacheReadTokens: 1_800_000, cacheWriteTokens: 0, inputTokens: 200_000 },
+      null,
+      { day: '2026-02-30', model: 'sonnet', projectKey: 'p9', turnCount: 500, zeroCacheReadTurnCount: 500, cacheReadTokens: 10_000, cacheWriteTokens: 0, inputTokens: 0 },
+      { day: 'bad-day', turnCount: 500, zeroCacheReadTurnCount: 500, cacheReadTokens: 10_000, cacheWriteTokens: 0, inputTokens: 0 },
+      { day: '2026-12-21', model: 'sonnet', projectKey: 'p10', turnCount: -1, zeroCacheReadTurnCount: 10, cacheReadTokens: 10_000, cacheWriteTokens: 0, inputTokens: 0 },
+      { day: '2026-12-21', model: 'sonnet', projectKey: 'p11', turnCount: 200, zeroCacheReadTurnCount: 10, cacheReadTokens: 900_000, cacheWriteTokens: 0, inputTokens: 100_000 }
+    ]
+  }), 'utf8')
+  assert.equal(CACHE_COLLAPSE_MIN_TURNS, 100)
+  assert.equal(CACHE_COLLAPSE_MAX_READ_RATIO, 0.75)
+  assert.equal(CACHE_COLLAPSE_ZERO_READ_MIN_RATIO, 0.15)
+  const days = detectCacheCollapseDays(orcaDir, { maxUsageJsonBytes: 4 * 1024 * 1024 })
+  assert.deepEqual(days.map((d) => d.day), ['2026-12-15', '2026-12-17'])
+  assert.equal(days[0].turnCount, 2555)
+  assert.equal(days[0].zeroCacheReadTurnCount, 806)
+  assert.equal(days[0].cacheReadTokens, 3_000_000)
+  assert.equal(days[0].cacheWriteTokens, 0)
+  assert.ok(Math.abs(days[0].cacheReadRatio - 3_000_000 / 5_075_000) < 1e-9)
+  assert.ok(Math.abs(days[0].zeroCacheReadRatio - 806 / 2555) < 1e-9)
+  assert.ok(Math.abs(days[1].cacheReadRatio - 0.9) < 1e-9)
+  assert.ok(Math.abs(days[1].zeroCacheReadRatio - 0.15) < 1e-9)
+  assert.equal(days.length, 2)
+  assert.ok(!JSON.stringify(days).includes(root))
+  const summary = buildContextHealthSummary({
+    orcaAppDataDir: orcaDir,
+    guardOptions: { policyPath, claudeSettingsPath, toolLogsDir, nodeRuntime: FAKE_NODE_RUNTIME }
+  })
+  assert.deepEqual(summary.cacheCollapseDays.map((d) => d.day), ['2026-12-15', '2026-12-17'])
+  assert.ok(!JSON.stringify(summary).includes(root))
+})
+
+test('custom balanced policy largeWindowAutoCompactPct=28 injects 28 only for large-window models and deletion restores 35 default', () => {
+  const root = makeTempDir('bch-guard-custom-')
+  const policyPath = path.join(root, 'context-guard-policy.json')
+  const claudeSettingsPath = path.join(root, 'claude-settings.json')
+  fs.writeFileSync(claudeSettingsPath, JSON.stringify({ model: 'claude-sonnet-4-6', env: {} }), 'utf8')
+  fs.writeFileSync(
+    policyPath,
+    JSON.stringify({
+      preset: 'balanced',
+      bashMaxOutputChars: 12000,
+      maxMcpOutputTokens: 6000,
+      largeWindowAutoCompactPct: 28,
+      applyAutoCompactToAllModels: false,
+      updatedAt: 1_800_000_000_000
+    }),
+    { mode: 0o600 }
+  )
+  const opts = { policyPath, claudeSettingsPath }
+  assert.deepEqual(readContextGuardPolicy(opts), {
+    preset: 'balanced',
+    bashMaxOutputChars: 12000,
+    maxMcpOutputTokens: 6000,
+    largeWindowAutoCompactPct: 28,
+    applyAutoCompactToAllModels: false,
+    updatedAt: 1_800_000_000_000
+  })
+  const largeEnv = computeLaunchGuardEnv(
+    { agent: 'claude', command: 'claude --model deepseek-v4.1-flash' },
+    opts
+  )
+  assert.equal(largeEnv.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, '28')
+  assert.equal(largeEnv.BASH_MAX_OUTPUT_LENGTH, '12000')
+  assert.equal(largeEnv.MAX_MCP_OUTPUT_TOKENS, '6000')
+  const smallEnv = computeLaunchGuardEnv(
+    { agent: 'claude', command: 'claude --model claude-sonnet-4-6' },
+    opts
+  )
+  assert.equal(smallEnv.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, undefined)
+  fs.unlinkSync(policyPath)
+  assert.equal(readContextGuardPolicy(opts).largeWindowAutoCompactPct, 35)
+  assert.equal(readContextGuardPolicy(opts).preset, 'balanced')
 })
 
 test('Stage 2 B1 & NB3: respects event.env model/CLAUDE_CONFIG_DIR, last --model before -p/--, preserves user env, and penetrates proxy alias', () => {
