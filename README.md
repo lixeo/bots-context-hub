@@ -202,3 +202,5 @@ orca plugin check . --json
 ```
 
 其中 `node scripts/check-structure.mjs` 为零依赖结构门禁脚本（支持 `--json`），强制校验全仓单代码文件 `≤ 800` 行、相对导入 `0` 循环依赖、以及 `mcp/**` 与 `src/**` 严格单向分层边界（`src/**` 仅允许通过 `mcp/store.mjs`、`mcp/skills-store.mjs`、`mcp/shim-runtime.mjs` 顶层门面跨层导入）。
+
+只读巡检：`node scripts/hub-doctor.mjs --json`（支持 `--deep` 在私有可写临时副本执行 FTS integrity-check；退出码 0=全 ok / 1=有 warn / 2=有 fail；不改 DB/备份/权限/schema）。
