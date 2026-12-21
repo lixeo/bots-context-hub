@@ -38,6 +38,8 @@ export {
 } from './store/text.mjs'
 
 export {
+  backupDatabase,
+  HUB_BACKUP_FILE_RE,
   openReadonlyDatabase,
   resolveSnapshotTempParent
 } from './store/snapshot.mjs'

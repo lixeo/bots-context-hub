@@ -123,6 +123,17 @@ export function createStoreError(code: string, message: string, details?: Record
 export function codePointLength(str: string): number
 export function openReadonlyDatabase(dbPath: string): import('node:sqlite').DatabaseSync | null
 export function resolveSnapshotTempParent(source: string, platform?: NodeJS.Platform, env?: NodeJS.ProcessEnv): string
+export const HUB_BACKUP_FILE_RE: RegExp
+export interface BackupResult {
+  fileName: string
+  sidecarFileName: string
+  sha256: string
+  bytes: number
+  createdAtMs: number
+  counts: { entries: number; entries_fts: number; ssot: number }
+  userVersion: number
+}
+export function backupDatabase(dbPath: string, destDir: string, options?: { nowMs?: number }): BackupResult
 export function resolveDbPath(overridePath?: string): string
 export function estimatePointerSavings(handle: string, summary: string, charCount: number): number
 export function formatHandle(scope: string, key: string): string

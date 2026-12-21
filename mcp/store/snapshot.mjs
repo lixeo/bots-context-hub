@@ -1,5 +1,6 @@
 // Cross-platform read-only SQLite snapshot (WAL copy + Node 24 VACUUM INTO rollback helper).
 import { spawnSync } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -378,4 +379,246 @@ export function openReadonlyDatabase(dbPath) {
     }
   }
   throw createStoreError('DB_UNSTABLE', 'Hub database or WAL changed during all snapshot attempts. Retry later.')
+}
+
+export const HUB_BACKUP_FILE_RE = /^hub-\d{8}T\d{6}Z-[0-9a-f]{12}\.sqlite$/
+
+function snapshotTableCount(db, table) {
+  try {
+    return Number(db.prepare(`SELECT COUNT(*) AS count FROM "${table}"`).get().count ?? 0)
+  } catch {
+    return 0
+  }
+}
+
+function backupVacuumReason(err) {
+  const text = `${String(err?.message ?? '')} ${String(err?.code ?? '')}`
+  if (/ENOSPC|SQLITE_FULL|disk is full/i.test(text)) return 'ENOSPC'
+  if (/EACCES|EPERM|readonly|read-only|unable to open database file/i.test(text)) return 'EACCES'
+  if (/ENOENT|ENOTDIR|EIO|EISDIR/i.test(text)) return 'IO'
+  return 'SQLITE'
+}
+
+function sha256File(filePath) {
+  const hash = crypto.createHash('sha256')
+  const fd = fs.openSync(filePath, 'r')
+  try {
+    const buffer = Buffer.allocUnsafe(64 * 1024)
+    let bytesRead = 0
+    while ((bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) {
+      hash.update(buffer.subarray(0, bytesRead))
+    }
+  } finally {
+    fs.closeSync(fd)
+  }
+  return hash.digest('hex')
+}
+
+function fsyncFile(filePath) {
+  const fd = fs.openSync(filePath, 'r+')
+  try {
+    fs.fsyncSync(fd)
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+function publishBackupFileExclusive(srcPath, dstPath) {
+  if (process.platform === 'win32') {
+    try {
+      fs.copyFileSync(srcPath, dstPath, fs.constants.COPYFILE_EXCL)
+    } catch (err) {
+      if (err?.code === 'EEXIST') throw createStoreError('BACKUP_DEST_EXISTS', 'Backup destination already exists.')
+      throw err
+    }
+    return
+  }
+  try {
+    fs.linkSync(srcPath, dstPath)
+    return
+  } catch (err) {
+    if (err?.code === 'EEXIST') throw createStoreError('BACKUP_DEST_EXISTS', 'Backup destination already exists.')
+    if (err?.code !== 'EPERM' && err?.code !== 'ENOSYS' && err?.code !== 'EOPNOTSUPP') throw err
+  }
+  try {
+    fs.copyFileSync(srcPath, dstPath, fs.constants.COPYFILE_EXCL)
+  } catch (err) {
+    if (err?.code === 'EEXIST') throw createStoreError('BACKUP_DEST_EXISTS', 'Backup destination already exists.')
+    throw err
+  }
+  try {
+    fs.chmodSync(dstPath, 0o600)
+  } catch {
+    // Best-effort on filesystems without POSIX mode bits.
+  }
+}
+
+function verifyBackupFile(filePath, expected) {
+  let db = null
+  try {
+    db = new DatabaseSync(filePath, { readOnly: true, timeout: 250 })
+    const quick = db.prepare('PRAGMA quick_check').all()
+    const quickOk = quick.length === 1 && Object.values(quick[0])[0] === 'ok'
+    const userVersion = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? -1)
+    const counts = {
+      entries: snapshotTableCount(db, 'entries'),
+      entries_fts: snapshotTableCount(db, 'entries_fts'),
+      ssot: snapshotTableCount(db, 'ssot')
+    }
+    if (
+      !quickOk ||
+      userVersion !== expected.userVersion ||
+      counts.entries !== expected.counts.entries ||
+      counts.entries_fts !== expected.counts.entries_fts ||
+      counts.ssot !== expected.counts.ssot
+    ) {
+      throw createStoreError('BACKUP_VERIFY_FAILED', 'Backup verification failed.')
+    }
+  } catch (err) {
+    if (err?.code === 'BACKUP_VERIFY_FAILED') throw err
+    throw createStoreError('BACKUP_VERIFY_FAILED', 'Backup verification failed.')
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // Ignore verification connection close failures.
+    }
+  }
+}
+
+export function backupDatabase(dbPath, destDir, options = {}) {
+  const opts = options ?? {}
+  const sourceStat = fs.lstatSync(dbPath, { throwIfNoEntry: false })
+  if (!sourceStat || sourceStat.isSymbolicLink() || !sourceStat.isFile()) {
+    throw createStoreError('BACKUP_SOURCE_MISSING', 'Backup source database is missing or not a regular file.')
+  }
+  const destStat = fs.lstatSync(destDir, { throwIfNoEntry: false })
+  if (!destStat || destStat.isSymbolicLink() || !destStat.isDirectory()) {
+    throw createStoreError('BACKUP_DEST_DIR_INVALID', 'Backup destination directory is invalid.')
+  }
+  const rawNow = opts.nowMs === undefined ? Date.now() : opts.nowMs
+  if (typeof rawNow !== 'number' || !Number.isFinite(rawNow)) {
+    throw createStoreError('BACKUP_INVALID_PARAMS', 'Backup timestamp must be a finite number.')
+  }
+  const createdAtMs = Math.trunc(rawNow)
+  let stamp
+  try {
+    const iso = new Date(createdAtMs).toISOString()
+    stamp = `${iso.slice(0, 4)}${iso.slice(5, 7)}${iso.slice(8, 10)}T${iso.slice(11, 13)}${iso.slice(14, 16)}${iso.slice(17, 19)}Z`
+  } catch {
+    throw createStoreError('BACKUP_INVALID_PARAMS', 'Backup timestamp is invalid.')
+  }
+
+  let snap = null
+  let vacuumDb = null
+  const tempPaths = []
+  try {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        snap = openReadonlyDatabase(dbPath)
+        break
+      } catch (err) {
+        const transient = err?.code === 'DB_UNSTABLE' || err?.code === 'SNAPSHOT_BUSY'
+        if (!transient || attempt >= 7) throw err
+        sleepSync(Math.min(20, (attempt + 1) * 5))
+      }
+    }
+    if (!snap) throw createStoreError('BACKUP_SOURCE_MISSING', 'Backup source database is missing or not a regular file.')
+    const userVersion = Number(snap.prepare('PRAGMA user_version').get()?.user_version ?? 0)
+    const counts = {
+      entries: snapshotTableCount(snap, 'entries'),
+      entries_fts: snapshotTableCount(snap, 'entries_fts'),
+      ssot: snapshotTableCount(snap, 'ssot')
+    }
+    const main = snap.prepare('PRAGMA database_list').all().find((row) => row.name === 'main')
+    if (!main || typeof main.file !== 'string' || !main.file) {
+      throw createStoreError('BACKUP_SNAPSHOT_PATH_UNAVAILABLE', 'Backup snapshot path is unavailable.')
+    }
+
+    const token = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`
+    const tmpDb = path.join(destDir, `.hub-backup-tmp-${token}.sqlite`)
+    const tmpSidecar = path.join(destDir, `.hub-backup-tmp-${token}.sha256`)
+    tempPaths.push(tmpDb, tmpSidecar)
+
+    try {
+      vacuumDb = new DatabaseSync(main.file, { readOnly: true, timeout: 250 })
+      vacuumDb.exec(`VACUUM INTO '${tmpDb.replaceAll("'", "''")}'`)
+    } catch (err) {
+      throw createStoreError(
+        'BACKUP_VACUUM_FAILED',
+        'Backup VACUUM INTO failed.',
+        { reason: backupVacuumReason(err) }
+      )
+    } finally {
+      try {
+        vacuumDb?.close()
+      } finally {
+        vacuumDb = null
+      }
+    }
+
+    let sha256
+    let bytes
+    try {
+      if (process.platform !== 'win32') fs.chmodSync(tmpDb, 0o600)
+      fsyncFile(tmpDb)
+      bytes = fs.statSync(tmpDb).size
+      sha256 = sha256File(tmpDb)
+    } catch {
+      throw createStoreError('BACKUP_PUBLISH_FAILED', 'Backup file preparation failed.')
+    }
+    const fileName = `hub-${stamp}-${sha256.slice(0, 12)}.sqlite`
+    const sidecarFileName = `${fileName}.sha256`
+    const finalDb = path.join(destDir, fileName)
+    const finalSidecar = path.join(destDir, sidecarFileName)
+    verifyBackupFile(tmpDb, { userVersion, counts })
+
+    if (fs.lstatSync(finalDb, { throwIfNoEntry: false }) || fs.lstatSync(finalSidecar, { throwIfNoEntry: false })) {
+      throw createStoreError('BACKUP_DEST_EXISTS', 'Backup destination already exists.')
+    }
+
+    let publishedDb = false
+    try {
+      publishBackupFileExclusive(tmpDb, finalDb)
+      publishedDb = true
+      try {
+        fs.writeFileSync(tmpSidecar, `${sha256}  ${fileName}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+        if (process.platform !== 'win32') fs.chmodSync(tmpSidecar, 0o600)
+        fsyncFile(tmpSidecar)
+      } catch {
+        throw createStoreError('BACKUP_PUBLISH_FAILED', 'Backup sidecar preparation failed.')
+      }
+      publishBackupFileExclusive(tmpSidecar, finalSidecar)
+    } catch (err) {
+      if (publishedDb) {
+        try {
+          fs.unlinkSync(finalDb)
+        } catch {
+          // Best-effort rollback of the published database file.
+        }
+      }
+      if (err?.code === 'BACKUP_DEST_EXISTS' || err?.code === 'BACKUP_PUBLISH_FAILED') throw err
+      throw createStoreError('BACKUP_PUBLISH_FAILED', 'Backup publish failed.')
+    }
+
+    return { fileName, sidecarFileName, sha256, bytes, createdAtMs, counts, userVersion }
+  } finally {
+    try {
+      vacuumDb?.close()
+    } catch {
+      // Ignore connection close failures.
+    }
+    try {
+      snap?.close()
+    } catch {
+      // Ignore snapshot close failures.
+    }
+    for (const tempPath of tempPaths) {
+      try {
+        fs.rmSync(tempPath, { force: true })
+      } catch {
+        // Ignore temp cleanup failures.
+      }
+    }
+  }
 }
