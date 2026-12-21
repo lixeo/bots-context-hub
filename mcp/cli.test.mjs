@@ -33,7 +33,7 @@ function fixture(t) {
 
 test('CLI rejects writes and malformed arguments without creating a database, and diagnoses old Node', t => {
   const { run, dbPath } = fixture(t)
-  assert.match(run(['-h']), /0\.7\.0/)
+  assert.match(run(['-h']), /0\.8\.0/)
   for (const args of [['put'], ['ctx_put'], ['ssot-patch'], ['constructor'], ['index', '--bogus', '1'],
     ['index', '--limit', '1.5'], ['index', '--limit', '1', '--limit', '2'], ['get'], ['get', 'x', '--section', '0'],
     ['skill-search', 'x', '--source', 'bogus'], ['skill-get', 'x', '--ref', '../foo']]) {
